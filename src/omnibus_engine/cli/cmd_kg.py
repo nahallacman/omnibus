@@ -8,7 +8,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from omnibus_engine.harvesters.obsidian import DEFAULT_OBSIDIAN_EXCLUDE_DIRS, harvest_obsidian_vault
+from omnibus_engine.harvesters.obsidian import (
+    DEFAULT_OBSIDIAN_EXCLUDE_DIRS,
+    _sanitize_primary_url,
+    harvest_obsidian_vault,
+)
 from omnibus_engine.harvesters.vault_browser import discover_obsidian_vaults, remember_obsidian_vault
 from omnibus_engine.kg.backstage_export import dump_backstage_yaml, export_backstage_entities
 from omnibus_engine.kg.curator import (
@@ -75,8 +79,17 @@ def register_kg_commands(subparsers: Any) -> None:
     p_add.add_argument("--id", required=True)
     p_add.add_argument("--label", default="")
     p_add.add_argument("--kind", default="service")
+    p_add.add_argument("--domain", default=None)
     p_add.add_argument("--tier", default="personal")
     p_add.add_argument("--summary", default="")
+    p_add.add_argument("--url", default="", help="Primary HTTPS/HTTP URL (Backstage, Grafana, GitLab, runbook).")
+    p_add.add_argument(
+        "--link",
+        action="append",
+        default=[],
+        help="Repeatable control-plane deep link ('Label=https://...' or 'Label|system=https://...').",
+    )
+    p_add.add_argument("--tags", default="", help="Comma-separated tags.")
     p_add.add_argument("--file", default=None)
     p_add.set_defaults(handler=_cmd_kg_add_node)
 
@@ -181,9 +194,53 @@ def _cmd_kg_link(args: argparse.Namespace) -> int:
     return _emit({"node_id": node_id, "label": resolved_label, "view": args.view, "depth": args.depth, "opscryer_url": url})
 
 
+def _parse_control_plane_links(raw_links: list[str]) -> list[dict[str, str]]:
+    parsed: list[dict[str, str]] = []
+    for item in raw_links:
+        text = str(item or "").strip()
+        if "=" not in text:
+            continue
+        left, raw_url = text.split("=", 1)
+        clean_url, warn = _sanitize_primary_url(raw_url)
+        if warn or not clean_url:
+            raise ValueError(f"Invalid --link URL '{raw_url}': {warn or 'must be http(s)'}")
+        if "|" in left:
+            label, system = left.split("|", 1)
+        else:
+            label, system = left, "web"
+        parsed.append({"label": label.strip() or clean_url, "url": clean_url, "system": system.strip() or "web"})
+    return parsed
+
+
 def _cmd_kg_add_node(args: argparse.Namespace) -> int:
     explicit = Path(args.file) if args.file else None
-    node = {"id": args.id, "label": args.label or args.id, "kind": args.kind, "summary": args.summary}
+    node: dict[str, Any] = {
+        "id": args.id,
+        "label": args.label or args.id,
+        "kind": args.kind,
+        "summary": args.summary,
+    }
+    if getattr(args, "domain", None):
+        node["domain"] = str(args.domain).strip()
+    raw_url = str(getattr(args, "url", "") or "").strip()
+    if raw_url:
+        clean_url, warn = _sanitize_primary_url(raw_url)
+        if warn or not clean_url:
+            _emit({"ok": False, "error": f"Invalid --url: {warn or 'must be http(s)'}"})
+            return 2
+        node["primary_url"] = clean_url
+    raw_links = list(getattr(args, "link", None) or [])
+    if raw_links:
+        try:
+            cp_links = _parse_control_plane_links(raw_links)
+        except ValueError as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 2
+        if cp_links:
+            node["control_plane_urls"] = cp_links
+    raw_tags = str(getattr(args, "tags", "") or "").strip()
+    if raw_tags:
+        node["tags"] = sorted({t.strip().lower() for t in raw_tags.split(",") if t.strip()})
     return _emit(upsert_curated_node(node, tier=args.tier, explicit_path=explicit))
 
 

@@ -33,7 +33,6 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Application Frameworks",
 ]
 dependencies = [
-    "meshworks>=2.0,<3.0",
     "cryptography>=42",
     "PyJWT[crypto]>=2.13.0,<3",
     "pyyaml>=6.0",
@@ -46,7 +45,19 @@ Issues = "https://github.com/nahallacman/omnibus/issues"
 Changelog = "https://github.com/nahallacman/omnibus/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
+meshworks = [
+    "meshworks>=2.0,<3.0",
+]
+recommended = [
+    "meshworks>=2.0,<3.0",
+]
 server = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.32,<1",
+    "pydantic>=2.9,<3",
+]
+full = [
+    "meshworks>=2.0,<3.0",
     "fastapi>=0.115,<1",
     "uvicorn>=0.32,<1",
     "pydantic>=2.9,<3",

@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import sys
 import time
+from typing import Iterator
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -68,7 +71,10 @@ def _bootstrap_import_paths() -> str:
                 sys.path.insert(0, str(cand))
                 mw_path = str(cand)
                 break
-        import meshworks  # noqa: F401
+        try:
+            import meshworks  # noqa: F401
+        except ImportError:
+            mw_path = ""
 
     py_paths = [str(SRC_DIR)]
     if mw_path and mw_path not in py_paths:
@@ -289,15 +295,39 @@ def verify_plugin_and_public_hygiene() -> dict[str, object]:
     }
 
 
+@contextmanager
+def _fallback_airgap_socket_trap() -> Iterator[None]:
+    """Pure-stdlib outbound socket/DNS block used when optional ``meshworks`` is not installed."""
+    orig_connect = socket.socket.connect
+    orig_create = socket.create_connection
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _blocked(*args: object, **kwargs: object) -> object:
+        raise PermissionError(f"AIRGAP_TRAP_BLOCKED: outbound network call blocked ({args[:2]})")
+
+    socket.socket.connect = _blocked  # type: ignore[method-assign]
+    socket.create_connection = _blocked  # type: ignore[assignment]
+    socket.getaddrinfo = _blocked  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        socket.socket.connect = orig_connect  # type: ignore[method-assign]
+        socket.create_connection = orig_create  # type: ignore[assignment]
+        socket.getaddrinfo = orig_getaddrinfo  # type: ignore[assignment]
+
+
 def run_unittest_dir(test_dir: Path, *, airgap_trap: bool = False) -> dict[str, object]:
-    from meshworks.airgap import enforce_airgap_socket_trap
+    try:
+        from meshworks.airgap import enforce_airgap_socket_trap as _trap
+    except ImportError:
+        _trap = _fallback_airgap_socket_trap
 
     loader = unittest.TestLoader()
     suite = loader.discover(start_dir=str(test_dir), pattern="test_*.py", top_level_dir=str(REPO_ROOT))
     runner = unittest.TextTestRunner(verbosity=2)
     started = time.perf_counter()
     if airgap_trap:
-        with enforce_airgap_socket_trap():
+        with _trap():
             result = runner.run(suite)
     else:
         result = runner.run(suite)

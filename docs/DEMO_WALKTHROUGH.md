@@ -20,10 +20,11 @@ What it executes automatically inside an isolated temporary `OMNIBUS_HOME`:
    - Seeds `deployment-standards` across `company`, `group`, and `personal` -> **`personal` wins** (legal override).
    - Seeds `observability-alerts` across `company` and `group` -> **`group` wins** (legal team override).
    - Seeds `secret-hygiene-floor` in `company` with `non_overridable: true` and attempts a `personal` override -> **blocked with `NON_OVERRIDABLE_SKILL_LOCK`**.
-3. **Zero-AI Obsidian vault harvest (`harvest_obsidian_vault` + `merge_obsidian_harvest`):**
-   - Indexes all 6 public notes in [`examples/sample-vault/`](../examples/sample-vault/) into the `personal` tier with YAML frontmatter (`kind`, `domain`, `mls_rank`, `compartments`) and `[[Wikilink]]` graph edges.
-   - Excludes `.obsidian/` and `Private/` automatically (`PRIVATE_CANARY_EXCLUDED` returns **`0` hits**).
-   - Redacts the synthetic 12-character test token `glpat-DEMO00001234` inside [`Security/Redaction_Proof.md`](../examples/sample-vault/Security/Redaction_Proof.md) to `[REDACTED_TOKEN]` before persisting to the personal KG.
+3. **Extensible Multi-Source Harvest (`git_layers` 4-layer Git repos + `obsidian_vault`):**
+   - Synthesizes a 4-layer Git setup (`company-platform-standards`, `payments-engineering`, `engineer-personal-playbook`, `checkout-service` with Backstage `catalog-info.yaml`, polyglot manifests, and runbooks) alongside [`examples/sample-vault/`](../examples/sample-vault/), registers both via `register_source`, and syncs them deterministically with zero AI calls (`sync_sources`).
+   - Emits a **`token_savings_comparison`** proving >98% token reduction (`naive_full_corpus_tokens_est` vs. bounded `omnibus_query` MCP output in single-digit ms).
+   - Lists ready-to-enable Phase 2 connectors (`kubernetes_live`, `gitlab_direct`, `backstage_gitlab`, `prometheus_metrics`, `harbor_registry`) and the `omnibus.harvesters` Python entry-point extension hook.
+   - Excludes `.obsidian/` and `Private/` automatically (`PRIVATE_CANARY_EXCLUDED` returns **`0` hits**) and redacts `glpat-DEMO00001234` inside [`Security/Redaction_Proof.md`](../examples/sample-vault/Security/Redaction_Proof.md) to `[REDACTED_TOKEN]`.
 4. **Boundary linting (`validate_all_tiers()`):** Verifies Bell-LaPadula no-write-down provenance, Vault-ref hygiene, and zero credential leaks across all tiers.
 5. **2-hop neighborhood traversal (`traverse_relations("Payments Service", depth=2)`):** Resolves 1-hop (`TLS Rotation`, `Precedence Policy`, `Home`) and 2-hop (`MLS Clearance Example`, `Redaction Proof`) neighbors and generates a ready-to-open OpsCryer deep link.
 
@@ -77,7 +78,8 @@ omnibus integrate antigravity   # Installs thin plugin/ bundle for agy CLI + GUI
 Once connected, open the **Omnibus Inspector** (`omnibus_open_inspector`) in any SEP-1865 GUI host (or get concise Markdown in CLI hosts):
 
 - **Precedence & Overrides tab:** Inspect winning tier overrides (`company < group < personal < project .ai/ < project_local`) alongside pinned `non_overridable` security locks.
-- **Knowledge Graph tab:** Search across all tiers, expand 2-hop inbound/outbound relations inline (`omnibus_relations`), and jump straight to OpsCryer.
+- **Sources tab:** Register and sync extensible multi-source harvesters (`git_layers`, `obsidian_vault`, `git_repo`, `markdown_docs`, plus ready-to-enable `kubernetes_live` and `gitlab_direct` connectors) and inspect raw indexed corpus bytes/tokens.
+- **Knowledge Graph tab:** Search across all tiers, expand 2-hop inbound/outbound relations inline (`omnibus_relations`), open clickable company source/control-plane links, and jump straight to OpsCryer.
 - **Obsidian Vault tab (Interactive Vault Browser):** Powered by `omnibus_browse_vault`, auto-discovers your local vaults as one-click chips, lets you browse folders and inspect secret-redacted `.md` note previews read-only (excluding `.obsidian`, `.trash`, `Private`, and binary/key files), and triggers one-click **Harvest Vault** directly into your personal tier.
 - **Empirical Proof tab:** Displays live measured telemetry from `omnibus_metrics`.
 

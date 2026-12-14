@@ -7,14 +7,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from meshworks.models import (
-    load_cast_models_registry,
-    resolve_cast_model_profile,
-)
-
 from omnibus_engine.kg.context_tree import build_default_decision_tree
 from omnibus_engine.skills.sync import discover_all_sources, regenerate_manifest, resolve_precedence
 from omnibus_engine.store.factory import OMNIBUS_ROOT, write_json_atomic
+
+
+def _load_mw_models() -> Any:
+    try:
+        from meshworks import models as mw_models
+
+        return mw_models
+    except ImportError as exc:
+        from omnibus_engine.integrations.meshworks_client import MeshworksNotInstalledError
+
+        raise MeshworksNotInstalledError(
+            "Optional companion package 'meshworks' (>=2.0) is required for cast-model predump bundles. "
+            'Install with `pip install "omnibus-engine[meshworks]"`.'
+        ) from exc
 
 DEFAULT_CAST_MODELS_PATH = OMNIBUS_ROOT / "config" / "cast-models.json"
 PREDUMP_SCHEMA_VERSION = "brain.predump.v2"
@@ -23,9 +32,10 @@ PREDUMP_SCHEMA_VERSION = "brain.predump.v2"
 def load_or_default_cast_models_config(config_path: Path | None = None) -> dict[str, Any]:
     """Load Omnibus's ``config/cast-models.json`` via ``meshworks.models``."""
     candidate = Path(config_path) if config_path is not None else DEFAULT_CAST_MODELS_PATH
+    mw_models = _load_mw_models()
     if candidate.is_file():
-        return load_cast_models_registry(models_config_path=candidate)
-    return load_cast_models_registry()
+        return mw_models.load_cast_models_registry(models_config_path=candidate)
+    return mw_models.load_cast_models_registry()
 
 
 def compile_predumped_skills_bundle(
@@ -48,7 +58,9 @@ def compile_predumped_skills_bundle(
     )
     models_cfg = load_or_default_cast_models_config(cfg_path)
     default_tier = str(models_cfg.get("default_tier") or "small_local")
-    default_profile = resolve_cast_model_profile(model_tier=default_tier, models_config_path=cfg_path)
+    default_profile = _load_mw_models().resolve_cast_model_profile(
+        model_tier=default_tier, models_config_path=cfg_path
+    )
 
     skills_dir = out / "skills"
     skills_dir.mkdir(parents=True, exist_ok=True)

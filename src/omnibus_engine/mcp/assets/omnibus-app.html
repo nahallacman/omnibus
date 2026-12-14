@@ -236,7 +236,7 @@
 </head>
 <body>
   <div class="header">
-    <div class="brand">Omnibus <span class="subtitle">Precedence • Knowledge Graph • Vault Browser • Proof</span></div>
+    <div class="brand">Omnibus <span class="subtitle">Precedence • Sources • Knowledge Graph • Vault Browser • Proof</span></div>
     <div class="header-actions">
       <span class="badge conn-connecting" id="connBadge" title="MCP host bridge connection status">Connecting...</span>
       <button class="secondary" id="refreshBtn" type="button">Refresh</button>
@@ -247,6 +247,7 @@
 
   <div class="tabs" role="tablist">
     <button class="tab active" data-tab="overrides" type="button">Precedence &amp; Overrides</button>
+    <button class="tab" data-tab="sources" type="button">Sources</button>
     <button class="tab" data-tab="graph" type="button">Knowledge Graph</button>
     <button class="tab" data-tab="obsidian" type="button">Obsidian Vault</button>
     <button class="tab" data-tab="metrics" type="button">Empirical Proof</button>
@@ -259,6 +260,19 @@
     </div>
     <div class="kpi-grid" id="overrideKpis"></div>
     <div class="card-list" id="overrideList"></div>
+  </section>
+
+  <section class="panel" id="panel-sources">
+    <div class="row">
+      <input id="srcIdInput" type="text" placeholder="Source ID (e.g. team-repo or work-4layer)">
+      <input id="srcPathInput" type="text" placeholder="Local repo / vault / docs path">
+      <button class="secondary" id="addGitSrcBtn" type="button">Add Git Repo</button>
+      <button class="primary" id="syncAllSourcesBtn" type="button">Sync All Sources</button>
+    </div>
+    <div class="kpi-grid" id="sourcesKpis"></div>
+    <div class="card-list" id="sourcesList"></div>
+    <div class="hop-title">Extensible Harvester Plugins</div>
+    <div class="card-list" id="sourceTypesList"></div>
   </section>
 
   <section class="panel" id="panel-graph">
@@ -599,6 +613,12 @@
       actions.appendChild(delveBtn);
       const opsBtn = makeExternalOpenBtn(m.opscryer_url, "Open in OpsCryer");
       if (opsBtn) actions.appendChild(opsBtn);
+      const primaryBtn = makeExternalOpenBtn(m.primary_url, "Open Source Link");
+      if (primaryBtn) actions.appendChild(primaryBtn);
+      (m.control_plane_urls || []).slice(0, 3).forEach(function (lnk) {
+        const cpBtn = makeExternalOpenBtn(lnk && lnk.url, (lnk && lnk.label) || "Open Link");
+        if (cpBtn) actions.appendChild(cpBtn);
+      });
       const obsBtn = makeExternalOpenBtn(m.metadata && m.metadata.local_uri, "Copy Obsidian URI");
       if (obsBtn) actions.appendChild(obsBtn);
       card.appendChild(actions);
@@ -825,6 +845,70 @@
     });
   }
 
+  function renderSources(data) {
+    const kpis = document.getElementById("sourcesKpis");
+    const list = document.getElementById("sourcesList");
+    const typesBox = document.getElementById("sourceTypesList");
+    clear(kpis);
+    clear(list);
+    clear(typesBox);
+    if (!data || data.ok === false) {
+      list.appendChild(el("div", "empty", "Click Sync All Sources or add a 4-layer Git repo / Obsidian source above."));
+      return;
+    }
+    const corpus = data.corpus || {};
+    addKpi(kpis, "Sources", corpus.sources_registered || 0, (corpus.sources_synced || 0) + " synced");
+    addKpi(kpis, "Files Indexed", corpus.files_indexed || 0, "Zero-AI deterministic");
+    addKpi(kpis, "Raw Corpus", Math.round((corpus.corpus_bytes_indexed || 0) / 1024) + " KB", "~" + (corpus.estimated_corpus_tokens || 0) + " tokens");
+    addKpi(kpis, "Graph Nodes", corpus.nodes_indexed || 0, (corpus.types_active || []).join(", ") || "ready");
+
+    const sources = data.sources || [];
+    if (!sources.length) {
+      list.appendChild(el("div", "empty", "No external sources registered yet. Use `omnibus sources add` or Add Git Repo above."));
+    } else {
+      sources.forEach(function (src) {
+        const card = el("div", "card");
+        const top = el("div", "card-top");
+        top.appendChild(el("div", "card-title", src.id + " [" + src.type + "]"));
+        const badges = el("div");
+        badges.appendChild(el("span", "badge " + (src.tier || "company"), src.tier || "company"));
+        badges.appendChild(document.createTextNode(" "));
+        badges.appendChild(el("span", "badge override", src.last_status || "pending"));
+        top.appendChild(badges);
+        card.appendChild(top);
+        const st = src.last_stats || {};
+        card.appendChild(el("div", "card-desc mono", (st.nodes || 0) + " nodes | " + (st.edges || 0) + " edges | " + (st.files_scanned || 0) + " files | " + (st.source_bytes_scanned || 0) + " B"));
+        const actions = el("div", "card-actions");
+        const syncBtn = el("button", "action-btn", "Sync Source");
+        syncBtn.type = "button";
+        syncBtn.addEventListener("click", function () {
+          callTool("omnibus_sources", { action: "sync", id: src.id }).then(function () {
+            return callTool("omnibus_sources", { action: "list" }).then(renderSources);
+          });
+        });
+        actions.appendChild(syncBtn);
+        card.appendChild(actions);
+        list.appendChild(card);
+      });
+    }
+
+    (data.types || []).forEach(function (t) {
+      const card = el("div", "card");
+      const top = el("div", "card-top");
+      top.appendChild(el("div", "card-title", t.plugin_id));
+      const badges = el("div");
+      badges.appendChild(el("span", "badge " + (t.stage === "core" ? "override" : "group"), t.stage || "core"));
+      if (t.requires_auth) {
+        badges.appendChild(document.createTextNode(" "));
+        badges.appendChild(el("span", "badge lock", "auth"));
+      }
+      top.appendChild(badges);
+      card.appendChild(top);
+      if (t.description) card.appendChild(el("div", "card-desc", t.description));
+      typesBox.appendChild(card);
+    });
+  }
+
   function renderMetrics(m) {
     const kpis = document.getElementById("metricsKpis");
     const details = document.getElementById("metricsDetails");
@@ -832,14 +916,20 @@
     clear(details);
     if (!m || !m.mcp) { details.appendChild(el("div", "empty", "No telemetry events recorded yet.")); return; }
     addKpi(kpis, "MCP Calls", m.mcp.calls, "p50 " + m.mcp.p50_latency_ms + "ms / p95 " + m.mcp.p95_latency_ms + "ms");
-    addKpi(kpis, "Tokens Saved", m.context_efficiency.estimated_tokens_saved, m.context_efficiency.context_reduction_pct + "% vs raw KG");
+    addKpi(kpis, "Tokens Saved (KG)", m.context_efficiency.estimated_tokens_saved, m.context_efficiency.context_reduction_pct + "% vs raw KG");
+    if (m.context_efficiency.corpus_bytes_total > 0) {
+      addKpi(kpis, "Tokens Saved (Corpus)", m.context_efficiency.estimated_corpus_tokens_saved, m.context_efficiency.corpus_reduction_pct + "% vs raw company docs");
+    }
     addKpi(kpis, "Hooks Blocked", m.hooks.violations_blocked, m.hooks.pre_tool_checks + " checks (" + m.hooks.p50_latency_ms + "ms p50)");
     addKpi(kpis, "Overrides & Locks", m.governance.overrides_resolved, m.governance.non_overridable_locks_enforced + " locks enforced");
     addKpi(kpis, "Obsidian Notes", m.obsidian.notes_indexed, m.obsidian.secrets_redacted + " secrets redacted");
+    if (m.sources && m.sources.syncs > 0) {
+      addKpi(kpis, "Sources Synced", m.sources.syncs, m.sources.files_indexed + " files / " + Math.round((m.sources.corpus_bytes_indexed || 0) / 1024) + " KB");
+    }
 
     const card = el("div", "card");
     card.appendChild(el("div", "card-title", "Telemetry Ledger Breakdown"));
-    card.appendChild(el("div", "card-desc", "Events: " + m.events_recorded + " | Raw KG bytes avoided: " + m.context_efficiency.context_bytes_saved + " | Sessions: " + m.hooks.sessions_started));
+    card.appendChild(el("div", "card-desc", "Events: " + m.events_recorded + " | Raw KG bytes avoided: " + m.context_efficiency.context_bytes_saved + " | Corpus bytes avoided: " + (m.context_efficiency.corpus_bytes_saved || 0) + " | Sessions: " + m.hooks.sessions_started));
     details.appendChild(card);
   }
 
@@ -857,6 +947,7 @@
     hydrated = true;
     if (data.tab) switchTab(data.tab);
     if (data.overrides) renderOverrides(data.overrides);
+    if (data.sources) renderSources(data.sources);
     if (data.recent_matches) renderGraph(data.recent_matches);
     if (data.vault_browser) renderVaultBrowser(data.vault_browser);
     if (data.metrics) renderMetrics(data.metrics);
@@ -896,6 +987,8 @@
       switchTab(t);
       if (t === "obsidian") {
         browseDir(document.getElementById("vaultInput").value.trim());
+      } else if (t === "sources") {
+        callTool("omnibus_sources", { action: "list" }).then(renderSources);
       }
     });
   });
@@ -905,6 +998,23 @@
   bindEnterKey("workspaceInput", triggerResolve);
   bindEnterKey("queryInput", triggerSearch);
   bindEnterKey("vaultInput", triggerBrowse);
+  document.getElementById("addGitSrcBtn").addEventListener("click", function () {
+    const sid = document.getElementById("srcIdInput").value.trim();
+    const spath = document.getElementById("srcPathInput").value.trim();
+    if (!sid || !spath) { showError("Enter both a Source ID and a local repository path."); return; }
+    callTool("omnibus_sources", { action: "add", id: sid, type: "git_repo", tier: "company", config: { path: spath } }).then(function (r) {
+      if (r && r.ok !== false) {
+        return callTool("omnibus_sources", { action: "sync", id: sid }).then(function () {
+          return callTool("omnibus_sources", { action: "list" }).then(renderSources);
+        });
+      }
+    });
+  });
+  document.getElementById("syncAllSourcesBtn").addEventListener("click", function () {
+    callTool("omnibus_sources", { action: "sync" }).then(function () {
+      return callTool("omnibus_sources", { action: "list" }).then(renderSources);
+    });
+  });
   document.getElementById("harvestBtn").addEventListener("click", function () {
     const v = document.getElementById("vaultInput").value.trim();
     if (!v) { showError("Select a detected vault or click Browse to pick a folder first."); return; }

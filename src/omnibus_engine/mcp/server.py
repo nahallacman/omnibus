@@ -32,12 +32,20 @@ from omnibus_engine.mcp.framing import (
     _write_message,
 )
 from omnibus_engine.mcp.metrics import MetricsLedger, resolve_metrics_path
+from omnibus_engine.mcp.source_tools import (
+    SOURCES_TOOL_DEFINITION,
+    build_curated_node_payload,
+    build_inspector_sources_snapshot,
+    estimate_corpus_bytes,
+    format_sources_markdown,
+    handle_omnibus_sources,
+)
 from omnibus_engine.platform.tier_storage import resolve_tier_kg_file, resolve_workstation_tier_dirs
 from omnibus_engine.skills.sync import TIER_PRECEDENCE, discover_all_sources, resolve_precedence
 from omnibus_engine.store.factory import write_json_atomic
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
-_VALID_INSPECTOR_TABS = frozenset({"overrides", "graph", "obsidian", "metrics"})
+_VALID_INSPECTOR_TABS = frozenset({"overrides", "graph", "sources", "obsidian", "metrics"})
 _VALID_BROWSE_ACTIONS = frozenset({"browse", "preview"})
 
 # Standard SEP-1865 MCP App UI URI + optional progressive host entrypoint hints (ignored by other hosts).
@@ -57,7 +65,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         ),
         "inputSchema": {"type": "object", "properties": {
             "workspace": {"type": "string", "description": "Optional workspace path to inspect .ai/ overrides."},
-            "tab": {"type": "string", "enum": ["overrides", "graph", "obsidian", "metrics"], "description": "Initial inspector view tab."},
+            "tab": {"type": "string", "enum": ["overrides", "graph", "sources", "obsidian", "metrics"], "description": "Initial inspector view tab."},
         }},
         "_meta": _INSPECTOR_META,
     },
@@ -107,7 +115,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "required": ["id"], "properties": {
             "id": {"type": "string"}, "label": {"type": "string"}, "kind": {"type": "string", "default": "service"},
             "tier": {"type": "string", "enum": ["personal", "group", "company"], "default": "personal"},
+            "domain": {"type": "string"},
             "summary": {"type": "string", "default": ""},
+            "primary_url": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "control_plane_urls": {"type": "array", "items": {"type": "object"}},
         }},
     },
     {
@@ -152,6 +164,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "limit": {"type": "integer", "minimum": 1, "maximum": 300, "default": 120},
         }},
     },
+    SOURCES_TOOL_DEFINITION,
     {
         "name": "omnibus_metrics", "title": "Empirical Proof Scorecard",
         "description": (
@@ -282,13 +295,19 @@ def _format_cli_markdown(tool_name: str, payload: dict[str, Any]) -> str:
         ctx = payload["context_efficiency"]
         gov = payload["governance"]
         obs = payload["obsidian"]
+        src_block = ""
+        if ctx.get("corpus_bytes_total", 0) > 0:
+            src_block = (
+                f"\n- **vs. Multi-Source Corpus:** {ctx.get('corpus_bytes_saved', 0)} bytes "
+                f"(~{ctx.get('estimated_corpus_tokens_saved', 0)} tokens, {ctx.get('corpus_reduction_pct', 0.0)}% saved)"
+            )
         return (
             "## Omnibus Empirical Proof Scorecard\n"
             f"- **MCP Calls:** {mcp['calls']} (errors: {mcp['errors']}, p50: {mcp['p50_latency_ms']}ms, p95: {mcp['p95_latency_ms']}ms)\n"
             f"- **Hooks:** {hooks['sessions_started']} sessions, {hooks['pre_tool_checks']} PreToolUse checks, "
             f"**{hooks['violations_blocked']} violations blocked** (p50: {hooks['p50_latency_ms']}ms)\n"
             f"- **Context Saved:** {ctx['context_bytes_saved']} bytes (~{ctx['estimated_tokens_saved']} tokens, "
-            f"{ctx['context_reduction_pct']}% reduction vs raw KG reads)\n"
+            f"{ctx['context_reduction_pct']}% reduction vs raw KG reads){src_block}\n"
             f"- **Governance:** {gov['overrides_resolved']} local overrides resolved, "
             f"{gov['non_overridable_locks_enforced']} non-overridable locks enforced\n"
             f"- **Obsidian:** {obs['harvests']} harvests, {obs['notes_indexed']} notes, "
@@ -304,12 +323,19 @@ def _format_cli_markdown(tool_name: str, payload: dict[str, Any]) -> str:
         for blk in payload["blocked_overrides"][:10]:
             lines.append(f"- LOCKED `{blk['skill_id']}`: `{blk['locked_tier']}` blocked `{blk['blocked_tier']}` ({blk['reason']})")
         return "\n".join(lines)
+    if tool_name == "omnibus_sources":
+        return format_sources_markdown(payload)
     if tool_name == "omnibus_query":
         matches = payload.get("matched_nodes") or payload.get("matches") or []
         lines = [f"Found {len(matches)} match(es) for `{payload.get('query', '')}`:"]
         for m in matches[:10]:
-            link = f" ([OpsCryer]({m['opscryer_url']}))" if m.get("opscryer_url") else ""
-            lines.append(f"- `{m.get('id')}` [{m.get('tier', 'personal')}/{m.get('kind', 'node')}]: {m.get('label', '')}{link} — {m.get('summary', '')}")
+            links: list[str] = []
+            if m.get("primary_url"):
+                links.append(f"[Link]({m['primary_url']})")
+            if m.get("opscryer_url"):
+                links.append(f"[OpsCryer]({m['opscryer_url']})")
+            link_str = f" ({' | '.join(links)})" if links else ""
+            lines.append(f"- `{m.get('id')}` [{m.get('tier', 'personal')}/{m.get('kind', 'node')}]: {m.get('label', '')}{link_str} — {m.get('summary', '')}")
         return "\n".join(lines)
     if tool_name == "omnibus_relations":
         if not payload.get("found"):
@@ -352,6 +378,7 @@ class OmnibusMCPServer:
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         started = time.perf_counter()
         raw_bytes = 0
+        corpus_bytes = 0
         extra_metrics: dict[str, Any] = {}
         ok = True
         try:
@@ -371,6 +398,7 @@ class OmnibusMCPServer:
                     "tab": tab,
                     "status": status,
                     "overrides": overrides,
+                    "sources": build_inspector_sources_snapshot(),
                     "metrics": metrics,
                     "recent_matches": query_unified_knowledge("", limit=20).get("matched_nodes", []),
                     "vault_browser": vb,
@@ -384,12 +412,14 @@ class OmnibusMCPServer:
                 payload = curator_status()
             elif name == "omnibus_query":
                 raw_bytes = _estimate_raw_kg_bytes()
+                corpus_bytes = estimate_corpus_bytes()
                 q = str(arguments.get("query") or "")
                 limit = _validate_int_arg(arguments.get("limit"), 8, min_val=1, max_val=50, name="limit")
                 safe_url = _validate_opscryer_url(arguments.get("opscryer_url"))
                 payload = query_unified_knowledge(q, limit=limit, opscryer_base_url=safe_url)
             elif name == "omnibus_relations":
                 raw_bytes = _estimate_raw_kg_bytes()
+                corpus_bytes = estimate_corpus_bytes()
                 safe_url = _validate_opscryer_url(arguments.get("opscryer_url"))
                 payload = traverse_relations(
                     str(arguments.get("node") or ""),
@@ -413,13 +443,7 @@ class OmnibusMCPServer:
                 }
             elif name == "omnibus_add_node":
                 tier = str(arguments.get("tier") or "personal")
-                node = {
-                    "id": str(arguments["id"]),
-                    "label": str(arguments.get("label") or arguments["id"]),
-                    "kind": str(arguments.get("kind") or "service"),
-                    "summary": str(arguments.get("summary") or ""),
-                }
-                payload = upsert_curated_node(node, tier=tier)
+                payload = upsert_curated_node(build_curated_node_payload(arguments), tier=tier)
             elif name == "omnibus_add_edge":
                 payload = add_curated_edge(
                     str(arguments["source"]),
@@ -503,6 +527,8 @@ class OmnibusMCPServer:
                         arguments.get("path"),
                         limit=_validate_int_arg(arguments.get("limit"), 120, min_val=1, max_val=300, name="limit"),
                     )
+            elif name == "omnibus_sources":
+                payload = handle_omnibus_sources(arguments, data_dir=self.data_dir)
             elif name == "omnibus_metrics":
                 payload = self.ledger.summarize()
             else:
@@ -523,6 +549,8 @@ class OmnibusMCPServer:
                 raw_bytes=raw_bytes,
                 payload_bytes=payload_bytes,
                 bytes_avoided=max(0, raw_bytes - payload_bytes) if raw_bytes > 0 else 0,
+                corpus_bytes=corpus_bytes,
+                corpus_bytes_avoided=max(0, corpus_bytes - payload_bytes) if corpus_bytes > 0 else 0,
                 **extra_metrics,
             )
         return {

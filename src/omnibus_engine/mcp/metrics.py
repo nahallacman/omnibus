@@ -83,6 +83,8 @@ class MetricsLedger:
         total_bytes_avoided = 0
         total_payload_bytes = 0
         total_raw_bytes = 0
+        total_corpus_bytes = 0
+        total_corpus_bytes_avoided = 0
         mcp_calls = 0
         mcp_errors = 0
         hook_runs = 0
@@ -94,6 +96,12 @@ class MetricsLedger:
         obsidian_notes_indexed = 0
         obsidian_edges_indexed = 0
         secrets_redacted = 0
+        source_syncs = 0
+        source_files_indexed = 0
+        source_corpus_bytes_indexed = 0
+        source_nodes_indexed = 0
+        source_edges_indexed = 0
+        source_types_synced: set[str] = set()
 
         for ev in events:
             etype = str(ev.get("event") or "")
@@ -109,9 +117,13 @@ class MetricsLedger:
                 raw_b = int(ev.get("raw_bytes", 0) or 0)
                 pay_b = int(ev.get("payload_bytes", 0) or 0)
                 avoided = int(ev.get("bytes_avoided", max(0, raw_b - pay_b)) or 0)
+                corp_b = int(ev.get("corpus_bytes", 0) or 0)
+                corp_avoided = int(ev.get("corpus_bytes_avoided", max(0, corp_b - pay_b) if corp_b > 0 else 0) or 0)
                 total_raw_bytes += max(0, raw_b)
                 total_payload_bytes += max(0, pay_b)
                 total_bytes_avoided += max(0, avoided)
+                total_corpus_bytes += max(0, corp_b)
+                total_corpus_bytes_avoided += max(0, corp_avoided)
                 overrides_resolved += int(ev.get("overrides_count", 0) or 0)
                 locks_enforced += int(ev.get("locks_count", 0) or 0)
             elif etype == "hook_pre_tool_use":
@@ -134,11 +146,26 @@ class MetricsLedger:
                 obsidian_notes_indexed += int(ev.get("notes_indexed", 0) or 0)
                 obsidian_edges_indexed += int(ev.get("edges_indexed", 0) or 0)
                 secrets_redacted += int(ev.get("secrets_redacted", 0) or 0)
+            elif etype == "source_sync":
+                source_syncs += 1
+                source_files_indexed += int(ev.get("files_scanned", 0) or 0)
+                source_corpus_bytes_indexed += int(ev.get("source_bytes_scanned", 0) or 0)
+                source_nodes_indexed += int(ev.get("nodes_indexed", 0) or 0)
+                source_edges_indexed += int(ev.get("edges_indexed", 0) or 0)
+                stype = str(ev.get("source_type") or "").strip()
+                if stype:
+                    source_types_synced.add(stype)
 
         estimated_tokens_saved = total_bytes_avoided // 4
         reduction_pct = (
             round((total_bytes_avoided / total_raw_bytes) * 100.0, 1)
             if total_raw_bytes > 0
+            else 0.0
+        )
+        estimated_corpus_tokens_saved = total_corpus_bytes_avoided // 4
+        corpus_reduction_pct = (
+            round((total_corpus_bytes_avoided / total_corpus_bytes) * 100.0, 1)
+            if total_corpus_bytes > 0
             else 0.0
         )
 
@@ -166,6 +193,10 @@ class MetricsLedger:
                 "context_bytes_saved": total_bytes_avoided,
                 "estimated_tokens_saved": estimated_tokens_saved,
                 "context_reduction_pct": reduction_pct,
+                "corpus_bytes_total": total_corpus_bytes,
+                "corpus_bytes_saved": total_corpus_bytes_avoided,
+                "estimated_corpus_tokens_saved": estimated_corpus_tokens_saved,
+                "corpus_reduction_pct": corpus_reduction_pct,
             },
             "governance": {
                 "overrides_resolved": overrides_resolved,
@@ -176,6 +207,14 @@ class MetricsLedger:
                 "notes_indexed": obsidian_notes_indexed,
                 "edges_indexed": obsidian_edges_indexed,
                 "secrets_redacted": secrets_redacted,
+            },
+            "sources": {
+                "syncs": source_syncs,
+                "files_indexed": source_files_indexed,
+                "corpus_bytes_indexed": source_corpus_bytes_indexed,
+                "nodes_indexed": source_nodes_indexed,
+                "edges_indexed": source_edges_indexed,
+                "types_synced": sorted(source_types_synced),
             },
         }
 

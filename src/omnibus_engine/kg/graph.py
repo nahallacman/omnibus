@@ -10,9 +10,75 @@ from pathlib import Path
 import re
 from typing import Any, Iterable
 
-from meshworks.graph import KnowledgeGraph, build_ecosystem_knowledge_graph
-
 from omnibus_engine.store.factory import write_json_atomic
+
+try:
+    from meshworks.graph import KnowledgeGraph, build_ecosystem_knowledge_graph
+except ImportError:  # pragma: no cover - exercised in standalone no-meshworks tests
+
+    class KnowledgeGraph:  # type: ignore[no-redef]
+        """Lightweight standalone KnowledgeGraph fallback when optional ``meshworks`` is not installed."""
+
+        def __init__(
+            self,
+            nodes: Iterable[dict[str, Any]] | None = None,
+            edges: Iterable[dict[str, Any]] | None = None,
+        ) -> None:
+            self.nodes: dict[str, dict[str, Any]] = {}
+            self.edges: list[dict[str, Any]] = []
+            for node in nodes or ():
+                if isinstance(node, dict) and node.get("id"):
+                    self.nodes[str(node["id"])] = dict(node)
+            for edge in edges or ():
+                if isinstance(edge, dict):
+                    self.edges.append(dict(edge))
+
+        def add_node(self, node_id: str, **attrs: Any) -> dict[str, Any]:
+            entry = {"id": str(node_id), **attrs}
+            self.nodes[str(node_id)] = entry
+            return entry
+
+        def add_edge(self, source: str, target: str, relation: str = "depends_on", **metadata: Any) -> dict[str, Any]:
+            edge = {"source": str(source), "target": str(target), "relation": str(relation), "metadata": metadata}
+            self.edges.append(edge)
+            return edge
+
+        def to_dict(self) -> dict[str, Any]:
+            node_list = [self.nodes[k] for k in sorted(self.nodes)]
+            return {"nodes": node_list, "edges": list(self.edges)}
+
+    def build_ecosystem_knowledge_graph(  # type: ignore[misc]
+        *,
+        manifest_path: Path | None = None,
+        watch_state_path: Path | None = None,
+        alerts_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Minimal standalone ecosystem KG builder when optional ``meshworks`` is absent."""
+        nodes: list[dict[str, Any]] = []
+        edges: list[dict[str, Any]] = []
+        if manifest_path is not None and Path(manifest_path).is_file():
+            raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for skill in raw.get("skills") or []:
+                    if isinstance(skill, dict) and skill.get("id"):
+                        nodes.append({
+                            "id": f"skill:{skill['id']}",
+                            "label": str(skill.get("name") or skill["id"]),
+                            "kind": "skill",
+                            "tier": str(skill.get("tier") or "company"),
+                            "summary": str(skill.get("description") or ""),
+                        })
+        return {
+            "schema_version": "2.0.0",
+            "standalone_fallback": True,
+            "sources": {
+                "manifest_path": str(manifest_path) if manifest_path else "",
+                "watch_state_path": str(watch_state_path) if watch_state_path else "",
+                "alerts_path": str(alerts_path) if alerts_path else "",
+            },
+            "nodes": nodes,
+            "edges": edges,
+        }
 
 SPATIAL_SCHEMA_VERSION = "1.0-separable-spatial-graph-contract"
 SPATIAL_DOMAINS: tuple[str, ...] = (

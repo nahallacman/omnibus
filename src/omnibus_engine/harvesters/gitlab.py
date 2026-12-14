@@ -8,7 +8,12 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from omnibus_engine.harvesters.registry import HarvestContext, HarvesterPlugin, HarvestResult
+from omnibus_engine.harvesters.registry import (
+    HarvestContext,
+    HarvesterPlugin,
+    HarvestResult,
+    build_harvester_ssl_context,
+)
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
 
 
@@ -16,6 +21,12 @@ class _BaseGitLabHarvester(HarvesterPlugin):
     """Shared authenticated GitLab API v4 client with fail-closed 401/403 suppression."""
 
     requires_auth = True
+    default_tier = "company"
+    stage = "connector"
+    config_schema: dict[str, Any] = {
+        "gitlab_url": "GitLab instance base URL (e.g. https://gitlab.company.example.org)",
+        "token_env": "Environment variable holding a read-only GitLab PAT",
+    }
 
     def __init__(self, base_url: str = "") -> None:
         self.base_url = base_url.rstrip("/")
@@ -38,7 +49,7 @@ class _BaseGitLabHarvester(HarvesterPlugin):
             return status, (json.loads(body.decode("utf-8")) if body else [])
         req = Request(url, headers=headers)
         try:
-            with urlopen(req, timeout=10) as resp:  # noqa: S310
+            with urlopen(req, timeout=10, context=build_harvester_ssl_context()) as resp:  # noqa: S310
                 return int(getattr(resp, "status", 200)), json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
             return int(exc.code), None

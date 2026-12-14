@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# Core + ASGI server + Postgres runtime requirements for Omnibus v2 container & CI builds.
-# Air-gapped builds override via: pip install --no-index --find-links=/wheelhouse ".[server,postgres]"
-meshworks>=2.0,<3.0
+# Core + optional recommended companion (meshworks) + ASGI server + Postgres runtime requirements.
+# Standalone core install (`pip install .`) needs only cryptography, PyJWT[crypto], and pyyaml.
+# Air-gapped builds override via: pip install --no-index --find-links=/wheelhouse ".[full,postgres]"
 cryptography>=42
 PyJWT[crypto]>=2.13.0,<3
 pyyaml>=6.0
+# Optional (recommended) companion execution & air-gap suite:
+# meshworks>=2.0,<3.0
 fastapi>=0.115,<1
 uvicorn>=0.32,<1
 pydantic>=2.9,<3

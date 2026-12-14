@@ -10,7 +10,33 @@ permissions:
   contents: read
 
 jobs:
+  verify-standalone:
+    name: Standalone Plugin & Multi-Source (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install standalone omnibus-engine (without optional meshworks)
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --no-build-isolation .
+      - name: Verify standalone CLI, extensible sources, Antigravity adapter, and 60s demo
+        run: |
+          omnibus --version
+          omnibus sources types
+          omnibus integrate antigravity --print-only
+          python scripts/demo_quickstart.py
+          python -m unittest tests/unit/test_extensible_sources_and_optional_meshworks.py tests/unit/test_mcp_hooks_adapters_and_metrics.py tests/unit/test_obsidian_vault_harvester.py tests/unit/test_vault_browser_and_app_ui.py -v
+
   verify:
+    name: Full Ecosystem Parity with Recommended Meshworks (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -18,7 +44,7 @@ jobs:
         python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Checkout public meshworks dependency
+      - name: Checkout optional recommended meshworks companion
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: nahallacman/meshworks
@@ -27,19 +53,24 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install core and server dependencies
+      - name: Install core, recommended meshworks, and server dependencies
         run: |
           python -m pip install --no-deps ./_deps/meshworks
           rm -rf _deps
           python -m pip install "cryptography>=42" "PyJWT[crypto]>=2.13.0,<3" "pyyaml>=6.0" "fastapi>=0.115,<1" "pydantic>=2.9,<3" "httpx>=0.27"
       - name: Run Omnibus v2 offline verification gate
         run: python scripts/ci_verify.py
+      - name: Run empirical multi-source benchmark and 60s showcase
+        run: |
+          python scripts/benchmark_mcp_and_hooks.py
+          python scripts/demo_quickstart.py
       - name: Verify package build and CLI entrypoint
         run: |
           python -m pip install "setuptools>=68"
           python -m pip install --no-deps --no-build-isolation .
           omnibus --version
           omnibus kg --help
+          omnibus sources --help
           omnibus metrics
           omnibus-mcp --help
           omnibus-hook --help

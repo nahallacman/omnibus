@@ -546,6 +546,13 @@ def harvest_obsidian_vault(
         for ref_id in parsed["brain_refs"]:
             _add_edge(nid, ref_id, "relates_to", {"cross_link": True, "kind": "brain_ref"})
 
+    total_bytes_scanned = 0
+    for rec in note_records:
+        try:
+            total_bytes_scanned += int(rec["file"].stat().st_size)
+        except OSError:
+            continue
+
     nodes.sort(key=lambda item: str(item["id"]))
     edges.sort(key=lambda item: (str(item["source"]), str(item["target"]), str(item["relation"])))
     return {
@@ -554,7 +561,7 @@ def harvest_obsidian_vault(
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "graph_revision": compute_graph_revision(nodes, edges),
         "node_count": len(nodes), "edge_count": len(edges), "warnings": warnings,
-        "stats": {"files_scanned": len(md_files), "cache_hits": cache_hits, "cache_misses": cache_misses, "skipped_symlinks": skipped_symlinks, "skipped_excluded": skipped_excluded, "skipped_unsafe": skipped_unsafe},
+        "stats": {"files_scanned": len(md_files), "source_bytes_scanned": total_bytes_scanned, "cache_hits": cache_hits, "cache_misses": cache_misses, "skipped_symlinks": skipped_symlinks, "skipped_excluded": skipped_excluded, "skipped_unsafe": skipped_unsafe},
         "nodes": nodes, "edges": edges,
     }
 
@@ -563,7 +570,12 @@ class ObsidianVaultHarvester(HarvesterPlugin):
     """Harvests local Obsidian vaults into personal-tier Knowledge Graph nodes and edges."""
 
     plugin_id, requires_auth = "obsidian_vault", False
+    default_tier, stage = "personal", "core"
     description = "Harvests local Obsidian/Markdown vaults into personal-tier KG nodes and edges."
+    config_schema: dict[str, Any] = {
+        "vault": "Path to local Obsidian vault directory",
+        "exclude_dirs": "Optional list of extra directory names to exclude",
+    }
 
     def __init__(self, vault_path: Path | str | None = None, *, exclude_dirs: Iterable[str] | None = None, include_local_uri: bool = True) -> None:
         self._vault_path = Path(vault_path) if vault_path is not None else None
@@ -571,14 +583,14 @@ class ObsidianVaultHarvester(HarvesterPlugin):
         self._cache: dict[str, dict[str, Any]] = {}
 
     def harvest(self, ctx: HarvestContext) -> HarvestResult:
-        vault_opt = ctx.options.get("obsidian_vault") or self._vault_path
+        vault_opt = ctx.options.get("obsidian_vault") or ctx.options.get("vault") or ctx.options.get("path") or self._vault_path
         if not vault_opt:
             return HarvestResult(plugin_id=self.plugin_id, status="ok", nodes=[], edges=[])
         opt_cache = ctx.options.get("obsidian_cache")
         try:
             doc = harvest_obsidian_vault(
                 vault_opt,
-                exclude_dirs=ctx.options.get("obsidian_exclude_dirs", self._exclude_dirs),
+                exclude_dirs=ctx.options.get("obsidian_exclude_dirs", ctx.options.get("exclude_dirs", self._exclude_dirs)),
                 include_local_uri=bool(ctx.options.get("obsidian_include_local_uri", self._include_local_uri)),
                 cache=opt_cache if isinstance(opt_cache, dict) else self._cache,
             )

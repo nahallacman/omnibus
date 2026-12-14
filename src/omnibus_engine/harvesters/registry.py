@@ -6,8 +6,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from importlib.metadata import entry_points
 import json
+import os
 from pathlib import Path
+import ssl
 from typing import Any, Callable, Sequence
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -52,12 +55,29 @@ class HarvestResult:
         }
 
 
+def build_harvester_ssl_context() -> ssl.SSLContext:
+    """Create a strict TLS >= 1.2 SSLContext honoring corporate CA bundles (``SSL_CERT_FILE`` / ``REQUESTS_CA_BUNDLE``)."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    for env_key in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+        ca_path = os.environ.get(env_key, "").strip()
+        if ca_path and Path(ca_path).is_file():
+            ctx.load_verify_locations(cafile=ca_path)
+            break
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    return ctx
+
+
 class HarvesterPlugin(ABC):
     """Base contract for deterministic Zero-AI topology/telemetry harvesters."""
 
     plugin_id: str = "base"
     description: str = ""
     requires_auth: bool = False
+    default_tier: str = "company"
+    stage: str = "core"
+    config_schema: dict[str, Any] = {}
 
     @abstractmethod
     def harvest(self, ctx: HarvestContext) -> HarvestResult:
@@ -171,7 +191,7 @@ class HttpProbesHarvester(HarvesterPlugin):
                     code, _ = ctx.http_fetcher(url, {})
                 else:
                     req = Request(url, headers={"User-Agent": "omnibus-engine/2.0"})
-                    with urlopen(req, timeout=5) as resp:  # noqa: S310
+                    with urlopen(req, timeout=5, context=build_harvester_ssl_context()) as resp:  # noqa: S310
                         code = int(getattr(resp, "status", 200))
                 status = "healthy" if 200 <= code < 400 else "degraded"
             except (URLError, OSError, PermissionError) as exc:
@@ -244,12 +264,40 @@ class HarvesterRegistry:
     def register(self, plugin: HarvesterPlugin) -> None:
         self._plugins[plugin.plugin_id] = plugin
 
+    def get(self, plugin_id: str) -> HarvesterPlugin | None:
+        return self._plugins.get(str(plugin_id or "").strip().lower())
+
+    def load_entry_points(
+        self,
+        groups: Sequence[str] = ("omnibus.harvesters", "brain.harvesters"),
+    ) -> list[str]:
+        """Discover and register third-party ``HarvesterPlugin`` implementations from Python entry points."""
+        loaded: list[str] = []
+        for group in groups:
+            try:
+                eps = entry_points(group=group)
+            except TypeError:  # pragma: no cover - defensive fallback
+                continue
+            for ep in eps:
+                try:
+                    factory = ep.load()
+                    plugin = factory() if isinstance(factory, type) else factory
+                    if isinstance(plugin, HarvesterPlugin):
+                        self.register(plugin)
+                        loaded.append(plugin.plugin_id)
+                except Exception:  # noqa: BLE001 - isolate broken third-party plugins
+                    continue
+        return loaded
+
     def list_plugins(self) -> list[dict[str, Any]]:
         return [
             {
                 "plugin_id": p.plugin_id,
                 "description": p.description,
                 "requires_auth": p.requires_auth,
+                "default_tier": getattr(p, "default_tier", "company"),
+                "stage": getattr(p, "stage", "core"),
+                "config_schema": dict(getattr(p, "config_schema", {}) or {}),
             }
             for p in self._plugins.values()
         ]
@@ -269,16 +317,45 @@ class HarvesterRegistry:
         return merge_harvest_results(results)
 
 
-def load_harvester_pipeline(extra_plugins: Sequence[HarvesterPlugin] | None = None) -> HarvesterRegistry:
-    """Create a default HarvesterRegistry preloaded with built-in plugins."""
+def load_harvester_pipeline(
+    extra_plugins: Sequence[HarvesterPlugin] | None = None,
+    *,
+    include_connectors: bool = True,
+    include_entry_points: bool = True,
+) -> HarvesterRegistry:
+    """Create a HarvesterRegistry preloaded with core, connector, and entry-point plugins."""
+    from omnibus_engine.harvesters.git_layers import GitLayersHarvester, GitRepoHarvester
+    from omnibus_engine.harvesters.markdown_docs import MarkdownDocsHarvester
     from omnibus_engine.harvesters.obsidian import ObsidianVaultHarvester
 
     registry = HarvesterRegistry()
+    # Core local/zero-auth harvesters (start here: 4-layer Git repos, Obsidian, Markdown docs, Backstage YAML).
+    registry.register(GitLayersHarvester())
+    registry.register(GitRepoHarvester())
+    registry.register(ObsidianVaultHarvester())
+    registry.register(MarkdownDocsHarvester())
     registry.register(OmnibusCuratedKGHarvester())
     registry.register(WorkspaceAstHarvester())
     registry.register(BackstageCatalogHarvester())
     registry.register(HttpProbesHarvester())
-    registry.register(ObsidianVaultHarvester())
+
+    if include_connectors:
+        from omnibus_engine.harvesters.gitlab import BackstageGitLabHarvester, GitLabDirectHarvester
+        from omnibus_engine.harvesters.kubernetes import KubernetesLiveHarvester
+        from omnibus_engine.harvesters.oci_registry import HarborRegistryHarvester
+        from omnibus_engine.harvesters.prometheus import PrometheusMetricsHarvester
+
+        for connector in (
+            KubernetesLiveHarvester(),
+            GitLabDirectHarvester(),
+            BackstageGitLabHarvester(),
+            HarborRegistryHarvester(),
+            PrometheusMetricsHarvester(),
+        ):
+            registry.register(connector)
+
+    if include_entry_points:
+        registry.load_entry_points()
     for plugin in extra_plugins or ():
         registry.register(plugin)
     return registry

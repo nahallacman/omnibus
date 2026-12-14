@@ -8,7 +8,12 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from omnibus_engine.harvesters.registry import HarvestContext, HarvesterPlugin, HarvestResult
+from omnibus_engine.harvesters.registry import (
+    HarvestContext,
+    HarvesterPlugin,
+    HarvestResult,
+    build_harvester_ssl_context,
+)
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
 
 
@@ -18,6 +23,13 @@ class KubernetesLiveHarvester(HarvesterPlugin):
     plugin_id = "kubernetes_live"
     description = "Harvests Kubernetes Deployments and Services via Kubernetes API."
     requires_auth = True
+    default_tier = "company"
+    stage = "connector"
+    config_schema: dict[str, Any] = {
+        "k8s_api_server": "Kubernetes API server HTTPS URL",
+        "k8s_namespace": "Target namespace (default: default)",
+        "token_env": "Environment variable holding a read-only K8s bearer token",
+    }
 
     def __init__(self, api_server: str = "") -> None:
         self.api_server = api_server.rstrip("/")
@@ -39,7 +51,7 @@ class KubernetesLiveHarvester(HarvesterPlugin):
                 payload: Any = json.loads(raw.decode("utf-8")) if raw else {}
             else:
                 req = Request(url, headers=headers)
-                with urlopen(req, timeout=10) as resp:  # noqa: S310
+                with urlopen(req, timeout=10, context=build_harvester_ssl_context()) as resp:  # noqa: S310
                     status = int(getattr(resp, "status", 200))
                     payload = json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:

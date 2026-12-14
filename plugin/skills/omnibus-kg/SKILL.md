@@ -1,47 +1,50 @@
 ---
 name: omnibus-kg
-description: Query, curate, validate, and export Omnibus multi-tier Knowledge Graphs (company, group, personal, and project .ai/ scopes) via the isolated omnibus-curator subagent or bounded omnibus CLI without bloating active context windows.
+description: Query, sync extensible multi-source harvesters (4-layer Git repos, Obsidian, Markdown docs, K8s, GitLab), curate tiers, and inspect token-savings metrics via native Omnibus MCP tools or CLI without bloating context windows.
 ---
 
-# Omnibus Multi-Tier Knowledge Graph (`omnibus-kg`)
+# Omnibus Multi-Source Knowledge Graph (`omnibus-kg`)
 
-Use **Omnibus** (`omnibus-engine`) to query and maintain your organization's layered truth plane—where broad `company` directives establish the baseline, `group` and `personal` layers add local overrides for your specific area, and `non_overridable` security guardrails stay pinned.
+Use **Omnibus** (`omnibus-engine`) to unify multiple organizational data sources into one MLS-governed Knowledge Graph (`company < group < personal < project .ai/`)—saving >98% lookup tokens versus scanning raw repositories and documents directly.
 
 ## Context Hygiene Rule
-Do **not** open raw `knowledge-graph.json` or `curated-graph.json` files directly in active coding conversations. Always use bounded CLI queries or delegate to the **`omnibus-curator`** subagent.
+Do **not** open raw `knowledge-graph.json` or `curated-graph.json` files directly in active coding conversations. Always use native **`omnibus_*` MCP tools** (preferred) or bounded CLI commands via `omnibus-curator`.
 
-## Subagent Delegation (Antigravity)
-- **Reads (`status`, `query`, `validate`):** Run `omnibus kg query ...` directly or invoke `omnibus-curator` on a fast model (`Model="flash"`).
-- **Writes & reconciliations (`add-node`, `add-edge`, `remove-node`, `observe`):** Invoke `omnibus-curator` on a capable model (`Model="inherit"` or `Model="pro"`) with a concise brief specifying the target tier, IDs, and summary:
-
-```text
-invoke_subagent(
-  TypeName="omnibus-curator",
-  Model="inherit",
-  Role="Omnibus KG Curator",
-  Prompt="Tier: personal | Action: add-node | id=svc:payments | kind=service | label='Payments API' | summary='Local override notes for staging deployment.'"
-)
-```
+## Native MCP Workflow (Preferred — Zero Shell Prompts)
+1. **Discover & Register Multiple Sources (`omnibus_sources`):**
+   - `omnibus_sources(action="types")` — list built-in and entry-point (`omnibus.harvesters`) plugins (start with `git_layers` + `obsidian_vault`; add `kubernetes_live` / `gitlab_direct` connectors anytime).
+   - `omnibus_sources(action="add", id="work-4layer-git", type="git_layers", config={"company": "...", "group": "...", "personal": "...", "project": "..."})`
+   - `omnibus_sources(action="add", id="my-vault", type="obsidian_vault", config={"vault": "..."})`
+   - `omnibus_sources(action="sync")` — deterministic Zero-AI harvest into external tiers with exact raw-corpus byte tracking.
+2. **Bounded Low-Token Lookups (`omnibus_query`, `omnibus_relations`, `omnibus_resolve_overrides`):**
+   - `omnibus_query(query="payments-api", limit=8)` — returns a compact bounded slice across all connected sources + clickable links.
+   - `omnibus_relations(node="payments-api", depth=2)` — traverses multi-hop dependencies across repos, docs, and notes.
+   - `omnibus_resolve_overrides(workspace="...")` — compiles 5-tier precedence and shows pinned `non_overridable` security locks.
+3. **Visual Side-Pane & Token-Savings Scorecard (`omnibus_open_inspector`, `omnibus_metrics`):**
+   - `omnibus_open_inspector(tab="sources")` — open the interactive SEP-1865 UI (`Precedence`, `Sources`, `Knowledge Graph`, `Obsidian Vault`, `Empirical Proof`).
+   - `omnibus_metrics()` — inspect measured p50/p95 latency and tokens saved vs. both raw KG JSON and raw multi-source company corpus.
 
 ## Direct CLI Reference
 
 ```bash
-# Bootstrap local standalone mode (~/.omnibus)
+# Standalone install (meshworks is optional but recommended via .[meshworks])
+pip install -e .
 omnibus init --mode local
 
-# Inspect tier health and graph revisions
-omnibus kg status
+# Register & sync 4-layer Git repos + Obsidian vault
+omnibus sources types
+omnibus sources add --id work-4layer --type git_layers \
+  --company /path/to/company-repo --group /path/to/team-repo \
+  --personal /path/to/personal-repo --project /path/to/project-repo
+omnibus sources add --id my-vault --type obsidian_vault --path /path/to/MyVault
+omnibus sources sync
 
-# Bounded unified search across all tiers
-omnibus kg query "deployment runbook" --limit 8
-
-# Upsert a personal node or add a directed dependency edge
-omnibus kg add-node --tier personal --id note:deploy-override --kind runbook --label "Staging Deploy Override" --summary "Use regional image mirror in staging."
-omnibus kg add-edge --tier personal --source note:deploy-override --target svc:payments --relation documents
-
-# Record a structured operational observation
-omnibus kg observe --tier personal --subject svc:payments --symptom "HTTP 502 on cold start" --resolution "Increase readiness initialDelaySeconds to 15s."
-
-# Validate boundary linter & zero-secret invariants
+# Bounded queries, 2-hop relations, clickable deep-links, and token-savings proof
+omnibus kg query "payments-api" --limit 8
+omnibus kg relations "payments-api" --depth 2
+omnibus kg add-node --tier personal --id svc:payments --label "Payments API" \
+  --url "https://backstage.company.example/catalog/default/component/payments-api" \
+  --link "Grafana SLO|grafana=https://grafana.company.example/d/payments"
 omnibus kg validate
+omnibus metrics
 ```

@@ -1,153 +1,129 @@
-# Swappable Harvester Plugins & Backstage "Ask Omnibus" API
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# Extensible Multi-Source Harvester Plugins & Ask API
 
-Omnibus keeps **tool code** completely separate from **runtime environment data**.
-Every external or local data source implements one `HarvesterPlugin` interface (`engine/harvester_plugins.py`) and is swapped purely via runtime configuration (`OMNIBUS_HARVESTER_CONFIG` JSON file/string or `OMNIBUS_HARVESTER_PLUGINS`) or Python entry points (`group="brain.harvesters"`).
-
-## Built-In Interchangeable Plugins
-
-| Plugin (`type`) | Kind | Purpose | Swaps With |
-| :--- | :--- | :--- | :--- |
-| `gitlab_direct` | `scm` | Direct GitLab v4 API (homelab or work laptop; supports explicit `projects`, `groups`, or `discover_membership`) | `backstage_gitlab` |
-| `backstage_gitlab` | `scm` | GitLab v4 API routed through a Backstage proxy (`/api/proxy/gitlab/api/v4`), auto-picking up `gitlab.com/project-slug` annotations discovered by `backstage_catalog` | `gitlab_direct` |
-| `backstage_catalog` | `catalog` | Ingests Backstage `/api/catalog/entities`, relations (`ownedBy`, `partOf`, `dependsOn`, `providesApi`, `consumesApi`), `metadata.links`, and Backstage entity URLs | — |
-| `brain_curated_kg` | `curated_kg` | Ingests Omnibus's 3-tier curated Knowledge Graph (`company`, `group`, `personal`) including multi-link `control_plane_urls` curated via `omnibus kg upsert-node --link` | — |
-| `workspace_ast` | `workspace` | Scans local cloned git repos (`.git/config`, `catalog-info.yaml`, `.ai/skills/`, manifests) with zero cluster required | — |
-| `harbor_registry` | `registry` | Polls Harbor / OCI v2 health and project repository counts with Harbor Web UI links | — |
-| `http_probes` | `probes` | Live HTTP/HTTPS probes supporting rich `{name, url, primary_url, control_plane_urls}` dashboard links | — |
-| `kubernetes_live` | `kubernetes` | Read-only K8s API harvester (in-cluster ServiceAccount or explicit `api_url`) discovering real nodes, namespaces, deployments/statefulsets, CrashLoop/OOM faults, `HTTPRoute`/`Ingress` URLs, and ArgoCD links | — |
-| `prometheus_metrics` | `metrics` | Live Prometheus CPU/RAM host metrics and firing alerts overlaid onto matching K8s nodes/deployments (direct or Backstage-proxied) | — |
-
-Both `gitlab_direct` and `backstage_gitlab` emit identical canonical repository and CI test node IDs (`proj-<slug>`, `test-ci-<slug>`), so links and metrics merge onto the same boxes when switching environments.
+Omnibus keeps **tool code** completely separate from **runtime organizational data**.
+Every local or remote data source implements the deterministic Zero-AI `HarvesterPlugin` contract ([`src/omnibus_engine/harvesters/registry.py`](../src/omnibus_engine/harvesters/registry.py)) and plugs into the exact same declarative registry (`~/.omnibus/sources.json`), CLI (`omnibus sources`), MCP tool (`omnibus_sources`), Inspector UI (**Sources** tab), and Python entry-point loader (`group="omnibus.harvesters"`).
 
 ---
 
-## 3 Runtime Profiles (Bring-Your-Own Config)
+## Phased Rollout: Start Local, Extend Incrementally
 
-Set `OMNIBUS_HARVESTER_CONFIG=/path/to/harvesters.json` at runtime (never commit private environment configs to the Omnibus repo).
+Start with zero-auth local sources to demonstrate immediate multi-source token savings on day 1, then plug in authenticated cluster/SCM connectors on the exact same pipeline:
 
-### 1. Homelab / Direct Cluster
-```json
-{
-  "profile": "direct_cluster",
-  "plugins": [
-    {
-      "type": "gitlab_direct",
-      "config": {
-        "api_url": "https://git.cluster.example.org/api/v4",
-        "token_env": "GITLAB_READ_TOKEN",
-        "groups": ["prod"]
-      }
-    },
-    {
-      "type": "harbor_registry",
-      "config": {
-        "api_url": "https://registry.cluster.example.org/api/v2.0",
-        "projects": ["library", "platform"]
-      }
-    },
-    {
-      "type": "http_probes",
-      "config": {
-        "probes": [
-          {
-            "name": "opscryer",
-            "url": "https://opscryer.cluster.example.org/healthz",
-            "primary_url": "https://opscryer.cluster.example.org",
-            "control_plane_urls": [
-              {"label": "Grafana Overview", "url": "https://grafana.cluster.example.org/d/overview", "system": "grafana"},
-              {"label": "ArgoCD App", "url": "https://argocd.cluster.example.org/applications/opscryer", "system": "argocd"}
-            ]
-          }
-        ]
-      }
-    },
-    { "type": "brain_curated_kg", "config": { "auto_resolve": true } }
-  ]
-}
-```
+| Phase | Plugin (`type`) | Stage | Auth | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| **Phase 1 (Start Here)** | `git_layers` | `core` | None | Harvests the **4-layer Git setup** (`company` < `group` < `personal` < `project .ai/`): polyglot manifests (`pyproject.toml`, `package.json`, `go.mod`, `Cargo.toml`, `pom.xml`, `*.csproj`, `Chart.yaml`), Backstage `catalog-info.yaml`, `SKILL.md` override/lock edges, and Markdown docs/ADRs/runbooks with secret redaction. |
+| **Phase 1 (Start Here)** | `obsidian_vault` | `core` | None | Deterministically harvests local Obsidian Markdown vaults into the `personal` tier (`[[Wikilinks]]`, YAML frontmatter MLS labels, `Private/` exclusion, automatic DLP secret redaction). |
+| **Phase 1 (Local Docs)** | `git_repo` / `markdown_docs` | `core` | None | Harvests an individual local Git repository or Markdown docs/ADR folder into `company`, `group`, or `personal`. |
+| **Phase 1 (Local Catalog)** | `backstage_catalog` / `workspace_ast` / `brain_curated_kg` | `core` | None | Local Backstage `catalog-info.yaml`, workspace AST, and curated 3-tier KG overlay. |
+| **Phase 2 (Connectors)** | `kubernetes_live` | `connector` | Read-only bearer (`token_env`) | Read-only K8s API harvester discovering namespaces, deployments, replica health, and containment edges. |
+| **Phase 2 (Connectors)** | `gitlab_direct` / `backstage_gitlab` | `connector` | Read-only PAT (`token_env`) | Authenticated GitLab REST API v4 project and Backstage-annotated repo harvester with fail-closed 401/403 skeleton suppression. |
+| **Phase 2 (Ops Telemetry)** | `prometheus_metrics` / `harbor_registry` / `http_probes` | `connector` | Optional (`token_env`) | Live Prometheus alerts/metrics, Harbor/OCI registry counts, and SSRF-guarded HTTP probes. |
 
-### 2. Company Backstage Installation
-```json
-{
-  "profile": "company_backstage",
-  "plugins": [
-    {
-      "type": "backstage_catalog",
-      "config": {
-        "base_url": "https://backstage.company.example.org",
-        "token_env": "OMNIBUS_BACKSTAGE_TOKEN"
-      }
-    },
-    {
-      "type": "backstage_gitlab",
-      "config": {
-        "base_url": "https://backstage.company.example.org",
-        "proxy_path": "/api/proxy/gitlab/api/v4",
-        "token_env": "OMNIBUS_BACKSTAGE_TOKEN"
-      }
-    },
-    { "type": "brain_curated_kg", "config": { "auto_resolve": true } }
-  ]
-}
-```
-
-### 3. Work Laptop Direct (Zero Cluster Required)
-```json
-{
-  "profile": "work_laptop",
-  "plugins": [
-    {
-      "type": "gitlab_direct",
-      "config": {
-        "api_url": "https://gitlab.company.example.org/api/v4",
-        "token_env": "GITLAB_TOKEN",
-        "discover_membership": true
-      }
-    },
-    {
-      "type": "workspace_ast",
-      "config": { "roots": ["/path/to/local/repos"] }
-    },
-    { "type": "brain_curated_kg", "config": { "auto_resolve": true } }
-  ]
-}
-```
+> **Zero Plaintext Secrets in `sources.json`:** `register_source()` fails closed (`SOURCE_SECRET_REJECTED`) if a config includes raw `token`, `password`, `secret`, or `api_key` fields. Always pass `token_env` referencing an environment variable, and set `SSL_CERT_FILE` or `REQUESTS_CA_BUNDLE` for corporate internal CA certificates.
 
 ---
 
-## Backstage "Ask Omnibus" API (`GET/POST /api/v1/ask`)
-
-Omnibus exposes a deterministic, zero-AI, MLS-rank-filtered Q&A API directly on `serve-api`:
-
-- `GET /api/v1/harvesters` — Active profile, registered plugin types, and last harvest status.
-- `GET /api/v1/ask?q=<question>&limit=6&live=0` — Query the merged Knowledge Graph, live telemetry, and curated deep-links.
-- `POST /api/v1/ask` — Read-only JSON query body `{"question": "...", "limit": 6, "live": false}`.
-
-Example Backstage `app-config.yaml` proxy block:
-```yaml
-proxy:
-  endpoints:
-    '/brain':
-      target: 'https://brain.company.example.org'
-      allowedMethods: ['GET', 'POST']
-      headers:
-        Authorization: 'Bearer ${OMNIBUS_LIVE_API_TOKEN}'
-```
-
-Your Backstage Question Box card simply calls `GET /api/proxy/brain/api/v1/ask?q=...` and renders `answer`, `matches[]`, `neighbors[]`, and 1-click `quick_links[]`.
-
-## Curating Multi-Link Dashboards via CLI / `omnibus-curator`
+## Quickstart: Multi-Source CLI & MCP Workflow
 
 ```bash
-python -m omnibus_engine.cli kg upsert-node \
+# 1. Inspect built-in + third-party entry-point harvester plugins
+omnibus sources types
+
+# 2. Phase 1: Register 4-layer Git repos + Obsidian vault
+omnibus sources add --id work-4layer --type git_layers \
+  --company /path/to/company-platform \
+  --group /path/to/payments-team \
+  --personal /path/to/personal-playbook \
+  --project /path/to/checkout-service
+
+omnibus sources add --id my-vault --type obsidian_vault --path /path/to/MyVault
+
+# 3. Sync all sources deterministically (0 LLM calls; tracks raw corpus bytes for token-savings proof)
+omnibus sources sync
+
+# 4. Query unified multi-source graph & check measured token savings
+omnibus kg query "payments-api" --limit 8
+omnibus kg relations "payments-api" --depth 2
+omnibus metrics
+```
+
+### Phase 2: Plugging In Kubernetes & GitLab (Same Registry, Zero Core Edits)
+
+```bash
+# Register K8s and GitLab connectors referencing env vars for read-only tokens
+omnibus sources add --id prod-k8s --type kubernetes_live \
+  --url https://k8s.company.example.org:6443 --namespace payments --token-env K8S_READ_TOKEN
+
+omnibus sources add --id company-gitlab --type gitlab_direct \
+  --url https://gitlab.company.example.org --token-env GITLAB_READ_TOKEN
+
+# Sync all configured sources together
+omnibus sources sync
+```
+
+---
+
+## Writing a Custom Third-Party Harvester Plugin (Extensible Entry Points)
+
+Any internal team can ship a custom harvester (e.g., Confluence, Jira, ServiceNow, internal CMDB) in ~15 lines of Python without forking Omnibus:
+
+```python
+from omnibus_engine.harvesters.registry import HarvestContext, HarvesterPlugin, HarvestResult
+
+
+class InternalCmdbHarvester(HarvesterPlugin):
+    plugin_id = "internal_cmdb"
+    description = "Harvests service ownership from the company CMDB."
+    requires_auth = True
+    default_tier = "company"
+    stage = "connector"
+    config_schema = {"url": "CMDB API URL", "token_env": "Env var for read-only API token"}
+
+    def harvest(self, ctx: HarvestContext) -> HarvestResult:
+        nodes = [{"id": "svc:billing", "label": "Billing API", "kind": "service", "tier": "company"}]
+        return HarvestResult(
+            plugin_id=self.plugin_id,
+            nodes=nodes,
+            metadata={"stats": {"files_scanned": 1, "source_bytes_scanned": 4096}},
+        )
+```
+
+Expose it via standard Python packaging in your plugin's `pyproject.toml`:
+
+```toml
+[project.entry-points."omnibus.harvesters"]
+internal_cmdb = "my_company_omnibus.cmdb:InternalCmdbHarvester"
+```
+
+Once installed into the Python environment, `omnibus sources types`, `omnibus sources add --type internal_cmdb ...`, `omnibus_sources` MCP, and the Inspector UI discover it automatically.
+
+---
+
+## Curating Nodes with Clickable Company Deep-Links
+
+Attach primary URLs and multiple control-plane links (Backstage, Grafana, GitLab, Jira, runbooks) directly from CLI or MCP (`omnibus_add_node`):
+
+```bash
+omnibus kg add-node \
   --tier personal \
   --id svc:payments-api \
   --label "Payments API" \
   --kind service \
   --domain deployments_k8s \
   --summary "Production payment settlement service" \
-  --url "https://payments.cluster.example.org" \
-  --link "Grafana SLO=https://grafana.cluster.example.org/d/payments-slo" \
-  --link "ArgoCD App|argocd=https://argocd.cluster.example.org/applications/payments-api" \
-  --direct
+  --url "https://backstage.company.example.org/catalog/default/component/payments-api" \
+  --link "Grafana SLO|grafana=https://grafana.company.example.org/d/payments-slo" \
+  --link "ArgoCD App|argocd=https://argocd.company.example.org/applications/payments-api" \
+  --tags "payments,tier-1"
 ```
+
+---
+
+## Backstage "Ask Omnibus" API (`GET/POST /api/v1/ask`)
+
+When running the optional ASGI server (`pip install "omnibus-engine[server]"`), Omnibus exposes a deterministic, zero-AI, MLS-filtered Q&A API:
+
+- `GET /api/v1/harvesters` — Active registered plugin types and status.
+- `GET /api/v1/ask?q=<question>&limit=6&live=0` — Query the merged Knowledge Graph, live telemetry, and curated deep-links.
+- `POST /api/v1/ask` — Read-only JSON query body `{"question": "...", "limit": 6, "live": false}`.

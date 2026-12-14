@@ -116,6 +116,39 @@ def run_empirical_benchmark() -> dict[str, Any]:
                 newline="\n",
             )
 
+        # Seed a realistic 4-layer Git repo corpus alongside the Obsidian vault to prove multi-source savings.
+        git_layers_root = root / "git_layers"
+        layer_specs = (
+            ("company", "company-platform", "platform-core", "Company platform SLOs, TLS CA trust, and zero-trust baselines. " * 25),
+            ("group", "payments-team", "payments-api", "Payments team canary rollout overrides, webhook retries, and DB pool tuning. " * 25),
+            ("personal", "dev-personal", "personal-notes", "Personal local debug flags, staging kubeconfig notes, and port forwards. " * 20),
+            ("project", "checkout-service", "checkout-api", "Checkout API contract, idempotency keys, and integration test harness. " * 25),
+        )
+        layer_dirs: dict[str, str] = {}
+        for layer_name, repo_name, comp_name, body_text in layer_specs:
+            rdir = git_layers_root / repo_name
+            (rdir / "docs").mkdir(parents=True)
+            (rdir / ".ai" / "skills" / f"{layer_name}-ops").mkdir(parents=True)
+            (rdir / "README.md").write_text(
+                f"# {repo_name}\n\n{body_text}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            for idx in range(6):
+                (rdir / "docs" / f"runbook-{idx:02d}.md").write_text(
+                    f"---\ntitle: {repo_name} Runbook {idx:02d}\nkind: runbook\ntags: [{layer_name}, {comp_name}]\n---\n"
+                    f"# {repo_name} Runbook {idx:02d}\n\n{body_text}\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+            (rdir / "catalog-info.yaml").write_text(
+                f"apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: {comp_name}\n"
+                f"  description: Managed service in {layer_name} layer\nspec:\n  owner: {layer_name}-eng\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            layer_dirs[layer_name] = str(rdir)
+
         env = _bootstrap_env({
             "OMNIBUS_HOME": str(home),
             "OMNIBUS_TIERS_DIR": str(tiers),
@@ -143,9 +176,35 @@ def run_empirical_benchmark() -> dict[str, Any]:
         tools_resp, tools_ms = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         ui_resp, ui_ms = rpc({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "ui://omnibus/app.html"}})
 
+        # Register and sync 4-layer Git repos + Obsidian vault through the extensible omnibus_sources MCP tool.
+        rpc({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "omnibus_sources",
+                "arguments": {"action": "add", "id": "work-4layer-git", "type": "git_layers", "config": layer_dirs},
+            },
+        })
+        rpc({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "omnibus_sources",
+                "arguments": {"action": "add", "id": "work-obsidian", "type": "obsidian_vault", "config": {"vault": str(vault)}},
+            },
+        })
+        src_sync_resp, src_sync_ms = rpc({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "omnibus_sources", "arguments": {"action": "sync"}},
+        })
+
         query_latencies: list[float] = []
         last_query_bytes = 0
-        for qid, term in enumerate(("platform-042", "team-012", "platform-150", "team-045", "platform-007"), start=10):
+        for qid, term in enumerate(("platform-042", "payments-api", "platform-150", "checkout-api", "Architecture Note 10"), start=10):
             resp, dt = rpc({
                 "jsonrpc": "2.0",
                 "id": qid,
@@ -222,13 +281,20 @@ def run_empirical_benchmark() -> dict[str, Any]:
 
         ov_data = ov_resp["result"]["structuredContent"]
         obs_data = obs_resp["result"]["structuredContent"]
+        src_sync_data = src_sync_resp["result"]["structuredContent"]
+        corpus_info = src_sync_data.get("corpus") or {}
         ledger_summary = met_resp["result"]["structuredContent"]
         ui_html = ui_resp["result"]["contents"][0]["text"]
+        tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+        raw_corpus_bytes = int(corpus_info.get("corpus_bytes_indexed", 0) or 0)
 
         return {
             "ok": (
                 init_resp["result"]["serverInfo"]["name"] == "omnibus-engine"
-                and len(tools_resp["result"]["tools"]) == 9
+                and len(tool_names) >= 12
+                and {"omnibus_sources", "omnibus_relations", "omnibus_browse_vault"}.issubset(tool_names)
+                and bool(src_sync_data.get("ok"))
+                and raw_corpus_bytes > 0
                 and hook_checks_passed == len(hook_cases)
                 and not insp_resp["result"]["isError"]
                 and ov_data["overrides_count"] == 2
@@ -237,7 +303,7 @@ def run_empirical_benchmark() -> dict[str, Any]:
                 and obs_data["secrets_redacted"] == 3
             ),
             "stdio_mcp": {
-                "tools_exposed": len(tools_resp["result"]["tools"]),
+                "tools_exposed": len(tool_names),
                 "initialize_ms": init_ms,
                 "tools_list_ms": tools_ms,
                 "query_p50_ms": _pct(query_latencies, 50.0),
@@ -254,6 +320,22 @@ def run_empirical_benchmark() -> dict[str, Any]:
                 "single_query_reduction_pct": round(((raw_kg_bytes - last_query_bytes) / raw_kg_bytes) * 100.0, 2),
                 "session_total_bytes_saved": ledger_summary["context_efficiency"]["context_bytes_saved"],
                 "session_estimated_tokens_saved": ledger_summary["context_efficiency"]["estimated_tokens_saved"],
+            },
+            "multi_source_corpus_savings_proof": {
+                "sync_all_sources_ms": src_sync_ms,
+                "sources_synced": corpus_info.get("sources_synced", 0),
+                "types_active": corpus_info.get("types_active", []),
+                "files_indexed": corpus_info.get("files_indexed", 0),
+                "raw_corpus_bytes_indexed": raw_corpus_bytes,
+                "estimated_raw_corpus_tokens": raw_corpus_bytes // 4,
+                "bounded_mcp_query_bytes": last_query_bytes,
+                "estimated_bounded_query_tokens": last_query_bytes // 4,
+                "single_query_corpus_reduction_pct": (
+                    round(((raw_corpus_bytes - last_query_bytes) / raw_corpus_bytes) * 100.0, 2)
+                    if raw_corpus_bytes > 0
+                    else 0.0
+                ),
+                "session_corpus_tokens_saved": ledger_summary["context_efficiency"]["estimated_corpus_tokens_saved"],
             },
             "multi_host_governance_proof": {
                 "session_start_ms": ss_ms,

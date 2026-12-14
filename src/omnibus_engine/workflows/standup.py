@@ -12,7 +12,9 @@ from omnibus_engine.store.protocol import OmnibusStateStore
 
 def summarize_tier_billing(runs: list[dict[str, Any]]) -> dict[str, Any]:
     """Group recent execution runs by v2 Meshworks tier and billing mode."""
-    profiles = {str(p.get("tier_id") or p.get("tier") or ""): p for p in meshworks_client.list_model_profiles()}
+    profiles: dict[str, dict[str, Any]] = {}
+    if meshworks_client.has_meshworks():
+        profiles = {str(p.get("tier_id") or p.get("tier") or ""): p for p in meshworks_client.list_model_profiles()}
     by_tier: dict[str, dict[str, Any]] = {}
     local_runs = 0
     cloud_runs = 0

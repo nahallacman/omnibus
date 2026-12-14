@@ -55,8 +55,8 @@ flowchart LR
 | :--- | :--- |
 | **Hierarchical Override Precedence** | Compiles `company` (`1`) < `group` (`2`) < `personal` (`3`) < `project .ai/` (`4`) < `project_local .ai/local/` (`5`) deterministically—teams and individuals can override company defaults for their specific area while `non_overridable` security baselines stay pinned. |
 | **Bell-LaPadula MLS Lattice & Storage Isolation** | Enforces `(rank 0-50, compartments)` dominance across nodes and skills (`src/omnibus_engine/security/mls_lattice.py`). Central sync filters slices server-side, stores ranks `< 40` in AES-256-GCM HKDF envelopes (`cryptography`), and streams ranks `>= 40` in memory only. |
-| **Zero-AI Obsidian Vault Harvester & Vault Browser** | Deterministically indexes local Obsidian Markdown vaults into your `personal` tier (`omnibus kg vaults`, `omnibus kg harvest-obsidian`)—parsing YAML frontmatter (`mls_rank`, `compartments`, `domain`, `kind`), `[[Wikilinks]]`, tags, and automatically redacting embedded secrets while excluding `.obsidian`/`.trash`/`Private`. Includes a sandboxed interactive **Vault Browser** (`omnibus_browse_vault`) right inside the SEP-1865 Inspector. |
-| **Zero-Lock-In Multi-Host Integration** | Core capabilities run over **open stdio MCP**, **SEP-1865 MCP App UI**, and **auto-detecting stdlib hooks** (`omnibus-hook --format auto\|generic\|claude-code\|cursor\|antigravity`). Thin adapters wire **VS Code, Cursor, Claude Code, Codex CLI, Antigravity (CLI & GUI), or standalone shells** in one command (`omnibus integrate <host>`). |
+| **Extensible Multi-Source Harvesters & Vault Browser** | Unifies **4-layer Git repos** (`company` < `group` < `personal` < `project .ai/`), **Obsidian vaults** (`omnibus kg vaults`, `omnibus_browse_vault`), Markdown docs/ADRs, and ready-to-enable **Kubernetes / GitLab / Backstage** connectors behind one `HarvesterPlugin` contract + Python `omnibus.harvesters` entry points (`omnibus sources add\|sync`), tracking exact raw-corpus bytes indexed so `omnibus_metrics` proves >98% lookup token savings. |
+| **Zero-Lock-In Multi-Host Integration** | Core capabilities run standalone (with **Meshworks optional but recommended** via `pip install "omnibus-engine[meshworks]"`) over **open stdio MCP**, **SEP-1865 MCP App UI**, and **auto-detecting stdlib hooks** (`omnibus-hook --format auto\|generic\|claude-code\|cursor\|antigravity`). Thin adapters wire **VS Code, Cursor, Claude Code, Codex CLI, Antigravity (CLI & GUI), or standalone shells** in one command (`omnibus integrate <host>`). |
 | **Multi-Replica Ready & Air-Gap Verified** | Pluggable `SQLiteStore` (WAL) and `PostgresStore` (advisory locks), pluggable `K8s TokenReview` + `OIDC JWKS` + constant-time bearer auth, Backstage `v1alpha1` YAML export, and sub-second air-gapped unit tests (`meshworks.airgap.enforce_airgap_socket_trap()`). |
 | **Tool-Repo Data Separation** | Fails closed (`TOOL_REPO_KG_WRITE_BLOCKED`) if any mutation targets a code repository—keeping real organizational knowledge outside source repos under `OMNIBUS_HOME` (`~/.omnibus`). |
 
@@ -76,24 +76,30 @@ In a single command, it bootstraps local tiers, proves legal skill overrides alo
 
 ### 1. Local Standalone Mode (Python `>= 3.11`)
 
+Core Omnibus installs standalone from standard PyPI dependencies alone (`meshworks` is **optional but recommended** via `.[meshworks]` for model casting, System 1 triage, and air-gap benchmark extras):
+
 ```bash
-# Install Omnibus (plus optional FastAPI/Uvicorn server extra)
-pip install -e ".[server]"
+# Install Omnibus standalone (or `pip install -e ".[full]"` with recommended Meshworks + API server)
+pip install -e .
 
 # Bootstrap isolated local workstation storage under ~/.omnibus
 omnibus init --mode local
 
+# Register & sync multiple sources (start with 4-layer Git repos + Obsidian; add K8s & GitLab anytime)
+omnibus sources types
+omnibus sources add --id work-4layer --type git_layers \
+  --company /path/to/company-repo --group /path/to/team-repo \
+  --personal /path/to/personal-repo --project /path/to/project-repo
+omnibus sources add --id my-vault --type obsidian_vault --path examples/sample-vault
+omnibus sources sync
+
 # Query, traverse 2-hop relations, generate OpsCryer deep links, and validate all tiers
 omnibus kg status
-omnibus kg query "deployment" --limit 8
+omnibus kg query "payments-api" --limit 8
 omnibus kg relations "Payments Service" --depth 2 --open
 omnibus kg link "Payments Service" --view local_links --depth 2 --open
 omnibus kg validate
-
-# Upsert a personal override note and link it to a service
-omnibus kg add-node --tier personal --id note:staging-override --kind runbook \
-  --label "Staging Override" --summary "Use regional mirror in staging."
-omnibus kg add-edge --tier personal --source note:staging-override --target svc:api --relation documents
+omnibus metrics
 ```
 
 ### 2. Discover & Harvest a Local Obsidian Vault (Personal Tier)

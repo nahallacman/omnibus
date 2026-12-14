@@ -7,13 +7,36 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from meshworks.decision_tree import (
-    extract_task_parameters,
-    rank_diagnostic_options,
-    route_predumped_decision_tree,
-)
-
 from omnibus_engine.store.factory import write_json_atomic
+
+
+def _load_mw_decision_tree() -> Any:
+    try:
+        from meshworks import decision_tree as mw_dt
+
+        return mw_dt
+    except ImportError as exc:
+        from omnibus_engine.integrations.meshworks_client import MeshworksNotInstalledError
+
+        raise MeshworksNotInstalledError(
+            "Optional companion package 'meshworks' (>=2.0) is required for decision-tree routing. "
+            'Install with `pip install "omnibus-engine[meshworks]"`.'
+        ) from exc
+
+
+def extract_task_parameters(task_text: str) -> dict[str, Any]:
+    """Extract structured task parameters via ``meshworks.decision_tree`` when installed."""
+    return _load_mw_decision_tree().extract_task_parameters(task_text)
+
+
+def rank_diagnostic_options(*args: Any, **kwargs: Any) -> Any:
+    """Rank diagnostic options via ``meshworks.decision_tree`` when installed."""
+    return _load_mw_decision_tree().rank_diagnostic_options(*args, **kwargs)
+
+
+def route_predumped_decision_tree(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Route a pre-dumped decision tree via ``meshworks.decision_tree`` when installed."""
+    return _load_mw_decision_tree().route_predumped_decision_tree(*args, **kwargs)
 
 CONTEXT_TREE_SCHEMA = "brain.context-tree.v2"
 

@@ -15,8 +15,15 @@ omnibus integrate mcp-json      # Generic mcp.json (Claude Desktop, Windsurf, Ze
 
 ## Install the Antigravity Adapter (CLI + GUI)
 
+Core Omnibus installs standalone using standard PyPI packages only (`meshworks` is **optional but recommended** for model casting, System 1 triage, and air-gap benchmark extras):
+
 ```bash
+# Standalone core install (works out of the box on work laptops)
 pip install -e .
+
+# Optional (recommended): add Meshworks execution/triage/air-gap extras
+# pip install -e ".[meshworks]"
+
 omnibus init --mode local
 omnibus integrate antigravity
 ```
@@ -31,9 +38,27 @@ agy plugin list
 /mcp
 ```
 
-## Try the 60-Second Sample Vault & Interactive Vault Browser
+## Connect Multiple Sources & Save Lookup Tokens
 
-Run the isolated showcase demo (zero mutation to `~/.omnibus`) or harvest the bundled synthetic vault directly:
+Register your **4-layer Git setup** (`company` < `group` < `personal` < `project .ai/`) plus **Obsidian** first, then plug in **Kubernetes**, **GitLab**, or custom third-party harvesters (`omnibus.harvesters` entry points) on the exact same pipeline:
+
+```bash
+# 1. Inspect built-in & entry-point extensible harvester plugins
+omnibus sources types
+
+# 2. Register 4-layer Git repos + Obsidian vault (zero plaintext secrets)
+omnibus sources add --id work-4layer --type git_layers \
+  --company /path/to/company-repo --group /path/to/team-repo \
+  --personal /path/to/personal-repo --project /path/to/project-repo
+omnibus sources add --id my-vault --type obsidian_vault --path examples/sample-vault
+
+# 3. Run deterministic Zero-AI harvest across all registered sources
+omnibus sources sync
+```
+
+## Try the 60-Second Multi-Source Showcase & Interactive Inspector
+
+Run the isolated showcase demo (zero mutation to `~/.omnibus`) to see 4-layer Git repos + Obsidian combined with measured raw-corpus token savings:
 
 ```bash
 # Isolated 60-second end-to-end showcase
@@ -49,9 +74,10 @@ omnibus kg link "Payments Service" --view local_links --depth 2 --open
 Inside Antigravity GUI (or any SEP-1865 MCP App host), invoke **`omnibus_open_inspector`** to use:
 
 - **Precedence & Overrides:** Live tier override winners (`company < group < personal < project .ai/ < project_local`) and pinned `non_overridable` security locks.
-- **Knowledge Graph:** Multi-tier search, inline 2-hop relation delving (`omnibus_relations`), and clickable OpsCryer deep links (pair OpsCryer with `OPSCRYER_OMNIBUS_API_URL` + `OMNIBUS_INCLUDE_LOCAL_TIERS=1`).
+- **Sources:** Manage and sync extensible multi-source harvesters (`git_layers`, `obsidian_vault`, `git_repo`, `markdown_docs`, plus ready-to-enable `kubernetes_live` and `gitlab_direct` connectors) and inspect raw indexed corpus size.
+- **Knowledge Graph:** Multi-tier search, inline 2-hop relation delving (`omnibus_relations`), clickable source/control-plane links, and OpsCryer deep links (pair OpsCryer with `OPSCRYER_OMNIBUS_API_URL` + `OMNIBUS_INCLUDE_LOCAL_TIERS=1`).
 - **Obsidian Vault (Interactive Vault Browser):** Powered by **`omnibus_browse_vault`**, auto-discovers local vaults as one-click chips, browses folders read-only with secret-redacted `.md` note previews, and triggers one-click personal-tier harvesting.
-- **Empirical Proof:** Live scorecard from **`omnibus_metrics`**.
+- **Empirical Proof:** Live scorecard from **`omnibus_metrics`** tracking tokens saved vs. both raw KG JSON and raw multi-source company docs.
 
 ## Measure Real Impact (Any Host)
 
