@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministic Omnibus reality-attestation CLI wrapper (TASK-060)."""
+"""Lightweight Omnibus hook wrapper (replaces legacy Linux /proc omnibus-attest binary)."""
+
+from __future__ import annotations
 
 from pathlib import Path
 import sys
 
 _SHIM_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _SHIM_DIR.parent.parent
-_SRC_DIR = _REPO_ROOT / "src"
+_SRC_DIR = _SHIM_DIR.parent.parent / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from omnibus_engine.security.harness_invariants import main
+from omnibus_engine.mcp.hooks import main as hooks_main  # noqa: E402
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if len(sys.argv) <= 1:
+        print(
+            "Omnibus host execution guardrails use `omnibus-hook` (PreToolUse / SessionStart / PostToolUse).\n"
+            "Usage: omnibus-hook <session-start|pre-tool-use|post-tool-use> [--format auto]",
+            file=sys.stderr,
+        )
+        raise SystemExit(0)
+    raise SystemExit(hooks_main(sys.argv[1:]))

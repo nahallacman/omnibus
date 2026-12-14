@@ -55,7 +55,7 @@ if reset_mode:
         # Close core ecosystem workspaces and dynamic skill-watch alert workspaces on --reset.
         if wid and (lbl in {"opscryer", "omnibus", "meshworks"} or lbl.startswith("skill-watch-")):
             run_herdr(["workspace", "close", wid], ignore_error=True)
-    for pattern in ("opscryer_browser.py --serve", "omnibus_engine.cli serve", "omnibus_engine.cli skills watch --loop", "engine.cli serve", "engine.cli skills watch --loop"):
+    for pattern in ("opscryer.api.app", "omnibus_engine.api.app", "omnibus_engine.cli skills watch --loop"):
         subprocess.run(["pkill", "-f", pattern], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(0.5)
     snapshot = run_herdr(["api", "snapshot"])["result"]["snapshot"]
@@ -74,7 +74,7 @@ def ensure_workspace(label, cwd):
     return created["result"]["root_pane"]["pane_id"]
 
 
-# 1. opscryer workspace: Cockpit HTTP UI (:8088) + Herdr Omnibus zero-guessing demo split pane
+# 1. opscryer workspace: Cockpit HTTP UI (:8088) connected to local Omnibus API (:8091)
 op_root = ensure_workspace("opscryer", "/workspace/opscryer")
 if op_root:
     run_herdr(["pane", "rename", op_root, "opscryer-ui-8088"])
@@ -83,35 +83,20 @@ if op_root:
             "pane",
             "run",
             op_root,
-            f"OPSCRYER_ALLOWED_HOST_SUFFIXES={allowed_suffixes} OPSCRYER_ECOSYSTEM_OVERLAY=1 python3 opscryer_browser.py --serve --host {bind_host} --port 8088",
+            f"OPSCRYER_OMNIBUS_API_URL=http://{bind_host}:8091 OPSCRYER_ALLOWED_HOST_SUFFIXES={allowed_suffixes} uvicorn opscryer.api.app:create_app --factory --host {bind_host} --port 8088",
         ]
     )
-    split = run_herdr(
-        [
-            "pane",
-            "split",
-            op_root,
-            "--direction",
-            "right",
-            "--cwd",
-            "/workspace/opscryer",
-            "--no-focus",
-        ]
-    )
-    split_id = split["result"]["pane"]["pane_id"]
-    run_herdr(["pane", "rename", split_id, "opscryer-herdr-omnibus"])
-    run_herdr(["pane", "run", split_id, "python3 opscryer_abstraction.py --herdr-brain-test"])
 
-# 2. brain workspace: Sync example skills, launch Live Console (:8089), and start continuous watcher
+# 2. omnibus workspace: Sync skills, launch Omnibus API (:8091), and start continuous watcher
 omnibus_root = ensure_workspace("omnibus", "/workspace/omnibus")
 if omnibus_root:
-    run_herdr(["pane", "rename", omnibus_root, "omnibus-console-8089"])
+    run_herdr(["pane", "rename", omnibus_root, "omnibus-api-8091"])
     run_herdr(
         [
             "pane",
             "run",
             omnibus_root,
-            f"python3 -m omnibus_engine.cli skills sync && python3 -m omnibus_engine.cli serve --host {bind_host} --port 8089",
+            f"OMNIBUS_INCLUDE_LOCAL_TIERS=1 OMNIBUS_ALLOW_INSECURE_LOCAL_ANON=1 python3 -m omnibus_engine.cli skills sync && OMNIBUS_INCLUDE_LOCAL_TIERS=1 OMNIBUS_ALLOW_INSECURE_LOCAL_ANON=1 uvicorn omnibus_engine.api.app:create_app --factory --host {bind_host} --port 8091",
         ]
     )
     omnibus_split = run_herdr(
@@ -137,7 +122,7 @@ if omnibus_root:
         ]
     )
 
-# 3. meshworks workspace: Build KnowledgeGraph, run grounded workflow sample & keep interactive shell ready
+# 3. meshworks workspace: Run grounded workflow sample & keep interactive shell ready
 mesh_root = ensure_workspace("meshworks", "/workspace/meshworks")
 if mesh_root:
     run_herdr(["pane", "rename", mesh_root, "meshworks-workflow"])
@@ -146,7 +131,7 @@ if mesh_root:
             "pane",
             "run",
             mesh_root,
-            'python3 -m meshworks.company_knowledge_graph && python3 -m meshworks.agent_workflow --task "deploy k8s rollout status" --output-text "Verified Kubernetes deployment rollout succeeded."',
+            'python3 -m meshworks.workflow --task "deploy k8s rollout status" --output-text "Verified Kubernetes deployment rollout succeeded."',
         ]
     )
 

@@ -29,7 +29,7 @@ Usage:
   scripts/install_slack_watcher_service.sh [ACTION] [OPTIONS]
 
 Actions:
-  --install             Install rendered systemd --user unit, create ~/.config/brain
+  --install             Install rendered systemd --user unit, create ~/.config/omnibus
                         (mode 0700) + slack-watcher.env.example (never overwriting
                         existing slack-watcher.env), and enable/start via systemctl --user
                         (or print WSL2 background launch command when systemd is inactive)
@@ -42,9 +42,9 @@ Actions:
 Options:
   --unit-dir <dir>      Override systemd user unit directory
                         (default: ${UNIT_DIR:-$HOME/.config/systemd/user})
-  --brain-bin <path>    Override path to the `omnibus` CLI executable in rendered unit
-  --omnibus-home <dir>    Override OMNIBUS_HOME / WorkingDirectory in rendered unit
-  --config-dir <dir>    Override config directory (default: $HOME/.config/brain)
+  --omnibus-bin <path>  Override path to the `omnibus` CLI executable in rendered unit (--brain-bin alias accepted)
+  --omnibus-home <dir>  Override OMNIBUS_HOME / WorkingDirectory in rendered unit
+  --config-dir <dir>    Override config directory (default: $HOME/.config/omnibus)
   --pid-file <path>     Override non-systemd fallback PID file path
   --no-systemd          Force non-systemd / WSL2 fallback mode without calling systemctl
   -h, --help            Show this help message and exit
@@ -101,14 +101,14 @@ while [ $# -gt 0 ]; do
             require_arg "--unit-dir" "${UNIT_DIR}"
             shift
             ;;
-        --brain-bin)
+        --omnibus-bin|--brain-bin)
             require_arg "$1" "${2:-}"
             OMNIBUS_BIN_ARG="$2"
             shift 2
             ;;
-        --brain-bin=*)
-            OMNIBUS_BIN_ARG="${1#--brain-bin=}"
-            require_arg "--brain-bin" "${OMNIBUS_BIN_ARG}"
+        --omnibus-bin=*|--brain-bin=*)
+            OMNIBUS_BIN_ARG="${1#*=}"
+            require_arg "--omnibus-bin" "${OMNIBUS_BIN_ARG}"
             shift
             ;;
         --omnibus-home)
@@ -168,7 +168,7 @@ fi
 
 EFFECTIVE_UNIT_DIR="${UNIT_DIR:-${HOME}/.config/systemd/user}"
 UNIT_PATH="${EFFECTIVE_UNIT_DIR}/${SERVICE_NAME}"
-EFFECTIVE_CONFIG_DIR="${CONFIG_DIR_ARG:-${OMNIBUS_SLACK_CONFIG_DIR:-${HOME}/.config/brain}}"
+EFFECTIVE_CONFIG_DIR="${CONFIG_DIR_ARG:-${OMNIBUS_SLACK_CONFIG_DIR:-${HOME}/.config/omnibus}}"
 ENV_FILE="${EFFECTIVE_CONFIG_DIR}/slack-watcher.env"
 ENV_EXAMPLE_FILE="${EFFECTIVE_CONFIG_DIR}/slack-watcher.env.example"
 PID_FILE="${PID_FILE_ARG:-${OMNIBUS_SLACK_PID_FILE:-${EFFECTIVE_CONFIG_DIR}/omnibus-slack-watcher.pid}}"
@@ -183,18 +183,18 @@ if [ -n "${OMNIBUS_HOME_ARG}" ]; then
 fi
 
 UNIT_OMNIBUS_BIN="%h/dev/omnibus/omnibus"
-SHELL_OMNIBUS_BIN="${SHELL_OMNIBUS_HOME}/brain"
+SHELL_OMNIBUS_BIN="${SHELL_OMNIBUS_HOME}/omnibus"
 if [ -n "${OMNIBUS_BIN_ARG}" ]; then
     UNIT_OMNIBUS_BIN="${OMNIBUS_BIN_ARG}"
     SHELL_OMNIBUS_BIN="${OMNIBUS_BIN_ARG}"
 elif [ -n "${OMNIBUS_HOME_ARG}" ]; then
-    UNIT_OMNIBUS_BIN="${OMNIBUS_HOME_ARG}/brain"
-    SHELL_OMNIBUS_BIN="${OMNIBUS_HOME_ARG}/brain"
-elif [ ! -x "${SHELL_OMNIBUS_BIN}" ] && [ -x "${REPO_ROOT}/brain" ]; then
-    SHELL_OMNIBUS_BIN="${REPO_ROOT}/brain"
+    UNIT_OMNIBUS_BIN="${OMNIBUS_HOME_ARG}/omnibus"
+    SHELL_OMNIBUS_BIN="${OMNIBUS_HOME_ARG}/omnibus"
+elif [ ! -x "${SHELL_OMNIBUS_BIN}" ] && [ -x "${REPO_ROOT}/omnibus" ]; then
+    SHELL_OMNIBUS_BIN="${REPO_ROOT}/omnibus"
 fi
 
-UNIT_CONFIG_DIR="%h/.config/brain"
+UNIT_CONFIG_DIR="%h/.config/omnibus"
 if [ -n "${CONFIG_DIR_ARG}" ] || [ -n "${OMNIBUS_SLACK_CONFIG_DIR:-}" ]; then
     UNIT_CONFIG_DIR="${EFFECTIVE_CONFIG_DIR}"
 fi
@@ -204,13 +204,13 @@ render_unit() {
     local content
     content="$(<"${TEMPLATE_UNIT}")"
     if [ "${UNIT_OMNIBUS_BIN}" != "%h/dev/omnibus/omnibus" ]; then
-        content="${content//%h\/dev\/brain\/brain/${UNIT_OMNIBUS_BIN}}"
+        content="${content//%h\/dev\/omnibus\/omnibus/${UNIT_OMNIBUS_BIN}}"
     fi
     if [ "${UNIT_OMNIBUS_HOME}" != "%h/dev/omnibus" ]; then
-        content="${content//%h\/dev\/brain/${UNIT_OMNIBUS_HOME}}"
+        content="${content//%h\/dev\/omnibus/${UNIT_OMNIBUS_HOME}}"
     fi
-    if [ "${UNIT_CONFIG_DIR}" != "%h/.config/brain" ]; then
-        content="${content//%h\/.config\/brain/${UNIT_CONFIG_DIR}}"
+    if [ "${UNIT_CONFIG_DIR}" != "%h/.config/omnibus" ]; then
+        content="${content//%h\/.config\/omnibus/${UNIT_CONFIG_DIR}}"
     fi
     printf '%s\n' "${content}"
 }

@@ -1,17 +1,43 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministic Omnibus safety harness PATH shim for helm."""
+"""Thin optional helm boundary shim delegating to ``omnibus_engine.security.harness_guard``."""
 
+from __future__ import annotations
+
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 
 _SHIM_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _SHIM_DIR.parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+_SRC_DIR = _SHIM_DIR.parent.parent / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
 
-from omnibus_engine.harness_guard import exec_guarded_shim
+from omnibus_engine.security.harness_guard import ClusterBoundaryGuard, HarnessBoundaryError  # noqa: E402
+
+
+def _resolve_real_binary(name: str) -> str:
+    clean_parts = [
+        p for p in os.environ.get("PATH", "").split(os.pathsep)
+        if p and Path(p).resolve() != _SHIM_DIR.resolve()
+    ]
+    found = shutil.which(name, path=os.pathsep.join(clean_parts))
+    if not found:
+        raise FileNotFoundError(f"Real '{name}' binary not found on PATH outside {_SHIM_DIR}.")
+    return found
+
+
+def main() -> int:
+    argv = ["helm", *sys.argv[1:]]
+    try:
+        ClusterBoundaryGuard().validate_helm(argv)
+    except HarnessBoundaryError as exc:
+        print(f"[omnibus-guard] blocked: {exc}", file=sys.stderr)
+        return 126
+    return subprocess.run([_resolve_real_binary("helm"), *sys.argv[1:]], check=False).returncode
 
 
 if __name__ == "__main__":
-    raise SystemExit(exec_guarded_shim("helm", harness_bin_dir=_SHIM_DIR))
+    raise SystemExit(main())

@@ -4,9 +4,8 @@
 #
 # Installs and configures everything a teammate needs to run the full stack
 # without copying any personal data or hardcoding user-specific paths.
-# After running this installer, run `omnibus onboard wizard` (or `omnibus reinit --onboarding`,
-# to walk through guided first-run onboarding
-# (Company / Group .ai / Personal .ai tier discovery & binding).
+# After running this installer, run `omnibus init --mode local` and `omnibus sources types`
+# to connect your 4-layer Git repositories and Obsidian vault.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -55,8 +54,7 @@ Options:
   -h, --help                 Show this help message
 
 Next Step After Install:
-  Run \`omnibus onboard wizard\` (or \`omnibus reinit --onboarding\`) to walk through interactive setup
-  for your Group .ai (must be an existing group repo) and Personal .ai repositories.
+  Run \`omnibus sources types\` and \`omnibus sources add\` to register your 4-layer Git repos and Obsidian vault.
 EOF
 }
 
@@ -183,10 +181,10 @@ if [ "$DRY_RUN" = false ] && [ "$ASSUME_YES" = false ]; then
     echo "🔐 Permission Required Before Local Machine Inspection / Install:"
     if [ "$CONTAINER_MODE" = true ]; then
         echo "   This script will inspect docker/podman availability, build 'omnibus-teammate:local',"
-        echo "   and launch an isolated container with named volume 'brain-teammate-home'."
+        echo "   and launch an isolated container with named volume 'omnibus-teammate-home'."
     else
         echo "   This script will inspect tool availability on PATH and write ONLY to:"
-        echo "     • CLI symlink:    ${BIN_DIR}/brain"
+        echo "     • CLI symlink:    ${BIN_DIR}/omnibus"
         echo "     • Omnibus state:    ${OMNIBUS_HOME_DIR}/config.json (isolated; never copies personal data)"
         echo "     • Herdr config:   ${HERDR_CONFIG_DIR}/ (if reviewr enabled; preserves existing files)"
         echo "     • Workspace dir:  ${DEV_DIR}/meshworks (unless --no-clone)"
@@ -215,7 +213,7 @@ if [ "$CONTAINER_MODE" = true ]; then
         CONTAINER_ENGINE="$(find_tool docker || find_tool podman || true)"
     fi
     if [ -z "$CONTAINER_ENGINE" ] && [ "$DRY_RUN" = false ]; then
-        echo "❌ Neither docker nor podman found. Install Docker/Podman or use a separate WSL2 distro (wsl --install -d Ubuntu-24.04 --name brain-dev)." >&2
+        echo "❌ Neither docker nor podman found. Install Docker/Podman or use a separate WSL2 distro (wsl --install -d Ubuntu-24.04 --name omnibus-dev)." >&2
         exit 1
     fi
     EFF_ENGINE="${CONTAINER_ENGINE:-docker}"
@@ -224,11 +222,11 @@ if [ "$CONTAINER_MODE" = true ]; then
     echo "📦 Isolated Teammate Container Plan (zero changes to your host WSL/OS):"
     echo "   Dockerfile: ${DOCKERFILE_PATH}"
     echo "   Image:      ${IMAGE_TAG}"
-    echo "   Volume:     brain-teammate-home -> /home/dev/.omnibus"
+    echo "   Volume:     omnibus-teammate-home -> /home/dev/.omnibus"
     run_or_preview "$EFF_ENGINE" build -f "$DOCKERFILE_PATH" -t "$IMAGE_TAG" "$OMNIBUS_REPO_ROOT"
     run_or_preview "$EFF_ENGINE" run --rm -it \
-        --name brain-teammate \
-        -v "brain-teammate-home:/home/dev/.omnibus" \
+        --name omnibus-teammate \
+        -v "omnibus-teammate-home:/home/dev/.omnibus" \
         "$IMAGE_TAG"
     exit 0
 fi
@@ -265,7 +263,7 @@ done
 echo ""
 echo "2) Linking Omnibus CLI commands into ${BIN_DIR}..."
 run_or_preview mkdir -p "${BIN_DIR}"
-for target_rel in "brain"; do
+for target_rel in "omnibus"; do
     src="${OMNIBUS_REPO_ROOT}/${target_rel}"
     link_name="$(basename "${target_rel}")"
     if [ -f "${src}" ]; then
@@ -401,9 +399,9 @@ fi
 echo ""
 echo "5) Initializing isolated Omnibus Home (${OMNIBUS_HOME_DIR})..."
 if [ "$DRY_RUN" = true ]; then
-    echo "   [dry-run] Initialize ${OMNIBUS_HOME_DIR}/config.json via brain init"
+    echo "   [dry-run] Initialize ${OMNIBUS_HOME_DIR}/config.json via omnibus init"
 else
-    PYTHONPATH="${OMNIBUS_REPO_ROOT}/src" python3 -m omnibus_engine.cli init --home "${OMNIBUS_HOME_DIR}"
+    PYTHONPATH="${OMNIBUS_REPO_ROOT}/src" python3 -m omnibus_engine.cli init --mode local --home "${OMNIBUS_HOME_DIR}"
 fi
 
 # 6. Optional Slack Watcher systemd --user service (opt-in)
@@ -413,9 +411,9 @@ if [ "$INSTALL_SLACK_SERVICE" = true ]; then
     SLACK_INSTALLER="${OMNIBUS_REPO_ROOT}/scripts/install_slack_watcher_service.sh"
     if [ -x "$SLACK_INSTALLER" ]; then
         if [ "$DRY_RUN" = true ]; then
-            "$SLACK_INSTALLER" --dry-run --brain-bin "${OMNIBUS_REPO_ROOT}/brain" --omnibus-home "${OMNIBUS_HOME_DIR}"
+            "$SLACK_INSTALLER" --dry-run --omnibus-bin "${OMNIBUS_REPO_ROOT}/omnibus" --omnibus-home "${OMNIBUS_HOME_DIR}"
         else
-            "$SLACK_INSTALLER" --install --brain-bin "${OMNIBUS_REPO_ROOT}/brain" --omnibus-home "${OMNIBUS_HOME_DIR}"
+            "$SLACK_INSTALLER" --install --omnibus-bin "${OMNIBUS_REPO_ROOT}/omnibus" --omnibus-home "${OMNIBUS_HOME_DIR}"
         fi
     fi
 else
@@ -426,17 +424,16 @@ fi
 if [ "$REPAIR_MODE" = true ] && [ "$DRY_RUN" = false ]; then
     echo ""
     echo "7) Running v2 status verification..."
-    PYTHONPATH="${OMNIBUS_REPO_ROOT}/src" python3 -m omnibus_engine.cli status || true
+    PYTHONPATH="${OMNIBUS_REPO_ROOT}/src" python3 -m omnibus_engine.cli doctor || true
 fi
 
 echo ""
 echo "🎉 ─── Teammate Stack Install Complete ───────────────────────────────"
 echo "   Auth checklist (run if not already signed in):"
 echo "     1. glab auth login --hostname ${GITLAB_HOST}"
-echo "     2. gcloud auth application-default login && gcloud auth application-default set-quota-project example-vertex-project"
 echo ""
-echo "   Launch guided tier setup (Group .ai + Personal .ai):"
-echo "     $ brain onboard wizard --gitlab-host ${GITLAB_HOST}"
-echo "     $ brain reinit --onboarding"
-echo "   (Idempotent self-heal anytime: brain onboard doctor --repair)"
+echo "   Next steps (4-layer Git repos + Obsidian + AI host integration):"
+echo "     $ omnibus sources types"
+echo "     $ omnibus integrate antigravity   # or vscode / cursor / claude-code / codex"
+echo "     $ omnibus doctor"
 echo "──────────────────────────────────────────────────────────────────────"

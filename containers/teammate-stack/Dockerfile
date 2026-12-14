@@ -30,6 +30,6 @@ RUN mkdir -p /home/dev/.local/bin /home/dev/.omnibus/data \
     && chmod 700 /home/dev/.omnibus \
     && chmod +x /home/dev/dev/omnibus/omnibus \
     && ln -sfn /home/dev/dev/omnibus/omnibus /home/dev/.local/bin/omnibus \
-    && python3 -c "from pathlib import Path; from omnibus_engine.workflows.onboarding import mark_fresh_install_pending_onboarding; mark_fresh_install_pending_onboarding(home=Path('/home/dev/.omnibus'), brain_repo=Path('/home/dev/dev/omnibus'))"
+    && PYTHONPATH=/home/dev/dev/omnibus/src python3 -m omnibus_engine.cli init --mode local --home /home/dev/.omnibus
 
 CMD ["/bin/bash", "-l"]

@@ -13,8 +13,8 @@ RUN pip install --no-cache-dir -r /workspace/requirements.txt
 
 COPY --chown=1000:1000 pyproject.toml README.md LICENSE NOTICE.md /workspace/
 COPY --chown=1000:1000 src /workspace/src
-COPY --chown=1000:1000 .ai /workspace/.ai
-COPY --chown=1000:1000 .agents /workspace/.agents
+COPY --chown=1000:1000 plugin /workspace/plugin
+COPY --chown=1000:1000 examples /workspace/examples
 COPY --chown=1000:1000 config /workspace/config
 COPY --chown=1000:1000 example-repos /workspace/example-repos
 COPY --chown=1000:1000 scripts /workspace/scripts
