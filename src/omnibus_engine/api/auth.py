@@ -33,7 +33,12 @@ _DELEGATED_HEADER_MAP: dict[str, str] = {
     "x-k8s-token": "kubernetes",
     "x-harbor-token": "harbor",
     "x-prometheus-token": "prometheus",
+    "x-backstage-token": "backstage",
+    "x-omnibus-delegated-token": "default",
+    "x-opscryer-delegated-token": "default",
+    "x-brain-delegated-token": "default",
 }
+_DELEGATED_JSON_HEADERS = frozenset({"x-omnibus-delegated-tokens", "x-brain-delegated-tokens"})
 
 
 def is_loopback_host(host: str | None) -> bool:
@@ -583,9 +588,27 @@ def extract_delegated_tokens(headers: Mapping[str, str]) -> dict[str, str]:
     """Extract optional per-request delegated upstream tokens without mutating headers."""
     tokens: dict[str, str] = {}
     for key, val in headers.items():
-        mapped = _DELEGATED_HEADER_MAP.get(key.lower())
-        if mapped and str(val).strip():
-            tokens[mapped] = str(val).strip()
+        low = key.lower()
+        raw_val = str(val or "").strip()
+        if not raw_val:
+            continue
+        if low in _DELEGATED_JSON_HEADERS and len(raw_val) <= 8192:
+            try:
+                parsed = json.loads(raw_val)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                for provider, tok in parsed.items():
+                    if isinstance(provider, str) and isinstance(tok, str) and provider.strip() and tok.strip():
+                        tokens.setdefault(provider.strip().lower(), tok.strip())
+            continue
+        mapped = _DELEGATED_HEADER_MAP.get(low)
+        if mapped:
+            # Prefer canonical X-Omnibus-Delegated-Token over legacy aliases when both appear.
+            if mapped == "default" and low == "x-omnibus-delegated-token":
+                tokens[mapped] = raw_val
+            else:
+                tokens.setdefault(mapped, raw_val)
     return tokens
 
 

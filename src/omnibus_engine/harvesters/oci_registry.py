@@ -32,6 +32,7 @@ class HarborRegistryHarvester(HarvesterPlugin):
         url = f"{base}/api/v2.0/projects?page_size=50"
         self._guard.validate_outbound_url(url)
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        health_ok = True
         try:
             if ctx.http_fetcher is not None:
                 status, raw = ctx.http_fetcher(url, headers)
@@ -44,6 +45,7 @@ class HarborRegistryHarvester(HarvesterPlugin):
         except HTTPError as exc:
             status = int(exc.code)
             payload = []
+            health_ok = False
         except URLError as exc:
             return HarvestResult(plugin_id=self.plugin_id, status="degraded", warnings=[str(exc)])
 
@@ -58,7 +60,8 @@ class HarborRegistryHarvester(HarvesterPlugin):
                 "label": str(p.get("name") or "project"),
                 "kind": "datastore",
                 "tier": "company",
-                "metadata": {"repo_count": int(p.get("repo_count", 0))},
+                "status": "healthy" if health_ok else "offline",
+                "metadata": {"repo_count": int(p.get("repo_count", 0)), "healthy": health_ok},
             }
             for p in payload
             if isinstance(p, dict) and p.get("name")

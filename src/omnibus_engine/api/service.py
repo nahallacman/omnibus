@@ -9,11 +9,11 @@ cleanly across ``replicas >= 2``.
 
 from __future__ import annotations
 
-import os
-
 from datetime import datetime, timezone
+import os
 import secrets
-from typing import Any
+import threading
+from typing import Any, Mapping
 
 from omnibus_engine.api.auth import is_truthy_env
 from omnibus_engine.api.central_sync import CentralOmnibusService, CentralPolicy
@@ -61,12 +61,41 @@ class OmnibusAPIService:
             if include_local_tiers is not None
             else is_truthy_env(os.environ.get("OMNIBUS_INCLUDE_LOCAL_TIERS"))
         )
+        self._poller_stop = threading.Event()
+        self._poller_thread: threading.Thread | None = None
         self.scopes = ScopeManager(store)
         self.central = CentralOmnibusService(
             store,
             signing_key=self._signing_key,
             policy=central_policy,
         )
+
+    def start_live_poller(self, interval_seconds: float | None = None) -> bool:
+        """Start an optional daemon thread periodically refreshing live cluster snapshots."""
+        raw_interval = (
+            float(interval_seconds)
+            if interval_seconds is not None
+            else float(os.environ.get("OMNIBUS_LIVE_POLL_SECONDS") or 0)
+        )
+        if raw_interval <= 0 or (self._poller_thread is not None and self._poller_thread.is_alive()):
+            return False
+        self._poller_stop.clear()
+
+        def _loop() -> None:
+            while not self._poller_stop.wait(max(5.0, raw_interval)):
+                try:
+                    self._load_live_cluster_graph(force_refresh=True)
+                except Exception:
+                    continue
+
+        self._poller_thread = threading.Thread(target=_loop, name="omnibus-live-poller", daemon=True)
+        self._poller_thread.start()
+        return True
+
+    def stop_live_poller(self) -> None:
+        self._poller_stop.set()
+        if self._poller_thread is not None and self._poller_thread.is_alive():
+            self._poller_thread.join(timeout=2.0)
 
     # -- Health & Status ---------------------------------------------------
     def healthz(self) -> dict[str, Any]:
@@ -144,17 +173,24 @@ class OmnibusAPIService:
         self.store.append_dynamic_event({"event_type": "scope_upserted", "scope_id": saved["id"]})
         return saved
 
-    def _load_live_cluster_graph(self, *, force_refresh: bool = False) -> dict[str, Any] | None:
+    def _load_live_cluster_graph(
+        self,
+        *,
+        force_refresh: bool = False,
+        delegated_tokens: Mapping[str, str] | None = None,
+    ) -> dict[str, Any] | None:
         if not has_live_harvester_config():
             return None
         cache_key = "live_cluster:graph"
-        if not force_refresh:
+        # Bypass shared cache when caller passes per-user delegated tokens or requests live=1.
+        if not force_refresh and not delegated_tokens:
             cached = self.store.get_cached_snapshot(cache_key)
             if isinstance(cached, dict) and isinstance(cached.get("nodes"), list):
                 return cached
-        harvested = collect_live_cluster_graph()
+        harvested = collect_live_cluster_graph(delegated_tokens=delegated_tokens)
         if isinstance(harvested, dict) and harvested.get("nodes"):
-            self.store.set_cached_snapshot(cache_key, harvested, ttl_seconds=60.0)
+            if not delegated_tokens:
+                self.store.set_cached_snapshot(cache_key, harvested, ttl_seconds=60.0)
             return harvested
         return None
 
@@ -222,10 +258,42 @@ class OmnibusAPIService:
             "edges": edges,
         }
 
-    def opscryer_graph(self, *, clearance: SecurityLabel | None = None) -> dict[str, Any]:
-        live_doc = self._load_live_cluster_graph()
-        if live_doc is not None:
-            spatial = self.graph_catalog(clearance=clearance)
+    def _compute_rts_currencies(
+        self,
+        nodes: list[dict[str, Any]],
+        live_doc: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        healthy = sum(1 for n in nodes if str(n.get("status") or "").lower() in {"healthy", "nominal"})
+        degraded = sum(1 for n in nodes if str(n.get("status") or "").lower() in {"degraded", "failed"})
+        offline = sum(1 for n in nodes if str(n.get("status") or "").lower() in {"offline", "unreachable"})
+        t_sum = (live_doc.get("telemetry_summary") or {}) if isinstance(live_doc, dict) else {}
+        return {
+            "total_nodes": len(nodes),
+            "healthy_nodes": healthy,
+            "degraded_or_failed_nodes": degraded,
+            "offline_nodes": offline,
+            "gpu_hosts_measured": int(t_sum.get("gpu_hosts_measured", 0)),
+            "firing_alerts": int(t_sum.get("firing_alerts_count", 0)),
+            "open_mrs": int(t_sum.get("open_mrs_count", 0)) or len(self.store.list_mrs(state="open")),
+            "open_tasks": len(self.store.list_tasks(status="open")),
+        }
+
+    def opscryer_graph(
+        self,
+        *,
+        clearance: SecurityLabel | None = None,
+        scope_id: str | None = None,
+        live: bool = False,
+        delegated_tokens: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        live_doc = self._load_live_cluster_graph(force_refresh=live, delegated_tokens=delegated_tokens)
+        if live_doc is not None or scope_id:
+            spatial = self.graph_catalog(
+                clearance=clearance,
+                scope_id=scope_id,
+                live=live,
+                delegated_tokens=delegated_tokens,
+            )
         else:
             spatial = export_spatial_graph(self._store_graph_payload(), source_id="omnibus-kg")
             if clearance is not None:
@@ -233,6 +301,12 @@ class OmnibusAPIService:
         snapshot = self.store.get_cached_snapshot("telemetry:latest")
         if snapshot is not None:
             spatial["telemetry"] = snapshot
+        spatial["rts_currencies"] = self._compute_rts_currencies(
+            list(spatial.get("nodes") or []),
+            live_doc,
+        )
+        if scope_id:
+            spatial["active_scope"] = scope_id
         spatial["sequence"] = self.store.current_sequence()
         return spatial
 
@@ -240,28 +314,50 @@ class OmnibusAPIService:
         """Export the store KG as a validated OpsCryer SpatialGraphContract v1 payload."""
         return self.opscryer_graph(clearance=clearance)
 
-    def graph_catalog(self, *, clearance: SecurityLabel | None = None) -> dict[str, Any]:
-        sources: dict[str, dict[str, Any]] = {"omnibus-kg": self._store_graph_payload()}
-        live_doc = self._load_live_cluster_graph()
+    def graph_catalog(
+        self,
+        *,
+        clearance: SecurityLabel | None = None,
+        scope_id: str | None = None,
+        live: bool = False,
+        delegated_tokens: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        allowed_sources: set[str] | None = None
+        if scope_id:
+            scope_rec = next((s for s in self.scopes.list_scopes() if str(s.get("id")) == scope_id), None)
+            if isinstance(scope_rec, dict) and isinstance(scope_rec.get("sources"), list):
+                allowed_sources = {str(s) for s in scope_rec["sources"] if str(s).strip()}
+
+        sources: dict[str, dict[str, Any]] = {}
+        if allowed_sources is None or "omnibus-kg" in allowed_sources:
+            sources["omnibus-kg"] = self._store_graph_payload()
+        live_doc = self._load_live_cluster_graph(force_refresh=live, delegated_tokens=delegated_tokens)
         truth_mode = is_truthy_env(os.environ.get("OMNIBUS_TRUTH_MODE"))
-        if live_doc is not None:
+        if live_doc is not None and (allowed_sources is None or "live-cluster" in allowed_sources):
             sources["live-cluster"] = live_doc
         if self.include_local_tiers:
             for tier in VALID_TIERS:
+                sid = f"tier-{tier}"
+                if allowed_sources is not None and sid not in allowed_sources:
+                    continue
                 tdoc = load_tier_graph(tier)
                 if tdoc.get("nodes"):
-                    sources[f"tier-{tier}"] = {
+                    sources[sid] = {
                         "title": f"Omnibus {tier.title()} Tier",
                         "nodes": tdoc.get("nodes", []),
                         "edges": tdoc.get("edges", []),
                     }
         for src in self.external_graphs.list_sources():
             sid = src["source_id"]
+            if allowed_sources is not None and sid not in allowed_sources:
+                continue
             # Omit built-in synthetic demo concepts in truth mode once real live/curated/tier nodes are loaded.
             if truth_mode and (live_doc is not None or self.include_local_tiers) and sid == "ai-foundations":
                 continue
             cached = self.store.get_cached_snapshot(f"external_graph:{sid}")
             sources[sid] = cached if cached is not None else self.external_graphs.load_source(sid)
+        if not sources:
+            sources["omnibus-kg"] = self._store_graph_payload()
         return build_spatial_graph_catalog(sources, clearance=clearance)
 
     def ask(
@@ -270,8 +366,25 @@ class OmnibusAPIService:
         *,
         limit: int = 8,
         clearance: SecurityLabel | None = None,
+        live: bool = False,
+        delegated_tokens: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        return answer_graph_question(question, self._store_graph_payload(clearance=clearance), limit=limit)
+        payload = self._store_graph_payload(clearance=clearance)
+        live_doc = self._load_live_cluster_graph(force_refresh=live, delegated_tokens=delegated_tokens)
+        if isinstance(live_doc, dict) and live_doc.get("nodes"):
+            live_nodes = live_doc["nodes"]
+            if clearance is not None:
+                live_nodes = apply_visibility_filter(live_nodes, clearance)
+            by_id = {str(n["id"]): n for n in payload["nodes"] if isinstance(n, dict) and n.get("id")}
+            for ln in live_nodes:
+                if isinstance(ln, dict) and ln.get("id"):
+                    by_id.setdefault(str(ln["id"]), ln)
+            payload = {
+                **payload,
+                "nodes": list(by_id.values()),
+                "edges": list(payload["edges"]) + list(live_doc.get("edges") or []),
+            }
+        return answer_graph_question(question, payload, limit=limit)
 
     def backstage_entities(
         self,

@@ -14,6 +14,7 @@ from omnibus_engine.api.auth import (
     OIDCTokenVerifier,
     build_k8s_token_reviewer,
     build_oidc_verifier_from_env,
+    extract_delegated_tokens,
     is_allowed_host_header,
     is_allowed_origin,
     is_live_api_authorized,
@@ -269,30 +270,68 @@ def create_app(
     def get_harvesters() -> dict[str, Any]:
         return svc.list_harvesters()
 
+    @app.get("/api/v1/ask")
+    def get_ask(
+        request: Request,
+        q: str = Query(..., min_length=1, max_length=2000),
+        limit: int = Query(default=8, ge=1, le=50),
+        live: int = Query(default=0, ge=0, le=1),
+        rank: int | None = Query(default=None, ge=0, le=100),
+        compartments: str = Query(default=""),
+    ) -> dict[str, Any]:
+        return svc.ask(
+            q,
+            limit=limit,
+            clearance=_effective_clearance(request, rank, compartments),
+            live=bool(live),
+            delegated_tokens=extract_delegated_tokens(dict(request.headers)),
+        )
+
     @app.post("/api/v1/ask")
     def post_ask(
         request: Request,
         body: AskRequest,
+        live: int = Query(default=0, ge=0, le=1),
         rank: int | None = Query(default=None, ge=0, le=100),
         compartments: str = Query(default=""),
     ) -> dict[str, Any]:
-        return svc.ask(body.question, limit=body.limit, clearance=_effective_clearance(request, rank, compartments))
+        return svc.ask(
+            body.question,
+            limit=body.limit,
+            clearance=_effective_clearance(request, rank, compartments),
+            live=bool(live),
+            delegated_tokens=extract_delegated_tokens(dict(request.headers)),
+        )
 
     @app.get("/api/v1/opscryer/graph")
     def get_opscryer_graph(
         request: Request,
+        scope: str | None = Query(default=None),
+        live: int = Query(default=0, ge=0, le=1),
         rank: int | None = Query(default=None, ge=0, le=100),
         compartments: str = Query(default=""),
     ) -> dict[str, Any]:
-        return svc.opscryer_graph(clearance=_effective_clearance(request, rank, compartments))
+        return svc.opscryer_graph(
+            clearance=_effective_clearance(request, rank, compartments),
+            scope_id=scope,
+            live=bool(live),
+            delegated_tokens=extract_delegated_tokens(dict(request.headers)),
+        )
 
     @app.get("/api/v1/graph/catalog")
     def get_graph_catalog(
         request: Request,
+        scope: str | None = Query(default=None),
+        live: int = Query(default=0, ge=0, le=1),
         rank: int | None = Query(default=None, ge=0, le=100),
         compartments: str = Query(default=""),
     ) -> dict[str, Any]:
-        return svc.graph_catalog(clearance=_effective_clearance(request, rank, compartments))
+        return svc.graph_catalog(
+            clearance=_effective_clearance(request, rank, compartments),
+            scope_id=scope,
+            live=bool(live),
+            delegated_tokens=extract_delegated_tokens(dict(request.headers)),
+        )
 
     @app.get("/api/v1/backstage/entities")
     def get_backstage_entities(
@@ -412,4 +451,5 @@ def serve_api(
         )
     else:
         app = create_app(bound_host=host)
+        app.state.omnibus_service.start_live_poller()
         uvicorn.run(app, host=host, port=int(port))
