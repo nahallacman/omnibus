@@ -5,9 +5,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import os
 from pathlib import Path
 import re
+import stat
 from typing import Any, Iterable
+import unicodedata
 from urllib.parse import quote, unquote, urlparse
 
 import yaml
@@ -18,6 +21,17 @@ from omnibus_engine.security.boundary_linter import sanitize_git_url, scrub_grap
 from omnibus_engine.security.mls_lattice import SecurityLabel
 
 DEFAULT_OBSIDIAN_EXCLUDE_DIRS: frozenset[str] = frozenset({".obsidian", ".trash", ".git", "Private", "private", "node_modules"})
+MAX_OBSIDIAN_NOTE_BYTES = 2 * 1024 * 1024
+MAX_FRONTMATTER_BYTES = 64 * 1024
+MAX_VAULT_DEPTH = 32
+MAX_VAULT_FILES = 10_000
+_WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_URI_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.\-]*:", re.IGNORECASE)
+_WIN_DRIVE_RE = re.compile(r"^[a-z]:", re.IGNORECASE)
 _VALID_DOMAINS: frozenset[str] = frozenset(SPATIAL_DOMAINS)
 _SAFE_NOTE_KINDS: frozenset[str] = frozenset({"knowledge_article", "note", "concept", "runbook", "process", "workflow", "project", "service", "skill", "decision", "moc"})
 _SAFE_STATUS_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,31}$")
@@ -73,8 +87,84 @@ def _strip_code_segments(body: str) -> str:
     return "\n".join(kept)
 
 
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects anchor/alias expansion bombs in frontmatter."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.YAMLError("YAML aliases are not permitted in Obsidian frontmatter.")
+        return super().compose_node(parent, index)
+
+
+def normalize_dir_name(name: str) -> str:
+    """Normalize directory names with Unicode NFC and casefolding for exclusion checks."""
+    return unicodedata.normalize("NFC", str(name or "")).strip().strip("/\\").casefold()
+
+
+def is_reserved_device_name(name: str) -> bool:
+    """Return True if ``name`` matches a Windows reserved device name (e.g. CON, NUL, AUX, COM1)."""
+    base = str(name or "").strip()
+    if not base:
+        return False
+    stem = base.split(".", 1)[0].rstrip(" .").upper()
+    return stem in _WINDOWS_RESERVED_DEVICE_NAMES
+
+
+def is_junction_path(path: Path) -> bool:
+    """Return True if ``path`` is an OS directory junction (without OS branching)."""
+    fn = getattr(path, "is_junction", None)
+    if not callable(fn):
+        return False
+    try:
+        return bool(fn())
+    except OSError:
+        return True
+
+
+def read_safe_markdown_text(note_file: Path, *, max_bytes: int = MAX_OBSIDIAN_NOTE_BYTES) -> str:
+    """Read a regular UTF-8 Markdown file with strict size, symlink, device-name, and binary guards."""
+    if "\x00" in str(note_file) or is_reserved_device_name(note_file.name):
+        raise ValueError(f"Refused unsafe or reserved device filename: {note_file.name}")
+    st = os.lstat(note_file)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refused non-regular Markdown path: {note_file.name}")
+    if st.st_size > max_bytes:
+        raise ValueError(f"Markdown note exceeds size limit ({st.st_size} > {max_bytes} bytes): {note_file.name}")
+    open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(note_file, open_flags)
+    try:
+        f_st = os.fstat(fd)
+        if not stat.S_ISREG(f_st.st_mode):
+            raise ValueError(f"Refused non-regular Markdown descriptor: {note_file.name}")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > max_bytes:
+        raise ValueError(f"Markdown note exceeds size limit ({len(raw)} > {max_bytes} bytes): {note_file.name}")
+    if b"\x00" in raw:
+        raise ValueError(f"Refused binary or NUL-byte file masquerading as Markdown: {note_file.name}")
+    sample = raw[:8192]
+    if sample:
+        # Reject files dominated by non-whitespace ASCII control bytes (binary blobs without NUL).
+        ctrl_count = sum(1 for b in sample if b < 9 or (13 < b < 32))
+        if ctrl_count > max(8, len(sample) // 20):
+            raise ValueError(f"Refused binary control-byte file masquerading as Markdown: {note_file.name}")
+    text = raw.decode("utf-8", errors="replace")
+    if text and text.count("\ufffd") > max(8, len(text) // 20):
+        raise ValueError(f"Refused non-UTF8 binary file masquerading as Markdown: {note_file.name}")
+    return text
+
+
 def _split_frontmatter(text: str) -> tuple[dict[str, Any], str, str | None]:
-    """Parse optional YAML frontmatter safely without crashing on malformed YAML."""
+    """Parse optional YAML frontmatter safely without crashing on malformed YAML or alias bombs."""
     normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if not normalized.startswith("---\n") and normalized != "---":
         return {}, normalized, None
@@ -83,8 +173,11 @@ def _split_frontmatter(text: str) -> tuple[dict[str, Any], str, str | None]:
     if end_idx == -1:
         return {}, normalized, None
     body = "\n".join(lines[end_idx + 1 :])
+    fm_raw = "\n".join(lines[1:end_idx])
+    if len(fm_raw.encode("utf-8")) > MAX_FRONTMATTER_BYTES:
+        return {}, body, f"Ignored oversized YAML frontmatter (>{MAX_FRONTMATTER_BYTES} bytes)."
     try:
-        loaded = yaml.safe_load("\n".join(lines[1:end_idx]))
+        loaded = yaml.load(fm_raw, Loader=_NoAliasSafeLoader)
     except yaml.YAMLError as exc:
         return {}, body, f"Malformed YAML frontmatter: {exc}"
     if loaded is not None and not isinstance(loaded, dict):
@@ -163,8 +256,15 @@ def _extract_summary(frontmatter: dict[str, Any], raw_body: str) -> str:
     return joined
 
 
-def _parse_markdown_note(note_file: Path, rel_posix: str) -> dict[str, Any]:
-    fm, body, fm_warn = _split_frontmatter(note_file.read_text(encoding="utf-8", errors="replace"))
+def _parse_markdown_note(
+    note_file: Path,
+    rel_posix: str,
+    *,
+    text: str | None = None,
+    max_bytes: int = MAX_OBSIDIAN_NOTE_BYTES,
+) -> dict[str, Any]:
+    raw_text = read_safe_markdown_text(note_file, max_bytes=max_bytes) if text is None else text
+    fm, body, fm_warn = _split_frontmatter(raw_text)
     clean_body = _strip_code_segments(body)
     warnings: list[str] = [f"{rel_posix}: {fm_warn}"] if fm_warn else []
 
@@ -188,14 +288,24 @@ def _parse_markdown_note(note_file: Path, rel_posix: str) -> dict[str, Any]:
     md_links: list[dict[str, str]] = []
     for m in _MD_LINK_RE.finditer(clean_body):
         href = m.group(2).strip().split()[0].strip("<>")
-        # Ignore anchors and external URI schemes so only relative vault Markdown targets are tracked.
-        if not href or href.startswith("#") or href.lower().startswith(_EXTERNAL_SCHEMES):
+        # Reject anchors, external/arbitrary URI schemes, UNC paths, absolute paths, and NUL bytes.
+        if (
+            not href
+            or "\x00" in href
+            or href.startswith(("#", "/", "\\"))
+            or href.lower().startswith(_EXTERNAL_SCHEMES)
+            or bool(_URI_SCHEME_RE.match(href))
+            or bool(_WIN_DRIVE_RE.match(href))
+        ):
             continue
         md_links.append({"label": m.group(1).strip(), "href": href})
 
     raw_kind = str(fm.get("kind") or "knowledge_article").strip().lower()
     raw_domain = str(fm.get("domain") or "processes_workflows").strip().lower()
     raw_status = str(fm.get("status") or "healthy").strip().lower()
+    redacted_aliases = [
+        _redact_secrets(a) for a in dict.fromkeys(_coerce_str_list(fm.get("aliases")) + _coerce_str_list(fm.get("alias")))
+    ]
     return {
         "label": _redact_secrets(raw_title) or note_file.stem,
         "kind": raw_kind if raw_kind in _SAFE_NOTE_KINDS else "knowledge_article",
@@ -203,35 +313,70 @@ def _parse_markdown_note(note_file: Path, rel_posix: str) -> dict[str, Any]:
         "status": raw_status if _SAFE_STATUS_RE.fullmatch(raw_status) else "healthy",
         "summary": _extract_summary(fm, body), "primary_url": primary_url,
         "tags": sorted(set(fm_tags + inline_tags)),
-        "aliases": list(dict.fromkeys(_coerce_str_list(fm.get("aliases")) + _coerce_str_list(fm.get("alias")))),
+        "aliases": redacted_aliases,
         "brain_refs": list(dict.fromkeys(_coerce_str_list(fm.get("brain_refs")))),
         "security_label": _parse_mls_label(fm), "wikilinks": wikilinks, "md_links": md_links, "warnings": warnings,
     }
 
 
-def _walk_vault_markdown(vault_root: Path, exclude_names: frozenset[str], warnings: list[str]) -> tuple[list[Path], int, int]:
-    """Recursively collect Markdown files inside ``vault_root``, refusing all symlinks/escapes."""
+def _walk_vault_markdown(
+    vault_root: Path,
+    exclude_names: frozenset[str],
+    warnings: list[str],
+    *,
+    max_depth: int = MAX_VAULT_DEPTH,
+    max_files: int = MAX_VAULT_FILES,
+) -> tuple[list[Path], int, int]:
+    """Recursively collect Markdown files inside ``vault_root``, refusing symlinks, junctions, and deep bombs."""
     files: list[Path] = []
     skipped_symlinks, skipped_excluded = 0, 0
-    stack: list[Path] = [vault_root]
+    norm_excludes = frozenset(normalize_dir_name(d) for d in exclude_names if normalize_dir_name(d))
+    visited_dirs: set[Path] = {vault_root}
+    stack: list[tuple[Path, int]] = [(vault_root, 0)]
     while stack:
-        for entry in sorted(stack.pop().iterdir(), key=lambda p: p.name.lower(), reverse=True):
+        cur_dir, depth = stack.pop()
+        try:
+            entries = sorted(cur_dir.iterdir(), key=lambda p: p.name.lower(), reverse=True)
+        except OSError as exc:
+            warnings.append(f"Skipped unreadable directory '{cur_dir.relative_to(vault_root).as_posix()}': {exc}")
+            continue
+        for entry in entries:
             rel_posix = entry.relative_to(vault_root).as_posix()
+            if is_reserved_device_name(entry.name):
+                skipped_excluded += 1
+                warnings.append(f"Refused reserved device filename: {rel_posix}")
+                continue
             try:
-                resolved = None if entry.is_symlink() else entry.resolve(strict=True)
+                # Refuse symlinks, OS directory junctions, broken links, or resolved targets outside vault_root.
+                if entry.is_symlink() or is_junction_path(entry):
+                    resolved = None
+                else:
+                    resolved = entry.resolve(strict=True)
             except OSError:
                 resolved = None
-            # Refuse symlinks, broken links, or any resolved target outside vault_root.
             if resolved is None or not resolved.is_relative_to(vault_root):
                 skipped_symlinks += 1
                 warnings.append(f"Refused symlink or vault escape path: {rel_posix}")
                 continue
             if entry.is_dir():
-                if entry.name in exclude_names or rel_posix in exclude_names:
+                norm_name = normalize_dir_name(entry.name)
+                norm_rel = normalize_dir_name(rel_posix)
+                if norm_name in norm_excludes or norm_rel in norm_excludes:
                     skipped_excluded += 1
+                elif depth >= max_depth:
+                    skipped_excluded += 1
+                    warnings.append(f"Refused directory exceeding max depth ({max_depth}): {rel_posix}")
+                elif resolved in visited_dirs:
+                    skipped_symlinks += 1
+                    warnings.append(f"Refused cyclic directory path: {rel_posix}")
                 else:
-                    stack.append(entry)
+                    visited_dirs.add(resolved)
+                    stack.append((entry, depth + 1))
             elif entry.is_file() and entry.suffix.lower() == ".md":
+                if len(files) >= max_files:
+                    warnings.append(f"Stopped vault walk at max file cap ({max_files}).")
+                    stack.clear()
+                    break
                 files.append(resolved)
     files.sort(key=lambda p: p.relative_to(vault_root).as_posix().lower())
     return files, skipped_symlinks, skipped_excluded
@@ -256,15 +401,20 @@ def _personal_node(node_id: str, label: str, **fields: Any) -> dict[str, Any]:
 def harvest_obsidian_vault(
     vault_path: Path | str, *, exclude_dirs: Iterable[str] | None = None,
     include_local_uri: bool = True, cache: dict[str, dict[str, Any]] | None = None,
+    max_note_bytes: int = MAX_OBSIDIAN_NOTE_BYTES, max_depth: int = MAX_VAULT_DEPTH,
 ) -> dict[str, Any]:
     """Harvest a local Obsidian/Markdown vault into a personal-tier Knowledge Graph dict."""
+    if "\x00" in str(vault_path):
+        raise ValueError("Obsidian vault path cannot contain NUL bytes.")
     vault_root = Path(vault_path).resolve(strict=True)
     if not vault_root.is_dir():
         raise NotADirectoryError(f"Obsidian vault path is not a directory: {vault_root}")
     exclude_set = DEFAULT_OBSIDIAN_EXCLUDE_DIRS if exclude_dirs is None else frozenset(str(d).strip() for d in exclude_dirs if str(d).strip())
     warnings: list[str] = []
-    md_files, skipped_symlinks, skipped_excluded = _walk_vault_markdown(vault_root, exclude_set, warnings)
-    vault_slug, cache_hits, cache_misses = _slugify(vault_root.name, fallback="vault"), 0, 0
+    md_files, skipped_symlinks, skipped_excluded = _walk_vault_markdown(
+        vault_root, exclude_set, warnings, max_depth=max(1, int(max_depth)),
+    )
+    vault_slug, cache_hits, cache_misses, skipped_unsafe = _slugify(vault_root.name, fallback="vault"), 0, 0, 0
     vault_node_id = f"obsidian-vault:{vault_slug}"
     note_records: list[dict[str, Any]] = []
     used_ids: set[str] = {vault_node_id}
@@ -280,17 +430,29 @@ def harvest_obsidian_vault(
         rel_no_ext = rel_posix[:-3] if rel_posix.lower().endswith(".md") else rel_posix
         base_nid = f"obsidian-note:{vault_slug}:{_slugify_rel(rel_no_ext)}"
         note_id = f"{base_nid}-{hashlib.sha256(rel_posix.encode('utf-8')).hexdigest()[:6]}" if base_nid in used_ids else base_nid
-        used_ids.add(note_id)
 
-        st, cache_key = note_file.stat(), str(note_file)
+        try:
+            st = note_file.lstat()
+        except OSError as exc:
+            skipped_unsafe += 1
+            warnings.append(f"{rel_posix}: Skipped unreadable note: {exc}")
+            continue
+        cache_key = str(note_file)
         cached = cache.get(cache_key) if cache is not None else None
         # Reuse parsed note metadata when file mtime_ns and byte size match the incremental cache.
         if isinstance(cached, dict) and cached.get("mtime_ns") == st.st_mtime_ns and cached.get("size") == st.st_size and isinstance(cached.get("parsed"), dict):
             parsed, cache_hits = cached["parsed"], cache_hits + 1
         else:
-            parsed, cache_misses = _parse_markdown_note(note_file, rel_posix), cache_misses + 1
+            try:
+                parsed = _parse_markdown_note(note_file, rel_posix, max_bytes=max_note_bytes)
+            except (OSError, ValueError) as exc:
+                skipped_unsafe += 1
+                warnings.append(f"{rel_posix}: {exc}")
+                continue
+            cache_misses += 1
             if cache is not None:
                 cache[cache_key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "parsed": parsed}
+        used_ids.add(note_id)
 
         warnings.extend(parsed["warnings"])
         note_records.append({"id": note_id, "file": note_file, "rel_posix": rel_posix, "rel_path": rel_path, "parsed": parsed})
@@ -365,8 +527,19 @@ def harvest_obsidian_vault(
                 _add_edge(nid, target_id, "references", {"heading": wl["heading"]} if wl["heading"] else {})
         for ml in parsed["md_links"]:
             href_clean = unquote(ml["href"].split("#", 1)[0].split("?", 1)[0]).strip()
-            cand = (note_file.parent / href_clean).resolve() if href_clean else None
-            if cand is not None and cand.is_relative_to(vault_root):
+            # Reject NUL bytes, UNC shares, absolute paths, and Windows drive-letter paths before resolving.
+            if (
+                not href_clean
+                or "\x00" in href_clean
+                or href_clean.startswith(("/", "\\"))
+                or bool(_WIN_DRIVE_RE.match(href_clean))
+            ):
+                continue
+            try:
+                cand = (note_file.parent / href_clean).resolve()
+            except (OSError, ValueError):
+                continue
+            if cand.is_relative_to(vault_root):
                 target_id = by_abs_path.get(cand) or by_abs_path.get(cand.with_suffix(".md"))
                 if target_id:
                     _add_edge(nid, target_id, "links_to", {"label": ml["label"]})
@@ -381,7 +554,7 @@ def harvest_obsidian_vault(
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "graph_revision": compute_graph_revision(nodes, edges),
         "node_count": len(nodes), "edge_count": len(edges), "warnings": warnings,
-        "stats": {"files_scanned": len(md_files), "cache_hits": cache_hits, "cache_misses": cache_misses, "skipped_symlinks": skipped_symlinks, "skipped_excluded": skipped_excluded},
+        "stats": {"files_scanned": len(md_files), "cache_hits": cache_hits, "cache_misses": cache_misses, "skipped_symlinks": skipped_symlinks, "skipped_excluded": skipped_excluded, "skipped_unsafe": skipped_unsafe},
         "nodes": nodes, "edges": edges,
     }
 

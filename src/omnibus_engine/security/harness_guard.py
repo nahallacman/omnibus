@@ -15,12 +15,38 @@ from urllib.parse import urlparse
 
 from omnibus_engine.security.mls_lattice import is_forbidden_ssrf_ip
 
-_FORBIDDEN_KUBECTL_VERBS = frozenset({"delete", "drain", "cordon", "taint", "replace", "patch", "exec"})
+_FORBIDDEN_KUBECTL_VERBS = frozenset({
+    "delete", "drain", "cordon", "uncordon", "taint", "replace", "patch", "exec",
+    "apply", "create", "edit", "scale", "rollout", "label", "annotate", "set",
+    "run", "cp", "attach", "debug", "port-forward", "proxy", "expose", "autoscale",
+})
 _FORBIDDEN_KUBECTL_RESOURCES = frozenset({"secret", "secrets", "clusterrolebinding", "clusterrolebindings"})
 _FORBIDDEN_HELM_VERBS = frozenset({"uninstall", "delete", "rollback"})
+_KUBECTL_VALUE_FLAGS = frozenset({
+    "-n", "--namespace", "--context", "--kubeconfig", "-s", "--server", "--token",
+    "--user", "--cluster", "--as", "--as-group", "--as-uid", "-o", "--output",
+    "-l", "--selector", "--field-selector", "-f", "--filename", "-k", "--kustomize",
+    "-c", "--container", "--tail", "--since", "--request-timeout", "--sort-by",
+    "--certificate-authority", "--client-certificate", "--client-key", "--raw",
+    "--template", "--timeout",
+})
+_HELM_VALUE_FLAGS = frozenset({
+    "-n", "--namespace", "--kube-context", "--kubeconfig", "--kube-apiserver",
+    "--kube-token", "--kube-as-user", "--kube-as-group", "--kube-ca-file",
+    "-f", "--values", "--set", "--set-string", "--set-file", "--set-json",
+    "-o", "--output", "--repo", "--version", "--timeout",
+    "--registry-config", "--repository-cache", "--repository-config",
+})
 _SECRET_FLAG_PATTERNS = (
-    re.compile(r"(--token=|--password=|--client-secret=)(\S+)", re.IGNORECASE),
+    re.compile(r"(--token=|--password=|--client-secret=|--api-key=|--secret=|--bearer=)(\S+)", re.IGNORECASE),
     re.compile(r"(https?://[^/\s:@]+:)([^/\s@]+)(@)", re.IGNORECASE),
+)
+_SAFE_ENV_EXACT_KEYS = frozenset({
+    "PATH", "PATHEXT", "SYSTEMROOT", "TEMP", "TMP", "HOME", "USERPROFILE",
+    "NO_PROXY", "LANG", "LC_ALL", "PYTHONUTF8", "PYTHONPATH",
+})
+_SENSITIVE_ENV_SUBSTRINGS = (
+    "SECRET", "TOKEN", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL", "AUTH", "DSN", "DATABASE_URL", "PRIVATE",
 )
 
 
@@ -39,7 +65,7 @@ def redact_argv(argv: Sequence[str]) -> list[str]:
             mask_next = False
             continue
         lowered = text.lower()
-        if lowered in {"--token", "--password", "--client-secret", "-p"}:
+        if lowered in {"--token", "--password", "--client-secret", "--api-key", "--secret", "--bearer", "-p"}:
             redacted.append(text)
             mask_next = True
             continue
@@ -70,48 +96,90 @@ class ClusterBoundaryGuard:
         verb = ""
         namespace: str | None = None
         context: str | None = None
+        seen_namespaces: list[str] = []
+        seen_contexts: list[str] = []
+        positional_tokens: list[str] = []
+        used_raw_flag = False
         idx = 0
         while idx < len(rest):
             tok = rest[idx]
+            if tok == "--":
+                tail = rest[idx + 1 :]
+                positional_tokens.extend(tail)
+                if not verb and tail:
+                    verb = tail[0].lower()
+                break
             if tok in {"-n", "--namespace"} and idx + 1 < len(rest):
                 namespace = rest[idx + 1]
+                seen_namespaces.append(namespace)
                 idx += 2
                 continue
             if tok.startswith("--namespace="):
                 namespace = tok.split("=", 1)[1]
+                seen_namespaces.append(namespace)
+                idx += 1
+                continue
+            if tok.startswith("-n") and len(tok) > 2:
+                # Handle attached short flag syntax such as -nkube-system or -n=kube-system.
+                namespace = tok[3:] if tok.startswith("-n=") else tok[2:]
+                seen_namespaces.append(namespace)
                 idx += 1
                 continue
             if tok == "--context" and idx + 1 < len(rest):
                 context = rest[idx + 1]
+                seen_contexts.append(context)
                 idx += 2
                 continue
             if tok.startswith("--context="):
                 context = tok.split("=", 1)[1]
+                seen_contexts.append(context)
                 idx += 1
+                continue
+            if tok == "--raw" or tok.startswith("--raw="):
+                used_raw_flag = True
+                idx += 2 if tok == "--raw" and idx + 1 < len(rest) else 1
+                continue
+            if tok in _KUBECTL_VALUE_FLAGS and idx + 1 < len(rest):
+                idx += 2
                 continue
             if tok in {"-A", "--all-namespaces"} and not self.allow_mutations:
                 # Allow read-only --all-namespaces only if explicitly inspecting safe resources below.
                 idx += 1
                 continue
-            if not tok.startswith("-") and not verb:
-                verb = tok.lower()
+            if not tok.startswith("-"):
+                positional_tokens.append(tok)
+                if not verb:
+                    verb = tok.lower()
             idx += 1
 
-        if self.allowed_contexts and context and context not in self.allowed_contexts:
-            raise HarnessBoundaryError(f"KUBECTL_CONTEXT_DENIED: Context '{context}' not in allowlist.")
+        if used_raw_flag and not self.allow_mutations:
+            raise HarnessBoundaryError("KUBECTL_RAW_API_DENIED: Raw API requests (--raw) are blocked in read-only harness.")
+
+        for ctx in seen_contexts:
+            # Enforce configured context allowlist on every explicit --context flag.
+            if self.allowed_contexts and ctx and ctx not in self.allowed_contexts:
+                raise HarnessBoundaryError(f"KUBECTL_CONTEXT_DENIED: Context '{ctx}' not in allowlist.")
 
         if verb in _FORBIDDEN_KUBECTL_VERBS and not self.allow_mutations:
             raise HarnessBoundaryError(f"KUBECTL_VERB_DENIED: Mutating verb '{verb}' blocked in read-only harness.")
 
-        lowered_tokens = {t.lower().split("/")[0] for t in rest if not t.startswith("-")}
-        blocked_res = lowered_tokens & _FORBIDDEN_KUBECTL_RESOURCES
+        # Split comma-separated resources and strip /name and .group.version suffixes (e.g. pods,secrets.v1).
+        resource_candidates: set[str] = set()
+        for token in positional_tokens:
+            for item in token.lower().split(","):
+                head = item.strip().split("/", 1)[0]
+                if head:
+                    resource_candidates.add(head)
+                    resource_candidates.add(head.split(".", 1)[0])
+        blocked_res = resource_candidates & _FORBIDDEN_KUBECTL_RESOURCES
         if blocked_res:
             raise HarnessBoundaryError(f"KUBECTL_RESOURCE_DENIED: Access to {sorted(blocked_res)} is blocked.")
 
-        if namespace is not None and self.allowed_namespaces and namespace not in self.allowed_namespaces:
-            raise HarnessBoundaryError(
-                f"KUBECTL_NAMESPACE_DENIED: Namespace '{namespace}' not in {sorted(self.allowed_namespaces)}."
-            )
+        for ns in seen_namespaces:
+            if self.allowed_namespaces and ns not in self.allowed_namespaces:
+                raise HarnessBoundaryError(
+                    f"KUBECTL_NAMESPACE_DENIED: Namespace '{ns}' not in {sorted(self.allowed_namespaces)}."
+                )
 
         return {"ok": True, "tool": "kubectl", "verb": verb, "namespace": namespace, "context": context}
 
@@ -119,10 +187,58 @@ class ClusterBoundaryGuard:
         args = [str(a) for a in argv]
         cmd_idx = 1 if args and Path(args[0]).name.lower() in {"helm", "helm.exe"} else 0
         rest = args[cmd_idx:]
-        verb = next((t.lower() for t in rest if not t.startswith("-")), "")
+        verb = ""
+        namespace: str | None = None
+        context: str | None = None
+        seen_namespaces: list[str] = []
+        seen_contexts: list[str] = []
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok in {"-n", "--namespace"} and idx + 1 < len(rest):
+                namespace = rest[idx + 1]
+                seen_namespaces.append(namespace)
+                idx += 2
+                continue
+            if tok.startswith("--namespace="):
+                namespace = tok.split("=", 1)[1]
+                seen_namespaces.append(namespace)
+                idx += 1
+                continue
+            if tok.startswith("-n") and len(tok) > 2:
+                namespace = tok[3:] if tok.startswith("-n=") else tok[2:]
+                seen_namespaces.append(namespace)
+                idx += 1
+                continue
+            if tok == "--kube-context" and idx + 1 < len(rest):
+                context = rest[idx + 1]
+                seen_contexts.append(context)
+                idx += 2
+                continue
+            if tok.startswith("--kube-context="):
+                context = tok.split("=", 1)[1]
+                seen_contexts.append(context)
+                idx += 1
+                continue
+            if tok in _HELM_VALUE_FLAGS and idx + 1 < len(rest):
+                idx += 2
+                continue
+            if not tok.startswith("-") and not verb:
+                verb = tok.lower()
+            idx += 1
+
+        for ctx in seen_contexts:
+            # Enforce configured context allowlist on every explicit --kube-context flag.
+            if self.allowed_contexts and ctx and ctx not in self.allowed_contexts:
+                raise HarnessBoundaryError(f"HELM_CONTEXT_DENIED: Context '{ctx}' not in allowlist.")
+        for ns in seen_namespaces:
+            if self.allowed_namespaces and ns not in self.allowed_namespaces:
+                raise HarnessBoundaryError(
+                    f"HELM_NAMESPACE_DENIED: Namespace '{ns}' not in {sorted(self.allowed_namespaces)}."
+                )
         if verb in _FORBIDDEN_HELM_VERBS and not self.allow_mutations:
             raise HarnessBoundaryError(f"HELM_VERB_DENIED: Destructive helm verb '{verb}' blocked.")
-        return {"ok": True, "tool": "helm", "verb": verb}
+        return {"ok": True, "tool": "helm", "verb": verb, "namespace": namespace, "context": context}
 
 
 @dataclass(frozen=True)
@@ -139,16 +255,34 @@ class GitAndEgressGuard:
         rest = args[cmd_idx:]
         lowered = [a.lower() for a in rest]
 
+        # Block modifications to host-wide global or system git configuration files.
         if "config" in lowered and ("--global" in lowered or "--system" in lowered):
             raise HarnessBoundaryError("GIT_GLOBAL_CONFIG_DENIED: Harnesses may not modify global/system git config.")
 
         if "push" in lowered:
             if not self.allow_remote_push:
                 raise HarnessBoundaryError("GIT_PUSH_DENIED: Remote git push disabled by harness policy.")
-            is_force = any(f in lowered for f in ("-f", "--force", "--force-with-lease"))
-            targets_protected = any(
-                b in lowered or any(tok.endswith(f":{b}") for tok in lowered) for b in self.protected_branches
+            push_idx = lowered.index("push")
+            push_args = lowered[push_idx + 1 :]
+            # Detect force-push flags (--force, --force-with-lease=..., --force-if-includes), --mirror/--all, and +refspecs.
+            is_force = any(
+                tok in {"-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--all"}
+                or tok.startswith("--force-with-lease=")
+                or (tok.startswith("+") and len(tok) > 1)
+                for tok in push_args
             )
+            protected_lower = {b.lower() for b in self.protected_branches}
+
+            def _targets_protected(tok: str) -> bool:
+                if tok.startswith("-"):
+                    return False
+                cleaned = tok.lstrip("+")
+                dst = cleaned.split(":", 1)[1] if ":" in cleaned else cleaned
+                if dst.startswith("refs/heads/"):
+                    dst = dst[len("refs/heads/") :]
+                return dst in protected_lower
+
+            targets_protected = any(_targets_protected(tok) for tok in push_args)
             # Block force-pushes or direct pushes onto protected integration branches.
             if is_force or targets_protected:
                 raise HarnessBoundaryError(
@@ -165,7 +299,7 @@ class GitAndEgressGuard:
         parsed = urlparse(str(url or "").strip())
         if parsed.scheme not in {"http", "https"}:
             raise HarnessBoundaryError(f"EGRESS_SCHEME_DENIED: Unsupported URL scheme '{parsed.scheme}'.")
-        host = (parsed.hostname or "").strip().lower()
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
         if not host:
             raise HarnessBoundaryError("EGRESS_HOST_MISSING: Outbound URL has no hostname.")
         if parsed.username or parsed.password:
@@ -179,7 +313,8 @@ class GitAndEgressGuard:
             "100.100.100.200",
         }:
             raise HarnessBoundaryError(f"EGRESS_SSRF_BLOCKED: Host '{host}' is blocked by SSRF policy.")
-        if self.allowed_egress_hosts and host not in self.allowed_egress_hosts:
+        allowed_norm = {h.strip().lower().rstrip(".") for h in self.allowed_egress_hosts if h.strip()}
+        if allowed_norm and host not in allowed_norm:
             raise HarnessBoundaryError(f"EGRESS_HOST_DENIED: Host '{host}' is not in allowed egress hosts.")
         return {"ok": True, "scheme": parsed.scheme, "host": host}
 
@@ -187,11 +322,14 @@ class GitAndEgressGuard:
 def resolve_harness_environment(base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Return a sanitized subprocess environment stripping ambient secret tokens unless allowlisted."""
     source = dict(os.environ if base_env is None else base_env)
-    keep_prefixes = ("PATH", "PATHEXT", "SYSTEMROOT", "TEMP", "TMP", "HOME", "USERPROFILE", "OMNIBUS_", "NO_PROXY")
     sanitized: dict[str, str] = {}
     for key, val in source.items():
         upper = key.upper()
-        if upper.startswith(keep_prefixes) or upper in {"LANG", "LC_ALL", "PYTHONUTF8", "PYTHONPATH"}:
+        if upper in _SAFE_ENV_EXACT_KEYS:
+            sanitized[key] = val
+            continue
+        # Keep non-secret OMNIBUS_* config vars while stripping tokens, keys, passwords, and DSNs.
+        if upper.startswith("OMNIBUS_") and not any(marker in upper for marker in _SENSITIVE_ENV_SUBSTRINGS):
             sanitized[key] = val
     return sanitized
 

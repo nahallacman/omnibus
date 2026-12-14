@@ -11,19 +11,56 @@ from urllib.parse import quote
 
 from omnibus_engine.harvesters.obsidian import (
     DEFAULT_OBSIDIAN_EXCLUDE_DIRS,
+    MAX_OBSIDIAN_NOTE_BYTES,
+    MAX_VAULT_DEPTH,
     _parse_markdown_note,
     _redact_secrets,
     _slugify,
     _slugify_rel,
+    is_junction_path,
+    is_reserved_device_name,
+    normalize_dir_name,
+    read_safe_markdown_text,
 )
 from omnibus_engine.kg.opscryer_view import build_opscryer_deep_link
 from omnibus_engine.platform.keystore import omnibus_home
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 
 _MAX_COUNT_SCAN = 500
+_MAX_DIRS_SCAN = 2000
+_MAX_REGISTRY_BYTES = 1024 * 1024
 _MAX_PREVIEW_CHARS = 1500
 _MAX_WIKILINK_SCAN = 5000
-_EXCLUDED_LOWER = frozenset(d.lower() for d in DEFAULT_OBSIDIAN_EXCLUDE_DIRS)
+_EXCLUDED_NORM = frozenset(normalize_dir_name(d) for d in DEFAULT_OBSIDIAN_EXCLUDE_DIRS)
+
+
+def _is_excluded_rel_parts(parts: tuple[str, ...]) -> bool:
+    """Return True if any relative directory component is a dot-dir or normalized excluded dir."""
+    return any(p.startswith(".") or normalize_dir_name(p) in _EXCLUDED_NORM for p in parts)
+
+
+def _assert_no_symlink_below_root(raw_target: Path, matched_root: Path) -> None:
+    """Refuse symlinks or OS junctions on ``raw_target`` or any ancestor below ``matched_root``."""
+    cur = raw_target
+    seen: set[str] = set()
+    while True:
+        key = str(cur)
+        if key in seen:
+            break
+        seen.add(key)
+        try:
+            if cur.is_symlink() or is_junction_path(cur):
+                raise PermissionError(f"Refused symlink or junction path component: '{cur.name}'.")
+        except OSError as exc:
+            raise PermissionError(f"Refused inaccessible path component: '{cur.name}'.") from exc
+        try:
+            if cur.resolve(strict=False) == matched_root:
+                break
+        except OSError:
+            pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
 
 
 def _candidate_obsidian_registry_files(user_home: Path) -> list[Path]:
@@ -37,21 +74,39 @@ def _candidate_obsidian_registry_files(user_home: Path) -> list[Path]:
     return candidates
 
 
-def _count_markdown_capped(root: Path, cap: int = _MAX_COUNT_SCAN) -> int:
+def _count_markdown_capped(root: Path, cap: int = _MAX_COUNT_SCAN, *, max_depth: int = MAX_VAULT_DEPTH) -> int:
     count = 0
-    stack = [root]
-    while stack and count < cap:
-        cur = stack.pop()
+    dirs_seen = 0
+    visited: set[Path] = {root}
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    # Stop scanning once the markdown file cap or directory count cap is reached.
+    while stack and count < cap and dirs_seen < _MAX_DIRS_SCAN:
+        cur, depth = stack.pop()
+        dirs_seen += 1
         try:
             entries = list(cur.iterdir())
         except OSError:
             continue
         for entry in entries:
-            if entry.is_symlink():
+            # Skip symlinks, OS directory junctions, and Windows reserved device names.
+            if entry.is_symlink() or is_junction_path(entry) or is_reserved_device_name(entry.name):
+                continue
+            try:
+                resolved = entry.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root):
                 continue
             if entry.is_dir():
-                if entry.name.lower() not in _EXCLUDED_LOWER and not entry.name.startswith("."):
-                    stack.append(entry)
+                # Enforce depth cap, cycle check, dot-dir exclusion, and Unicode-normalized exclusions.
+                if (
+                    depth < max_depth
+                    and resolved not in visited
+                    and not entry.name.startswith(".")
+                    and normalize_dir_name(entry.name) not in _EXCLUDED_NORM
+                ):
+                    visited.add(resolved)
+                    stack.append((resolved, depth + 1))
             elif entry.is_file() and entry.suffix.lower() == ".md":
                 count += 1
                 if count >= cap:
@@ -89,11 +144,14 @@ def discover_obsidian_vaults(
     found: dict[str, dict[str, Any]] = {}
 
     def _register(raw_path: str | Path, source: str) -> None:
+        if "\x00" in str(raw_path):
+            return
         try:
             resolved = Path(raw_path).resolve(strict=True)
         except OSError:
             return
-        if not resolved.is_dir():
+        # Refuse non-directories and filesystem roots (e.g. '/' or 'C:\\') from becoming allowed browse roots.
+        if not resolved.is_dir() or resolved == resolved.parent:
             return
         key = str(resolved).lower()
         if key in found:
@@ -115,9 +173,11 @@ def discover_obsidian_vaults(
                 _register(str(vp), "omnibus_config")
 
     for reg_file in _candidate_obsidian_registry_files(u_home):
-        if not reg_file.is_file():
+        if not reg_file.is_file() or reg_file.is_symlink():
             continue
         try:
+            if reg_file.stat().st_size > _MAX_REGISTRY_BYTES:
+                continue
             parsed = json.loads(reg_file.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
             continue
@@ -176,7 +236,10 @@ def browse_vault_directory(
     roots = _allowed_roots(home=home, user_home=u_home)
 
     if path is not None and str(path).strip():
-        target = Path(str(path).strip())
+        raw_str = str(path).strip()
+        if "\x00" in raw_str:
+            raise ValueError("Browse path cannot contain NUL bytes.")
+        target = Path(raw_str)
     elif vaults:
         target = Path(vaults[0]["path"])
     elif (u_home / "Documents").is_dir():
@@ -184,19 +247,32 @@ def browse_vault_directory(
     else:
         target = u_home
 
+    if is_reserved_device_name(target.name):
+        raise PermissionError(f"Refused reserved device path: '{target.name}'.")
     resolved, matched_root = _resolve_within_allowed_roots(target, roots)
+    _assert_no_symlink_below_root(target, matched_root)
     if not resolved.is_dir():
         raise NotADirectoryError(f"Not a directory: {resolved}")
+    rel_parts = resolved.relative_to(matched_root).parts
+    if _is_excluded_rel_parts(rel_parts):
+        raise PermissionError("Browse blocked: directory resides inside an excluded or hidden folder.")
 
     dirs: list[dict[str, Any]] = []
     md_files: list[dict[str, Any]] = []
     for entry in sorted(resolved.iterdir(), key=lambda p: p.name.lower()):
-        if entry.is_symlink():
+        # Skip symlinks, OS directory junctions, and Windows reserved device names.
+        if entry.is_symlink() or is_junction_path(entry) or is_reserved_device_name(entry.name):
+            continue
+        try:
+            entry_resolved = entry.resolve(strict=True)
+        except OSError:
+            continue
+        if not entry_resolved.is_relative_to(matched_root):
             continue
         if entry.is_dir():
             if entry.name.startswith("."):
                 continue
-            excluded = entry.name.lower() in _EXCLUDED_LOWER
+            excluded = normalize_dir_name(entry.name) in _EXCLUDED_NORM
             dirs.append({
                 "name": entry.name,
                 "path": str(entry),
@@ -217,7 +293,6 @@ def browse_vault_directory(
 
     max_items = max(1, min(300, int(limit or 120)))
     breadcrumbs: list[dict[str, str]] = []
-    rel_parts = resolved.relative_to(matched_root).parts
     breadcrumbs.append({"name": matched_root.name or str(matched_root), "path": str(matched_root)})
     cursor = matched_root
     for part in rel_parts:
@@ -266,17 +341,22 @@ def _resolve_vault_wikilinks(
 
     by_rel: dict[str, str] = {}
     by_stem: dict[str, str] = {}
-    stack: list[Path] = [eff_vault]
+    visited_dirs: set[Path] = {eff_vault}
+    stack: list[tuple[Path, int]] = [(eff_vault, 0)]
     scanned = 0
-    while stack and scanned < _MAX_WIKILINK_SCAN:
-        cur = stack.pop()
+    dirs_seen = 0
+    # Bound both indexed markdown note count and traversed directory count against directory bombs.
+    while stack and scanned < _MAX_WIKILINK_SCAN and dirs_seen < _MAX_DIRS_SCAN:
+        cur, depth = stack.pop()
+        dirs_seen += 1
         try:
             entries = sorted(cur.iterdir(), key=lambda p: p.name.lower())
         except OSError:
             continue
         subdirs: list[Path] = []
         for entry in entries:
-            if entry.is_symlink():
+            # Skip symlinks, OS directory junctions, and Windows reserved device names.
+            if entry.is_symlink() or is_junction_path(entry) or is_reserved_device_name(entry.name):
                 continue
             try:
                 resolved_entry = entry.resolve(strict=True)
@@ -285,9 +365,15 @@ def _resolve_vault_wikilinks(
             if not resolved_entry.is_relative_to(eff_vault):
                 continue
             if entry.is_dir():
-                # Skip dot-directories and excluded folders such as Private/ or .trash/.
-                if entry.name.startswith(".") or entry.name.lower() in _EXCLUDED_LOWER:
+                # Skip dot-directories, Unicode-normalized excluded folders, deep dirs, and cycles.
+                if (
+                    depth >= MAX_VAULT_DEPTH
+                    or resolved_entry in visited_dirs
+                    or entry.name.startswith(".")
+                    or normalize_dir_name(entry.name) in _EXCLUDED_NORM
+                ):
                     continue
+                visited_dirs.add(resolved_entry)
                 subdirs.append(resolved_entry)
             elif entry.is_file() and entry.suffix.lower() == ".md":
                 rel_lower = resolved_entry.relative_to(eff_vault).as_posix().lower()
@@ -301,7 +387,7 @@ def _resolve_vault_wikilinks(
                 if scanned >= _MAX_WIKILINK_SCAN:
                     break
         for sub in reversed(subdirs):
-            stack.append(sub)
+            stack.append((sub, depth + 1))
 
     parent_rel = Path(note_rel_posix).parent.as_posix()
     resolved_links: list[dict[str, Any]] = []
@@ -328,28 +414,40 @@ def preview_vault_markdown(
     vault_root: str | Path | None = None,
     home: Path | None = None,
     user_home: Path | None = None,
+    max_note_bytes: int = MAX_OBSIDIAN_NOTE_BYTES,
 ) -> dict[str, Any]:
     """Return a secret-redacted preview and metadata for one Markdown note inside an allowed root."""
+    raw_file_str = str(file_path)
+    if "\x00" in raw_file_str:
+        raise ValueError("Preview path cannot contain NUL bytes.")
     u_home = (Path(user_home) if user_home is not None else Path.home()).resolve()
     roots = _allowed_roots(home=home, user_home=u_home)
-    raw_target = Path(str(file_path))
-    if raw_target.is_symlink():
+    raw_target = Path(raw_file_str)
+    if is_reserved_device_name(raw_target.name):
+        raise PermissionError(f"Refused reserved device Markdown preview: '{raw_target.name}'.")
+    if raw_target.is_symlink() or is_junction_path(raw_target):
         raise PermissionError("Refused symlink Markdown preview.")
     resolved, matched_root = _resolve_within_allowed_roots(raw_target, roots)
+    _assert_no_symlink_below_root(raw_target, matched_root)
     if not resolved.is_file() or resolved.suffix.lower() != ".md":
         raise ValueError("Preview supports existing .md Markdown files only.")
 
     rel_from_root = resolved.relative_to(matched_root)
-    # Refuse previewing notes located inside excluded directories such as Private/ or .trash/.
-    if any(part.lower() in _EXCLUDED_LOWER for part in rel_from_root.parts[:-1]):
-        raise PermissionError("Preview blocked: note resides inside an excluded directory (e.g. Private/).")
+    # Refuse previewing notes located inside dot-directories or normalized excluded dirs (e.g. PRIVATE/).
+    if _is_excluded_rel_parts(rel_from_root.parts[:-1]):
+        raise PermissionError("Preview blocked: note resides inside an excluded or hidden directory (e.g. Private/).")
 
     eff_vault: Path | None = None
     if vault_root is not None and str(vault_root).strip():
-        cand = Path(str(vault_root).strip()).resolve(strict=True)
-        # Ensure explicit vault_root stays inside the permitted root and encloses the note.
-        if cand.is_relative_to(matched_root) and resolved.is_relative_to(cand):
-            eff_vault = cand
+        raw_vr = str(vault_root).strip()
+        if "\x00" in raw_vr:
+            raise ValueError("vault_root cannot contain NUL bytes.")
+        vr_path = Path(raw_vr)
+        if not vr_path.is_symlink() and not is_junction_path(vr_path):
+            cand = vr_path.resolve(strict=True)
+            # Ensure explicit vault_root is a dir inside the permitted root and encloses the note.
+            if cand.is_dir() and cand.is_relative_to(matched_root) and resolved.is_relative_to(cand):
+                eff_vault = cand
     if eff_vault is None:
         for v in discover_obsidian_vaults(home=home, user_home=u_home):
             vp = Path(v["path"])
@@ -367,9 +465,9 @@ def preview_vault_markdown(
             cur = cur.parent
 
     rel_posix = (resolved.relative_to(eff_vault) if eff_vault else rel_from_root).as_posix()
-    parsed = _parse_markdown_note(resolved, rel_posix)
+    raw_text = read_safe_markdown_text(resolved, max_bytes=max_note_bytes).replace("\r\n", "\n")
+    parsed = _parse_markdown_note(resolved, rel_posix, text=raw_text)
     resolved_wikilinks = _resolve_vault_wikilinks(eff_vault, rel_posix, parsed["wikilinks"])
-    raw_text = resolved.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
     excerpt = _redact_secrets(raw_text)[:_MAX_PREVIEW_CHARS]
 
     node_id = ""

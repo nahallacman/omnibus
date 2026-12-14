@@ -15,6 +15,13 @@ from urllib.parse import urlparse
 
 _AWS_IMDS_V6_NET = ipaddress.ip_network("fd00:ec2::/32")
 _ALIBABA_IMDS_V4 = ipaddress.ip_address("100.100.100.200")
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_SIIT_TRANSLATED_NET = ipaddress.ip_network("0:0:0:0:ffff:0:0:0/96")
+_IPV4_COMPAT_NET = ipaddress.ip_network("::/96")
+_UNSAFE_LEASE_CHARS = frozenset({"|", "\r", "\n", "\x00"})
+_UNSAFE_COMP_CHARS = frozenset({"|", ",", "\r", "\n", "\x00"})
+_FORBIDDEN_LOCAL_URL_SCHEMES = frozenset({"file", "javascript", "data", "vbscript"})
 _SAFE_DNS_HOST_RE = re.compile(
     r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
 )
@@ -37,12 +44,23 @@ class SecurityLabel:
     compartments: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
+        if isinstance(self.rank, bool):
+            raise ValueError("SecurityLabel rank cannot be a boolean.")
         norm_rank = int(self.rank)
         if norm_rank < 0 or norm_rank > 100:
             raise ValueError(f"SecurityLabel rank must be in [0, 100], got {norm_rank}")
-        norm_comps = frozenset(str(c).strip().lower() for c in self.compartments if str(c).strip())
+        if isinstance(self.compartments, (str, bytes)):
+            raise TypeError("SecurityLabel compartments must be a collection of strings, not str or bytes.")
+        cleaned_comps: set[str] = set()
+        for raw_comp in self.compartments:
+            comp = str(raw_comp).strip().lower()
+            if not comp:
+                continue
+            if any(ch in _UNSAFE_COMP_CHARS for ch in comp):
+                raise ValueError(f"SecurityLabel compartment contains forbidden delimiter characters: {comp!r}")
+            cleaned_comps.add(comp)
         object.__setattr__(self, "rank", norm_rank)
-        object.__setattr__(self, "compartments", norm_comps)
+        object.__setattr__(self, "compartments", frozenset(cleaned_comps))
 
     def dominates(self, other: SecurityLabel) -> bool:
         """Return True iff ``self >= other`` in the MLS lattice."""
@@ -125,9 +143,19 @@ class ClassificationPolicyRegistry:
         if isinstance(raw, SecurityLabel):
             return raw
         if isinstance(raw, dict):
-            if "rank" in raw or "classification_rank" in raw:
-                return SecurityLabel.from_dict(raw)
-            name = str(raw.get("classification") or raw.get("level") or "public").strip().lower()
+            has_rank = "rank" in raw or "classification_rank" in raw
+            raw_name = raw.get("classification") if raw.get("classification") is not None else raw.get("level")
+            if has_rank:
+                rank_label = SecurityLabel.from_dict(raw)
+                # Fail closed on conflicting rank + classification fields by taking their monotonic join.
+                if raw_name is not None and str(raw_name).strip():
+                    band_name = str(raw_name).strip().lower()
+                    band = self._by_name.get(band_name)
+                    if band is None:
+                        raise ValueError(f"Unknown classification label '{band_name}'.")
+                    return rank_label.join(SecurityLabel(rank=band.min_rank))
+                return rank_label
+            name = str(raw_name or "public").strip().lower()
             comps = raw.get("compartments") or ()
             if isinstance(comps, (str, bytes)) or not isinstance(comps, (list, tuple, set, frozenset)):
                 raise ValueError("Malformed MLS compartments container.")
@@ -140,6 +168,8 @@ class ClassificationPolicyRegistry:
             if not text:
                 return SecurityLabel(0)
             parts = [p.strip() for p in text.split(":") if p.strip()]
+            if not parts:
+                raise ValueError(f"Malformed MLS label '{raw}'.")
             head = parts[0]
             comps = frozenset(parts[1:]) if len(parts) > 1 else frozenset()
             if head.isdigit():
@@ -181,7 +211,14 @@ class AccessLease:
 
     def is_expired(self, *, now: datetime | None = None) -> bool:
         ref = now or datetime.now(timezone.utc)
-        exp = datetime.fromisoformat(self.expires_at.replace("Z", "+00:00"))
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        try:
+            exp = datetime.fromisoformat(str(self.expires_at).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            return True
+        if exp.tzinfo is None:
+            return True
         return ref >= exp
 
     def to_dict(self) -> dict[str, Any]:
@@ -194,6 +231,20 @@ class AccessLease:
             "expires_at": self.expires_at,
             "signature": self.signature,
         }
+
+
+def _has_valid_lease_fields(
+    lease_id: str,
+    subject: str,
+    host_id: str,
+    issued_at: str,
+    expires_at: str,
+) -> bool:
+    for val in (lease_id, subject, host_id, issued_at, expires_at):
+        # Require non-empty strings without canonicalization delimiters or control bytes.
+        if not isinstance(val, str) or not val.strip() or any(ch in _UNSAFE_LEASE_CHARS for ch in val):
+            return False
+    return True
 
 
 def _sign_lease_fields(
@@ -222,13 +273,21 @@ def issue_access_lease(
     now: datetime | None = None,
 ) -> AccessLease:
     """Issue a signed lease clamped to the lattice meet of user and host."""
+    if not isinstance(signing_key, (bytes, bytearray)) or len(signing_key) == 0:
+        raise ValueError("Lease signing_key must be non-empty bytes.")
+    if isinstance(ttl_seconds, bool):
+        raise ValueError("Lease ttl_seconds cannot be a boolean.")
     issued = now or datetime.now(timezone.utc)
+    if issued.tzinfo is None:
+        issued = issued.replace(tzinfo=timezone.utc)
     expires = issued + timedelta(seconds=max(60, int(ttl_seconds)))
     effective = user_clearance.meet(host_rating.max_label)
     lease_id = f"lease-{secrets.token_hex(8)}"
     issued_s = issued.strftime("%Y-%m-%dT%H:%M:%SZ")
     expires_s = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
-    sig = _sign_lease_fields(signing_key, lease_id, subject, host_rating.host_id, effective, issued_s, expires_s)
+    if not _has_valid_lease_fields(lease_id, subject, host_rating.host_id, issued_s, expires_s):
+        raise ValueError("Lease fields must be non-empty strings without delimiter characters.")
+    sig = _sign_lease_fields(bytes(signing_key), lease_id, subject, host_rating.host_id, effective, issued_s, expires_s)
     return AccessLease(
         lease_id=lease_id,
         subject=subject,
@@ -242,8 +301,18 @@ def issue_access_lease(
 
 def verify_access_lease(lease: AccessLease, signing_key: bytes, *, now: datetime | None = None) -> bool:
     """Verify HMAC signature and expiry of an ``AccessLease``."""
+    # Fail closed on empty signing key, non-ASCII signature, or malformed delimiter-injected fields.
+    if (
+        not isinstance(signing_key, (bytes, bytearray))
+        or len(signing_key) == 0
+        or not isinstance(lease.signature, str)
+        or not lease.signature.isascii()
+    ):
+        return False
+    if not _has_valid_lease_fields(lease.lease_id, lease.subject, lease.host_id, lease.issued_at, lease.expires_at):
+        return False
     expected = _sign_lease_fields(
-        signing_key,
+        bytes(signing_key),
         lease.lease_id,
         lease.subject,
         lease.host_id,
@@ -315,6 +384,14 @@ def unwrap_ip_address(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
             return addr.sixtofour
         if addr.teredo is not None:
             return addr.teredo[1]
+        # Unwrap NAT64 (RFC 6052/8215), SIIT (RFC 2765), and deprecated IPv4-compatible IPv6 prefixes.
+        if (
+            addr in _NAT64_WELL_KNOWN_NET
+            or addr in _NAT64_LOCAL_NET
+            or addr in _SIIT_TRANSLATED_NET
+            or (addr in _IPV4_COMPAT_NET and not addr.is_unspecified and not addr.is_loopback)
+        ):
+            return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
     return addr
 
 
@@ -343,8 +420,10 @@ def is_forbidden_ssrf_ip(raw_host: str) -> bool:
 def is_local_or_incluster_url(url: str) -> bool:
     """Return True iff ``url`` targets loopback, RFC1918 LAN, or cluster-local DNS."""
     parsed = urlparse(url.strip())
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
+    if parsed.scheme.lower() in _FORBIDDEN_LOCAL_URL_SCHEMES:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or is_forbidden_ssrf_ip(host):
         return False
     if host in {"localhost", "127.0.0.1", "::1"} or host.endswith((".local", ".internal", ".cluster.local")):
         return True
