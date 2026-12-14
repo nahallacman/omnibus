@@ -98,7 +98,7 @@ def assert_external_kg_write_target(
         if repo is not None:
             raise ToolRepoWriteBlockedError(
                 f"TOOL_REPO_KG_WRITE_BLOCKED: Refusing to write or stage Knowledge Graph data inside tool repository "
-                f"'{repo}'. Run 'brain init' or 'brain kg bind-repo' to use an external tier directory."
+                f"'{repo}'. Run 'omnibus init' or 'omnibus kg bind-repo' to use an external tier directory."
             )
     return candidate.resolve()
 
@@ -113,16 +113,20 @@ def _load_workstation_cfg(home: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def resolve_runtime_data_dir(explicit: Optional[Path] = None, home: Optional[Path] = None) -> Path:
-    """Resolve runtime Omnibus data dir (explicit -> OMNIBUS_STATE_ROOT -> OMNIBUS_DATA_DIR -> config -> OMNIBUS_HOME -> DATA_DIR)."""
+    """Resolve runtime Omnibus data dir (explicit -> explicit home -> OMNIBUS_STATE_ROOT -> OMNIBUS_DATA_DIR -> config -> OMNIBUS_HOME -> DATA_DIR)."""
     if explicit is not None:
         return Path(explicit)
+    if home is not None:
+        cfg = _load_workstation_cfg(home)
+        raw_cfg_dir = str(cfg.get("data_dir") or "").strip()
+        return Path(raw_cfg_dir) if raw_cfg_dir else (Path(home) / "data")
     env_state_root = os.environ.get("OMNIBUS_STATE_ROOT", "").strip()
     if env_state_root:
         return Path(env_state_root) / "data"
     env_dir = os.environ.get(DATA_DIR_ENV, "").strip()
     if env_dir:
         return Path(env_dir)
-    cfg = _load_workstation_cfg(home)
+    cfg = _load_workstation_cfg(None)
     raw_cfg_dir = str(cfg.get("data_dir") or "").strip()
     if raw_cfg_dir:
         return Path(raw_cfg_dir)

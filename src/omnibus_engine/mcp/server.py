@@ -38,6 +38,11 @@ from omnibus_engine.mcp.framing import (
     _write_message,
 )
 from omnibus_engine.mcp.metrics import MetricsLedger, resolve_metrics_path
+from omnibus_engine.mcp.queue_tools import (
+    QUEUE_TOOL_DEFINITION,
+    format_queue_markdown,
+    handle_omnibus_queue,
+)
 from omnibus_engine.mcp.source_tools import (
     SOURCES_TOOL_DEFINITION,
     build_curated_node_payload,
@@ -172,6 +177,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         }},
     },
     SOURCES_TOOL_DEFINITION,
+    QUEUE_TOOL_DEFINITION,
     {
         "name": "omnibus_metrics", "title": "Empirical Proof Scorecard",
         "description": (
@@ -332,6 +338,8 @@ def _format_cli_markdown(tool_name: str, payload: dict[str, Any]) -> str:
         return "\n".join(lines)
     if tool_name == "omnibus_sources":
         return format_sources_markdown(payload)
+    if tool_name == "omnibus_queue":
+        return format_queue_markdown(payload)
     if tool_name == "omnibus_ask":
         return format_ask_markdown(payload)
     if tool_name == "omnibus_query":
@@ -532,6 +540,8 @@ class OmnibusMCPServer:
                     )
             elif name == "omnibus_sources":
                 payload = handle_omnibus_sources(arguments, data_dir=self.data_dir)
+            elif name == "omnibus_queue":
+                payload = handle_omnibus_queue(arguments)
             elif name == "omnibus_metrics":
                 payload = self.ledger.summarize()
             else:

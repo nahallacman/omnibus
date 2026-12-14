@@ -38,8 +38,9 @@ class McpHooksAdaptersAndMetricsTest(unittest.TestCase):
             tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             assert tools_resp is not None
             tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
-            self.assertEqual(len(tools), 13)
+            self.assertEqual(len(tools), 14)
             self.assertIn("omnibus_ask", tools)
+            self.assertIn("omnibus_queue", tools)
             self.assertIn("omnibus_sources", tools)
             self.assertIn("omnibus_relations", tools)
             self.assertIn("omnibus_browse_vault", tools)

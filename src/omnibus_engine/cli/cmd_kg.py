@@ -8,6 +8,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+from omnibus_engine.cli.cmd_kg_admin import (
+    add_write_governance_flags,
+    extract_mr_kwargs,
+    register_kg_admin_commands,
+)
 from omnibus_engine.harvesters.obsidian import (
     DEFAULT_OBSIDIAN_EXCLUDE_DIRS,
     _sanitize_primary_url,
@@ -86,44 +91,44 @@ def register_kg_commands(subparsers: Any) -> None:
     p_lnk.add_argument("--open", action="store_true", help="Launch the OpsCryer deep link in your browser.")
     p_lnk.set_defaults(handler=_cmd_kg_link)
 
-    p_add = kg_sub.add_parser("add-node", help="Upsert a node into a KG tier.")
-    p_add.add_argument("--id", required=True)
-    p_add.add_argument("--label", default="")
-    p_add.add_argument("--kind", default="service")
-    p_add.add_argument("--domain", default=None)
-    p_add.add_argument("--tier", default="personal")
-    p_add.add_argument("--summary", default="")
-    p_add.add_argument("--url", default="", help="Primary HTTPS/HTTP URL (Backstage, Grafana, GitLab, runbook).")
-    p_add.add_argument(
-        "--link",
-        action="append",
-        default=[],
-        help="Repeatable control-plane deep link ('Label=https://...' or 'Label|system=https://...').",
-    )
-    p_add.add_argument("--tags", default="", help="Comma-separated tags.")
-    p_add.add_argument("--file", default=None)
-    p_add.set_defaults(handler=_cmd_kg_add_node)
+    for add_alias in ("add-node", "upsert-node"):
+        p_add = kg_sub.add_parser(add_alias, help="Upsert a node into a KG tier (or enqueue with --queue).")
+        p_add.add_argument("--id", required=True)
+        p_add.add_argument("--label", default="")
+        p_add.add_argument("--kind", default="service")
+        p_add.add_argument("--domain", default=None)
+        p_add.add_argument("--tier", default="personal")
+        p_add.add_argument("--summary", default="")
+        p_add.add_argument("--url", default="", help="Primary HTTPS/HTTP URL (Backstage, Grafana, GitLab, runbook).")
+        p_add.add_argument("--link", action="append", default=[], help="Repeatable control-plane deep link ('Label=https://...').")
+        p_add.add_argument("--tags", default="", help="Comma-separated tags.")
+        p_add.add_argument("--file", default=None)
+        add_write_governance_flags(p_add)
+        p_add.set_defaults(handler=_cmd_kg_add_node)
 
-    p_edge = kg_sub.add_parser("add-edge", help="Add a directed edge to a KG tier.")
+    p_edge = kg_sub.add_parser("add-edge", help="Add a directed edge to a KG tier (or enqueue with --queue).")
     p_edge.add_argument("--source", required=True)
     p_edge.add_argument("--target", required=True)
     p_edge.add_argument("--relation", default="depends_on")
     p_edge.add_argument("--tier", default="personal")
     p_edge.add_argument("--file", default=None)
+    add_write_governance_flags(p_edge)
     p_edge.set_defaults(handler=_cmd_kg_add_edge)
 
-    p_rm = kg_sub.add_parser("remove-node", help="Remove a node from a KG tier.")
+    p_rm = kg_sub.add_parser("remove-node", help="Remove a node from a KG tier (or enqueue with --queue).")
     p_rm.add_argument("--id", required=True)
     p_rm.add_argument("--tier", default="personal")
     p_rm.add_argument("--file", default=None)
+    add_write_governance_flags(p_rm)
     p_rm.set_defaults(handler=_cmd_kg_remove_node)
 
-    p_obs = kg_sub.add_parser("observe", help="Record a structured Jev operational observation.")
+    p_obs = kg_sub.add_parser("observe", help="Record a structured operational observation (or enqueue with --queue).")
     p_obs.add_argument("--subject", required=True)
     p_obs.add_argument("--symptom", required=True)
     p_obs.add_argument("--resolution", required=True)
     p_obs.add_argument("--tier", default="personal")
     p_obs.add_argument("--file", default=None)
+    add_write_governance_flags(p_obs)
     p_obs.set_defaults(handler=_cmd_kg_observe)
 
     p_val = kg_sub.add_parser("validate", help="Run boundary linter validation across all tiers.")
@@ -154,6 +159,8 @@ def register_kg_commands(subparsers: Any) -> None:
 
     p_vaults = kg_sub.add_parser("vaults", help="Auto-discover local Obsidian vaults and remembered vault paths.")
     p_vaults.set_defaults(handler=_cmd_kg_vaults)
+
+    register_kg_admin_commands(kg_sub)
 
 
 def _cmd_kg_status(_args: argparse.Namespace) -> int:
@@ -272,20 +279,52 @@ def _cmd_kg_add_node(args: argparse.Namespace) -> int:
     raw_tags = str(getattr(args, "tags", "") or "").strip()
     if raw_tags:
         node["tags"] = sorted({t.strip().lower() for t in raw_tags.split(",") if t.strip()})
-    return _emit(upsert_curated_node(node, tier=args.tier, explicit_path=explicit))
+    if getattr(args, "queue", False):
+        from omnibus_engine.kg.write_queue import enqueue_kg_write
+
+        qfile = Path(args.queue_file) if getattr(args, "queue_file", None) else None
+        return _emit(enqueue_kg_write(
+            "add-node", {**node, "tier": args.tier},
+            rationale=args.rationale, proposed_by=args.proposed_by, queue_path=qfile,
+        ))
+    return _emit(upsert_curated_node(node, tier=args.tier, explicit_path=explicit, **extract_mr_kwargs(args)))
 
 
 def _cmd_kg_add_edge(args: argparse.Namespace) -> int:
+    if getattr(args, "queue", False):
+        from omnibus_engine.kg.write_queue import enqueue_kg_write
+
+        qfile = Path(args.queue_file) if getattr(args, "queue_file", None) else None
+        return _emit(enqueue_kg_write(
+            "add-edge", {"tier": args.tier, "source": args.source, "target": args.target, "relation": args.relation},
+            rationale=args.rationale, proposed_by=args.proposed_by, queue_path=qfile,
+        ))
     explicit = Path(args.file) if args.file else None
-    return _emit(add_curated_edge(args.source, args.target, args.relation, tier=args.tier, explicit_path=explicit))
+    return _emit(add_curated_edge(args.source, args.target, args.relation, tier=args.tier, explicit_path=explicit, **extract_mr_kwargs(args)))
 
 
 def _cmd_kg_remove_node(args: argparse.Namespace) -> int:
+    if getattr(args, "queue", False):
+        from omnibus_engine.kg.write_queue import enqueue_kg_write
+
+        qfile = Path(args.queue_file) if getattr(args, "queue_file", None) else None
+        return _emit(enqueue_kg_write(
+            "remove-node", {"tier": args.tier, "id": args.id},
+            rationale=args.rationale, proposed_by=args.proposed_by, queue_path=qfile,
+        ))
     explicit = Path(args.file) if args.file else None
-    return _emit(remove_curated_node(args.id, tier=args.tier, explicit_path=explicit))
+    return _emit(remove_curated_node(args.id, tier=args.tier, explicit_path=explicit, **extract_mr_kwargs(args)))
 
 
 def _cmd_kg_observe(args: argparse.Namespace) -> int:
+    if getattr(args, "queue", False):
+        from omnibus_engine.kg.write_queue import enqueue_kg_write
+
+        qfile = Path(args.queue_file) if getattr(args, "queue_file", None) else None
+        return _emit(enqueue_kg_write(
+            "observe", {"tier": args.tier, "subject": args.subject, "symptom": args.symptom, "resolution": args.resolution},
+            rationale=args.rationale, proposed_by=args.proposed_by, queue_path=qfile,
+        ))
     explicit = Path(args.file) if args.file else None
     return _emit(
         record_jev_observation(

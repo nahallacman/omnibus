@@ -9,7 +9,17 @@ from pathlib import Path
 from typing import Any
 
 from omnibus_engine.kg.graph import compute_graph_revision
+from omnibus_engine.kg.graphify_bridge import load_graphify_observations_and_playbooks
+from omnibus_engine.kg.mr_stager import (
+    apply_staged_preview_overlay,
+    list_staged_proposals,
+    load_tier_doc_from_rolling_branch,
+    resolve_preview_file,
+    should_stage_mr,
+    stage_tier_file_mutation_mr,
+)
 from omnibus_engine.kg.opscryer_view import build_opscryer_deep_link
+from omnibus_engine.kg.relations import traverse_graph_relations
 from omnibus_engine.kg.system1_nl import (
     DEFAULT_MIN_CONFIDENCE,
     PredicateScorer,
@@ -86,6 +96,20 @@ def _save_tier_graph(
     explicit_path: Path | None = None,
     home: Path | None = None,
     allow_engine_repo_write: bool = False,
+    verb: str = "update",
+    slug: str | None = None,
+    added_or_updated_nodes: list[dict[str, Any]] | None = None,
+    added_edges: list[dict[str, Any]] | None = None,
+    removed_node_ids: list[str] | None = None,
+    direct: bool | None = None,
+    stage_mr: bool | None = None,
+    push: bool = False,
+    open_mr: bool = False,
+    cooldown_seconds: int = 120,
+    max_active_pipelines: int = 3,
+    max_open_passive_mrs: int = 2,
+    gitlab_client: Any = None,
+    gitlab_project_path: str | None = None,
 ) -> dict[str, Any]:
     norm = _normalize_tier(tier)
     path = resolve_tier_graph_path(norm, explicit_path=explicit_path, home=home)
@@ -93,8 +117,37 @@ def _save_tier_graph(
     enforce_graph_boundary_gate(doc, target_tier=norm)
     doc["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     doc["graph_revision"] = compute_graph_revision(doc.get("nodes", []), doc.get("edges", []))
+    if should_stage_mr(norm, path, direct=direct, stage_mr=stage_mr):
+        return stage_tier_file_mutation_mr(
+            tier=norm, target_path=path, payload=doc, verb=verb, slug=slug or "",
+            added_or_updated_nodes=added_or_updated_nodes, added_edges=added_edges,
+            removed_node_ids=removed_node_ids, push=push, open_mr=open_mr,
+            cooldown_seconds=cooldown_seconds, max_active_pipelines=max_active_pipelines,
+            max_open_passive_mrs=max_open_passive_mrs, gitlab_client=gitlab_client,
+            gitlab_project_path=gitlab_project_path, home=home,
+            allow_engine_repo_write=allow_engine_repo_write,
+        )
     write_json_atomic(path, doc)
-    return {"path": str(path), "tier": norm, "graph_revision": doc["graph_revision"]}
+    return {"status": "applied_direct", "path": str(path), "tier": norm, "graph_revision": doc["graph_revision"]}
+
+
+def _load_tier_for_mutation(
+    norm: str,
+    *,
+    explicit_path: Path | None,
+    home: Path | None,
+    open_mr: bool,
+    slug: str | None,
+) -> dict[str, Any]:
+    path = resolve_tier_graph_path(norm, explicit_path=explicit_path, home=home)
+    if open_mr and not slug:
+        rolling = load_tier_doc_from_rolling_branch(path, f"kg/{norm}/curated-updates")
+        if isinstance(rolling, dict):
+            rolling.setdefault("nodes", [])
+            rolling.setdefault("edges", [])
+            rolling.setdefault("observations", [])
+            return rolling
+    return load_tier_graph(norm, explicit_path=explicit_path, home=home)
 
 
 def upsert_curated_node(
@@ -104,14 +157,18 @@ def upsert_curated_node(
     explicit_path: Path | None = None,
     home: Path | None = None,
     allow_engine_repo_write: bool = False,
+    **mr_kwargs: Any,
 ) -> dict[str, Any]:
-    """Insert or update a node in the target tier graph with full security gates."""
+    """Insert or update a node in the target tier graph with full security gates and optional MR staging."""
     norm = _normalize_tier(tier)
     node_id = str(node.get("id") or "").strip()
     if not node_id:
         raise ValueError("Curated node requires a non-empty 'id'.")
 
-    doc = load_tier_graph(norm, explicit_path=explicit_path, home=home)
+    doc = _load_tier_for_mutation(
+        norm, explicit_path=explicit_path, home=home,
+        open_mr=bool(mr_kwargs.get("open_mr")), slug=mr_kwargs.get("slug"),
+    )
     nodes = [dict(n) for n in doc.get("nodes", []) if isinstance(n, dict)]
     updated_node = dict(node)
     updated_node["id"] = node_id
@@ -125,6 +182,7 @@ def upsert_curated_node(
             merged = dict(existing)
             merged.update(updated_node)
             nodes[idx] = merged
+            updated_node = merged
             replaced = True
             break
     if not replaced:
@@ -132,17 +190,12 @@ def upsert_curated_node(
     doc["nodes"] = sorted(nodes, key=lambda item: str(item.get("id", "")))
 
     receipt = _save_tier_graph(
-        norm,
-        doc,
-        explicit_path=explicit_path,
-        home=home,
-        allow_engine_repo_write=allow_engine_repo_write,
+        norm, doc, explicit_path=explicit_path, home=home,
+        allow_engine_repo_write=allow_engine_repo_write, verb="upsert",
+        slug=mr_kwargs.pop("slug", None) or ("" if mr_kwargs.get("open_mr") else node_id),
+        added_or_updated_nodes=[updated_node], **mr_kwargs,
     )
-    return {
-        "action": "updated" if replaced else "created",
-        "node_id": node_id,
-        **receipt,
-    }
+    return {"action": "updated" if replaced else "created", "node_id": node_id, **receipt}
 
 
 def add_curated_edge(
@@ -155,22 +208,21 @@ def add_curated_edge(
     explicit_path: Path | None = None,
     home: Path | None = None,
     allow_engine_repo_write: bool = False,
+    **mr_kwargs: Any,
 ) -> dict[str, Any]:
     """Add or update a directed edge in the target tier graph."""
     norm = _normalize_tier(tier)
-    src = source.strip()
-    dst = target.strip()
-    rel = relation.strip() or "depends_on"
+    src, dst, rel = source.strip(), target.strip(), relation.strip() or "depends_on"
     if not src or not dst:
         raise ValueError("Edge requires non-empty source and target IDs.")
 
-    doc = load_tier_graph(norm, explicit_path=explicit_path, home=home)
+    doc = _load_tier_for_mutation(
+        norm, explicit_path=explicit_path, home=home,
+        open_mr=bool(mr_kwargs.get("open_mr")), slug=mr_kwargs.get("slug"),
+    )
     edges = [dict(e) for e in doc.get("edges", []) if isinstance(e, dict)]
     edge_obj = {
-        "source": src,
-        "target": dst,
-        "relation": rel,
-        "tier": norm,
+        "source": src, "target": dst, "relation": rel, "tier": norm,
         "metadata": dict(metadata or {}),
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
@@ -183,11 +235,10 @@ def add_curated_edge(
     doc["edges"] = filtered
 
     receipt = _save_tier_graph(
-        norm,
-        doc,
-        explicit_path=explicit_path,
-        home=home,
-        allow_engine_repo_write=allow_engine_repo_write,
+        norm, doc, explicit_path=explicit_path, home=home,
+        allow_engine_repo_write=allow_engine_repo_write, verb="link",
+        slug=mr_kwargs.pop("slug", None) or ("" if mr_kwargs.get("open_mr") else f"{src}-{rel}-{dst}"),
+        added_edges=[edge_obj], **mr_kwargs,
     )
     return {"action": "upserted_edge", "edge": f"{src}-[{rel}]->{dst}", **receipt}
 
@@ -199,10 +250,14 @@ def remove_curated_node(
     explicit_path: Path | None = None,
     home: Path | None = None,
     allow_engine_repo_write: bool = False,
+    **mr_kwargs: Any,
 ) -> dict[str, Any]:
     """Remove a node and any incident edges from the target tier graph."""
     norm = _normalize_tier(tier)
-    doc = load_tier_graph(norm, explicit_path=explicit_path, home=home)
+    doc = _load_tier_for_mutation(
+        norm, explicit_path=explicit_path, home=home,
+        open_mr=bool(mr_kwargs.get("open_mr")), slug=mr_kwargs.get("slug"),
+    )
     before = len(doc.get("nodes", []))
     doc["nodes"] = [n for n in doc.get("nodes", []) if str(n.get("id")) != node_id]
     doc["edges"] = [
@@ -211,11 +266,10 @@ def remove_curated_node(
     ]
     removed = len(doc["nodes"]) < before
     receipt = _save_tier_graph(
-        norm,
-        doc,
-        explicit_path=explicit_path,
-        home=home,
-        allow_engine_repo_write=allow_engine_repo_write,
+        norm, doc, explicit_path=explicit_path, home=home,
+        allow_engine_repo_write=allow_engine_repo_write, verb="remove",
+        slug=mr_kwargs.pop("slug", None) or ("" if mr_kwargs.get("open_mr") else node_id),
+        removed_node_ids=[node_id], **mr_kwargs,
     )
     return {"removed": removed, "node_id": node_id, **receipt}
 
@@ -261,8 +315,10 @@ def _load_merged_tiers(
     tiers: tuple[str, ...] = VALID_TIERS,
     tier_paths: dict[str, Path] | None = None,
     home: Path | None = None,
+    graphify_workspace: Path | str | None = None,
+    include_preview: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load and merge nodes, edges, and observations across company -> group -> personal."""
+    """Load and merge nodes, edges, observations, staged previews, and opt-in .ai/graphify data."""
     merged_nodes: dict[str, dict[str, Any]] = {}
     all_edges: list[dict[str, Any]] = []
     all_observations: list[dict[str, Any]] = []
@@ -277,6 +333,13 @@ def _load_merged_tiers(
                 merged_nodes[str(node["id"])] = existing
         all_edges.extend(e for e in doc.get("edges", []) if isinstance(e, dict))
         all_observations.extend(o for o in doc.get("observations", []) if isinstance(o, dict))
+    if include_preview:
+        apply_staged_preview_overlay(merged_nodes, all_edges, home=home)
+    if graphify_workspace is not None:
+        gdata = load_graphify_observations_and_playbooks(graphify_workspace)
+        all_observations.extend(gdata["observations"])
+        for pb in gdata["playbooks"]:
+            merged_nodes.setdefault(str(pb["id"]), pb)
     return merged_nodes, all_edges, all_observations
 
 
@@ -396,186 +459,12 @@ def traverse_relations(
     opscryer_base_url: str | None = None,
 ) -> dict[str, Any]:
     """Traverse N-hop Knowledge Graph relations around a node and emit OpsCryer deep links."""
-    clamped_depth = max(1, min(4, int(depth or 2)))
-    norm_dir = str(direction or "both").strip().lower()
-    if norm_dir not in {"both", "inbound", "outbound"}:
-        raise ValueError(f"Unsupported direction '{direction}'. Choose 'both', 'inbound', or 'outbound'.")
-    rel_filter = str(relation or "").strip().lower()
-
-    merged_nodes: dict[str, dict[str, Any]] = {}
-    all_edges: list[dict[str, Any]] = []
-    all_obs: list[dict[str, Any]] = []
-    paths_map = tier_paths or {}
-    for tier in tiers:
-        doc = load_tier_graph(tier, explicit_path=paths_map.get(tier), home=home)
-        for node in doc.get("nodes", []):
-            if isinstance(node, dict) and node.get("id"):
-                existing = dict(merged_nodes.get(str(node["id"]), {}))
-                existing.update(node)
-                merged_nodes[str(node["id"])] = existing
-        all_edges.extend(e for e in doc.get("edges", []) if isinstance(e, dict))
-        all_obs.extend(o for o in doc.get("observations", []) if isinstance(o, dict))
-
-    needle = str(node_or_query or "").strip()
-    focus_id = needle if needle in merged_nodes else ""
-    if not focus_id and needle:
-        low = needle.lower()
-        # Fall back to exact label match, then substring match across non-folder nodes first.
-        candidates = sorted(
-            merged_nodes.values(),
-            key=lambda n: (1 if str(n.get("kind", "")).lower() == "folder" else 0, str(n.get("id", ""))),
-        )
-        for cand in candidates:
-            if str(cand.get("label") or "").strip().lower() == low:
-                focus_id = str(cand["id"])
-                break
-        if not focus_id:
-            for cand in candidates:
-                hay = f"{cand.get('id', '')} {cand.get('label', '')}".lower()
-                if low in hay:
-                    focus_id = str(cand["id"])
-                    break
-
-    if not focus_id:
-        return {
-            "found": False,
-            "query": needle,
-            "depth": clamped_depth,
-            "direction": norm_dir,
-            "opscryer_url": build_opscryer_deep_link(
-                "",
-                base_url=opscryer_base_url,
-                view="local_links",
-                depth=clamped_depth,
-                query=needle,
-                home=home,
-            ),
-            "hops": {},
-            "edges": [],
-            "relation_counts": {},
-            "observations": [],
-        }
-
-    # Build directed adjacency from explicit edges plus structural drilldown_children links.
-    normalized_edges: list[dict[str, Any]] = []
-    seen_ekeys: set[tuple[str, str, str]] = set()
-    for edge in all_edges:
-        src = str(edge.get("source") or edge.get("from") or "").strip()
-        dst = str(edge.get("target") or edge.get("to") or "").strip()
-        rel = str(edge.get("relation") or "links_to").strip()
-        if src in merged_nodes and dst in merged_nodes and (src, dst, rel) not in seen_ekeys:
-            seen_ekeys.add((src, dst, rel))
-            normalized_edges.append({"source": src, "target": dst, "relation": rel, "tier": edge.get("tier", "personal")})
-    for nid, node in merged_nodes.items():
-        for cid in node.get("drilldown_children") or []:
-            if isinstance(cid, str) and cid in merged_nodes and (nid, cid, "contains") not in seen_ekeys:
-                seen_ekeys.add((nid, cid, "contains"))
-                normalized_edges.append({"source": nid, "target": cid, "relation": "contains", "tier": node.get("tier", "personal")})
-
-    out_adj: dict[str, list[dict[str, Any]]] = {}
-    in_adj: dict[str, list[dict[str, Any]]] = {}
-    for e in normalized_edges:
-        if rel_filter and str(e["relation"]).lower() != rel_filter:
-            continue
-        out_adj.setdefault(e["source"], []).append(e)
-        in_adj.setdefault(e["target"], []).append(e)
-
-    visited_hop: dict[str, int] = {focus_id: 0}
-    node_dirs: dict[str, set[str]] = {}
-    node_rels: dict[str, set[str]] = {}
-    queue: deque[tuple[str, int]] = deque([(focus_id, 0)])
-    max_nodes = max(1, min(200, int(limit or 40)))
-
-    while queue and len(visited_hop) <= max_nodes:
-        cur, dist = queue.popleft()
-        if dist >= clamped_depth:
-            continue
-        step_edges: list[tuple[str, str, str]] = []
-        if norm_dir in {"both", "outbound"}:
-            step_edges.extend((e["target"], "outbound", e["relation"]) for e in out_adj.get(cur, []))
-        if norm_dir in {"both", "inbound"}:
-            step_edges.extend((e["source"], "inbound", e["relation"]) for e in in_adj.get(cur, []))
-        for nxt, edge_dir, rel in step_edges:
-            if nxt == focus_id:
-                continue
-            node_dirs.setdefault(nxt, set()).add(edge_dir)
-            node_rels.setdefault(nxt, set()).add(rel)
-            if nxt not in visited_hop and len(visited_hop) <= max_nodes:
-                visited_hop[nxt] = dist + 1
-                queue.append((nxt, dist + 1))
-
-    visited_ids = set(visited_hop.keys())
-    subgraph_edges: list[dict[str, Any]] = []
-    relation_counts: dict[str, int] = {}
-    for e in normalized_edges:
-        if rel_filter and str(e["relation"]).lower() != rel_filter:
-            continue
-        if e["source"] in visited_ids and e["target"] in visited_ids:
-            hop = max(visited_hop[e["source"]], visited_hop[e["target"]])
-            rel = str(e["relation"])
-            relation_counts[rel] = relation_counts.get(rel, 0) + 1
-            subgraph_edges.append({**e, "hop": hop})
-
-    hops: dict[str, list[dict[str, Any]]] = {}
-    for nid, dist in sorted(visited_hop.items(), key=lambda kv: (kv[1], 1 if str(merged_nodes[kv[0]].get("kind", "")).lower() == "folder" else 0, kv[0])):
-        if dist == 0:
-            continue
-        n = merged_nodes[nid]
-        hops.setdefault(str(dist), []).append({
-            "id": nid,
-            "label": str(n.get("label") or nid),
-            "kind": str(n.get("kind") or "node"),
-            "tier": str(n.get("tier") or "personal"),
-            "domain": str(n.get("domain") or "processes_workflows"),
-            "summary": str(n.get("summary") or "")[:180],
-            "directions": sorted(node_dirs.get(nid, set())),
-            "relations": sorted(node_rels.get(nid, set())),
-            "opscryer_url": build_opscryer_deep_link(
-                nid,
-                base_url=opscryer_base_url,
-                view="local_links",
-                depth=clamped_depth,
-                relation=rel_filter,
-                home=home,
-            ),
-        })
-
-    focus_node = dict(merged_nodes[focus_id])
-    opscryer_url = build_opscryer_deep_link(
-        focus_id,
-        base_url=opscryer_base_url,
-        view="local_links",
-        depth=clamped_depth,
-        relation=rel_filter,
-        home=home,
+    merged_nodes, all_edges, all_obs = _load_merged_tiers(tiers=tiers, tier_paths=tier_paths, home=home)
+    return traverse_graph_relations(
+        node_or_query, merged_nodes, all_edges, all_obs,
+        depth=depth, direction=direction, relation=relation, limit=limit,
+        home=home, opscryer_base_url=opscryer_base_url,
     )
-    opscryer_map_url = build_opscryer_deep_link(
-        focus_id,
-        base_url=opscryer_base_url,
-        view="world_map_2d",
-        depth=clamped_depth,
-        relation=rel_filter,
-        home=home,
-    )
-    focus_node["opscryer_url"] = opscryer_url
-    focus_node["opscryer_map_url"] = opscryer_map_url
-
-    rel_obs = [o for o in all_obs if str(o.get("subject_id") or "") in visited_ids]
-    return {
-        "found": True,
-        "focus": focus_node,
-        "depth": clamped_depth,
-        "direction": norm_dir,
-        "relation_filter": rel_filter,
-        "opscryer_url": opscryer_url,
-        "opscryer_map_url": opscryer_map_url,
-        "total_related_nodes": len(visited_ids) - 1,
-        "total_edges": len(subgraph_edges),
-        "relation_counts": dict(sorted(relation_counts.items())),
-        "hops": hops,
-        "edges": subgraph_edges,
-        "observations": rel_obs,
-    }
 
 
 def validate_all_tiers(
@@ -668,18 +557,25 @@ def merge_obsidian_harvest(
 
 
 def curator_status(*, tier_paths: dict[str, Path] | None = None, home: Path | None = None) -> dict[str, Any]:
-    """Summarize node, edge, and observation counts per tier."""
+    """Summarize node, edge, observation, staged MR, and queued write counts per tier."""
+    from omnibus_engine.kg.write_queue import count_pending_queued_writes
+
     paths_map = tier_paths or {}
     summary: dict[str, Any] = {}
     for tier in VALID_TIERS:
         path = resolve_tier_graph_path(tier, explicit_path=paths_map.get(tier), home=home)
         doc = load_tier_graph(tier, explicit_path=paths_map.get(tier), home=home)
         summary[tier] = {
-            "path": str(path),
-            "exists": path.is_file(),
-            "nodes": len(doc.get("nodes", [])),
-            "edges": len(doc.get("edges", [])),
+            "path": str(path), "exists": path.is_file(),
+            "nodes": len(doc.get("nodes", [])), "edges": len(doc.get("edges", [])),
             "observations": len(doc.get("observations", [])),
             "graph_revision": compute_graph_revision(doc.get("nodes", []), doc.get("edges", [])),
         }
-    return {"schema_version": "2.0.0", "tiers": summary}
+    staged = list_staged_proposals(home=home)
+    return {
+        "schema_version": "2.0.0",
+        "tiers": summary,
+        "staged_count": staged["staged_count"],
+        "preview_active": resolve_preview_file(home=home).is_file(),
+        "queued_write_count": count_pending_queued_writes(home=home),
+    }

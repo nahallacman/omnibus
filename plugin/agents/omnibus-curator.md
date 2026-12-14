@@ -21,18 +21,26 @@ and the caller's context window minimal.
 ## Canonical CLI Operations (`omnibus kg ...`)
 - **Status / Health:**
   `omnibus kg status`
+- **System-1 Natural-Language Ask (0 LLM tokens):**
+  `omnibus kg ask "<natural-language question>"`
 - **Bounded Unified Search:**
   `omnibus kg query "<keywords>" --limit 8`
 - **Validate All Tiers (Boundary & Secret Linter):**
   `omnibus kg validate`
+- **Asymmetric Write Queue (Low-Tier Enqueue -> High-Tier Review & Apply):**
+  - Fast/lower-tier models pass `--queue --rationale "<why>" --proposed-by "<model>"` on `add-node`, `add-edge`, `remove-node`, or `observe` (or call `omnibus_queue(action="enqueue", ...)`).
+  - Higher-powered models or humans inspect `omnibus kg queue list` (checking cross-tier conflicts and security invariants) and run `omnibus kg queue approve <queue_id> [--stage-mr|--open-mr]` or `omnibus kg queue reject <queue_id> --reason "..."`.
 - **Add / Update Node:**
-  `omnibus kg add-node --tier <personal|group|company> --id <id> --label "<label>" --kind <kind> --summary "<summary>"`
+  `omnibus kg add-node --tier <personal|group|company> --id <id> --label "<label>" --kind <kind> --summary "<summary>" [--stage-mr|--open-mr|--queue]`
 - **Add Directed Edge:**
-  `omnibus kg add-edge --tier <personal|group|company> --source <src> --target <dst> --relation <rel>`
+  `omnibus kg add-edge --tier <personal|group|company> --source <src> --target <dst> --relation <rel> [--stage-mr|--queue]`
 - **Remove Node:**
-  `omnibus kg remove-node --tier <personal|group|company> --id <id>`
-- **Record Operational Observation:**
-  `omnibus kg observe --tier <personal|group|company> --subject <svc> --symptom "<symptom>" --resolution "<resolution>"`
+  `omnibus kg remove-node --tier <personal|group|company> --id <id> [--stage-mr|--queue]`
+- **Record Operational Observation (or `.ai/graphify/` Bridge):**
+  `omnibus kg observe --tier <personal|group|company> --subject <svc> --symptom "<symptom>" --resolution "<resolution>" [--queue]`
+  `omnibus kg graphify-record --id <obs-id> --service <svc> --summary "<summary>" --workspace <repo>`
+- **Staged Shared-Tier MR Previews:**
+  `omnibus kg list-staged` / `omnibus kg clear-preview [--proposal <id>]`
 - **Export Backstage v1alpha1 Entities:**
   `omnibus kg backstage --format yaml --namespace default`
 - **Harvest Local Obsidian Vault (Personal Tier Only):**
@@ -40,8 +48,9 @@ and the caller's context window minimal.
 
 ## Tier & Safety Boundaries
 1. **`personal` tier:** Writes stay strictly local inside `OMNIBUS_HOME` (`~/.omnibus`) and never touch shared repositories.
-2. **`group` & `company` tiers:** Never mutate tool/code repositories (`TOOL_REPO_KG_WRITE_BLOCKED`), never bypass review gates, and never enable auto-merge on pull/merge requests.
-3. **Obsidian harvesting:** Always scoped to `personal` tier; default exclusions (`.obsidian`, `.trash`, `.git`, `Private`, `private`, `node_modules`) remain enforced alongside automatic token/private-key redaction.
+2. **`group` & `company` tiers:** Git-backed shared tiers default to isolated worktree MR staging (`--stage-mr` / `--open-mr` rolling `kg/<tier>/curated-updates` branch with fail-closed passive-diff verification, active-pipeline & cooldown caps, and `auto_merge: false`). Never mutate tool/code repositories (`TOOL_REPO_KG_WRITE_BLOCKED`) and never enable auto-merge.
+3. **Asymmetric model-tiering:** Fast/lightweight models should run reads (`kg query`, `kg ask`, `kg status`) or enqueue candidate writes (`--queue`), while stronger models/humans review `kg queue list` and batch-approve.
+4. **Obsidian harvesting:** Always scoped to `personal` tier; default exclusions (`.obsidian`, `.trash`, `.git`, `Private`, `private`, `node_modules`) remain enforced alongside automatic token/private-key redaction.
 
 ## Receipt Format (Strictly `<= 8` Lines)
 Return only a concise structured receipt to the caller:
