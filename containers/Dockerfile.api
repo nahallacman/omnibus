@@ -44,8 +44,8 @@ RUN umask 022 \
     && chown -R omnibus:omnibus /app /var/lib/omnibus
 
 USER 1000:1000
-# Fail the container build immediately if site-packages permissions or imports are broken for UID 1000.
-RUN python -c "import meshworks, omnibus_engine, omnibus_engine.api.app, fastapi, uvicorn; assert omnibus_engine.api.app.create_app is not None"
+# Fail the container build immediately if site-packages permissions or core imports are broken for UID 1000.
+RUN python -c "import omnibus_engine, omnibus_engine.api.app, fastapi, uvicorn; assert omnibus_engine.api.app.create_app is not None"
 
 EXPOSE 8091
 

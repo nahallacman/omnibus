@@ -6,8 +6,9 @@ server-derived MLS clearance clamping (zero caller privilege escalation),
 writer RBAC on all mutations, strict HTTP security headers, and non-loopback startup guards.
 """
 
+from contextlib import asynccontextmanager
 import os
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 
 from omnibus_engine.api.auth import (
     MAX_POST_BODY_BYTES,
@@ -139,10 +140,19 @@ def create_app(
         host_id: str = "workstation"
         host_max_rank: int = Field(default=100, ge=0, le=100)
 
+    @asynccontextmanager
+    async def _lifespan(_app: Any) -> AsyncIterator[None]:
+        svc.start_live_poller()
+        try:
+            yield
+        finally:
+            svc.stop_live_poller()
+
     app = FastAPI(
         title="Omnibus v2 API",
         version="2.0.0",
         description="Multi-replica Knowledge Graph, Backstage, OpsCryer, and MLS Sync API.",
+        lifespan=_lifespan,
     )
     app.state.omnibus_service = svc
     app.state.authz_policy = policy

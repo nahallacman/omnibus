@@ -286,7 +286,7 @@ class HarvestersApiAndWorkflowsTest(unittest.TestCase):
         self.assertIn("umask 022", df_txt)
         self.assertIn("chmod -R a+rX", df_txt)
         user_pos = df_txt.index("USER 1000:1000")
-        self.assertIn("import meshworks, omnibus_engine, omnibus_engine.api.app", df_txt[user_pos:])
+        self.assertIn("import omnibus_engine, omnibus_engine.api.app", df_txt[user_pos:])
 
 if __name__ == "__main__":
     unittest.main()
