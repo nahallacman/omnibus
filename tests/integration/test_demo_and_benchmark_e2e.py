@@ -37,6 +37,11 @@ class DemoBenchmarkAndSourcesCliE2ETest(unittest.TestCase):
         self.assertIn("obsidian_vault", report["extensible_harvesters"]["active_in_demo"])
         self.assertIn("kubernetes_live", report["extensible_harvesters"]["connectors_ready_next"])
         self.assertIn("gitlab_direct", report["extensible_harvesters"]["connectors_ready_next"])
+        s1 = report["system1_natural_language_proof"]
+        self.assertTrue(s1["all_intents_matched"])
+        self.assertTrue(s1["fail_closed_escalation_verified"])
+        self.assertEqual(s1["llm_tokens_used"], 0)
+        self.assertEqual(len(s1["scenarios"]), 4)
 
     def test_empirical_benchmark_passes_with_multi_source_corpus_savings(self) -> None:
         bench_mod = _load_script_module(
@@ -45,7 +50,8 @@ class DemoBenchmarkAndSourcesCliE2ETest(unittest.TestCase):
         )
         report = bench_mod.run_empirical_benchmark()  # type: ignore[attr-defined]
         self.assertTrue(report["ok"], json.dumps(report, indent=2))
-        self.assertGreaterEqual(report["stdio_mcp"]["tools_exposed"], 12)
+        self.assertGreaterEqual(report["stdio_mcp"]["tools_exposed"], 13)
+        self.assertEqual(report["stdio_mcp"]["ask_intents_passed"], "3/3")
         self.assertFalse(report["stdio_mcp"]["ui_external_urls"])
         corp = report["multi_source_corpus_savings_proof"]
         self.assertEqual(corp["sources_synced"], 2)
@@ -89,6 +95,11 @@ class DemoBenchmarkAndSourcesCliE2ETest(unittest.TestCase):
 
             list_out = run_cli("sources", "list")
             self.assertEqual(len(list_out["sources"]), 1)  # type: ignore[arg-type]
+
+            ask_out = run_cli("kg", "ask", "How do we rotate TLS certs for payments?")
+            self.assertEqual(ask_out["intent"]["id"], "runbook_how_to")  # type: ignore[index]
+            self.assertEqual(ask_out["llm_tokens"], 0)
+            self.assertGreaterEqual(len(ask_out["matched_nodes"]), 1)  # type: ignore[arg-type]
 
             rm_out = run_cli("sources", "remove", "--id", "sample-vault")
             self.assertTrue(rm_out["removed"])

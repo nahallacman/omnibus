@@ -214,6 +214,32 @@ def run_empirical_benchmark() -> dict[str, Any]:
             query_latencies.append(dt)
             last_query_bytes = len(resp["result"]["content"][0]["text"].encode("utf-8"))
 
+        nl_ask_latencies: list[float] = []
+        nl_intents_ok = 0
+        for aid, (expected_intent, question) in enumerate(
+            (
+                ("runbook_how_to", "How do we run payments canary rollout checks?"),
+                ("blast_radius", "What breaks if checkout-api restarts?"),
+                ("ownership_lookup", "Who owns payments-api?"),
+            ),
+            start=16,
+        ):
+            aresp, adt = rpc({
+                "jsonrpc": "2.0",
+                "id": aid,
+                "method": "tools/call",
+                "params": {"name": "omnibus_ask", "arguments": {"question": question, "limit": 5}},
+            })
+            nl_ask_latencies.append(adt)
+            asc = aresp["result"]["structuredContent"]
+            if (
+                not aresp["result"]["isError"]
+                and (asc.get("intent") or {}).get("id") == expected_intent
+                and asc.get("llm_tokens") == 0
+                and len(asc.get("matched_nodes") or []) >= 1
+            ):
+                nl_intents_ok += 1
+
         ov_resp, ov_ms = rpc({
             "jsonrpc": "2.0",
             "id": 20,
@@ -291,8 +317,9 @@ def run_empirical_benchmark() -> dict[str, Any]:
         return {
             "ok": (
                 init_resp["result"]["serverInfo"]["name"] == "omnibus-engine"
-                and len(tool_names) >= 12
-                and {"omnibus_sources", "omnibus_relations", "omnibus_browse_vault"}.issubset(tool_names)
+                and len(tool_names) >= 13
+                and {"omnibus_ask", "omnibus_sources", "omnibus_relations", "omnibus_browse_vault"}.issubset(tool_names)
+                and nl_intents_ok == 3
                 and bool(src_sync_data.get("ok"))
                 and raw_corpus_bytes > 0
                 and hook_checks_passed == len(hook_cases)
@@ -308,6 +335,8 @@ def run_empirical_benchmark() -> dict[str, Any]:
                 "tools_list_ms": tools_ms,
                 "query_p50_ms": _pct(query_latencies, 50.0),
                 "query_p95_ms": _pct(query_latencies, 95.0),
+                "ask_p50_ms": _pct(nl_ask_latencies, 50.0),
+                "ask_intents_passed": f"{nl_intents_ok}/3",
                 "overrides_resolve_ms": ov_ms,
                 "inspector_open_ms": insp_ms,
                 "ui_resource_read_ms": ui_ms,

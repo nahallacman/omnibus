@@ -151,7 +151,12 @@ def run_demo() -> dict[str, Any]:
     _bootstrap_import_paths()
     from omnibus_engine.harvesters.sources import list_harvester_types, register_source, sync_sources
     from omnibus_engine.integrations.meshworks_client import meshworks_status
-    from omnibus_engine.kg.curator import query_unified_knowledge, traverse_relations, validate_all_tiers
+    from omnibus_engine.kg.curator import (
+        query_unified_knowledge,
+        record_jev_observation,
+        traverse_relations,
+        validate_all_tiers,
+    )
     from omnibus_engine.mcp.server import OmnibusMCPServer, resolve_tier_overrides
     from omnibus_engine.workflows.bootstrap import bootstrap_workstation
 
@@ -191,10 +196,20 @@ def run_demo() -> dict[str, Any]:
             sync_report = sync_sources(home=demo_home, data_dir=demo_data)
             corpus = sync_report["corpus"]
 
+            # Seed one realistic operational observation so System-1 incident triage grounds into real history.
+            record_jev_observation(
+                subject_id="component:checkout-api",
+                symptom="checkout-api returning 503 during webhook retry spikes after deploy",
+                resolution="Pause Stripe retry consumer, drain checkout DLQ, and verify payments-api pool ceiling.",
+                tier="personal",
+                tags=["503", "webhook", "checkout-api"],
+                home=demo_home,
+            )
+
             validation = validate_all_tiers(home=demo_home)
             relations = traverse_relations("Payments Service", depth=2, home=demo_home)
 
-            # Execute a real bounded MCP lookup against the merged multi-source graph.
+            # Execute bounded MCP lookups (keyword + System-1 natural-language Ask) against the merged corpus.
             mcp = OmnibusMCPServer(data_dir=demo_data)
             t_q = time.perf_counter()
             mcp_query_res = mcp.handle_request({
@@ -207,6 +222,60 @@ def run_demo() -> dict[str, Any]:
             assert mcp_query_res is not None
             query_text = str(mcp_query_res["result"]["content"][0]["text"])
             query_bytes = len(query_text.encode("utf-8"))
+
+            nl_scenarios = (
+                ("runbook_how_to", "How do we rotate TLS certs for payments?"),
+                ("blast_radius", "What breaks if platform-gateway restarts?"),
+                ("incident_triage", "checkout-api returning 503 after deploy"),
+                ("governance_override", "Which skill overrides deployment-standards and what is locked?"),
+            )
+            nl_results: list[dict[str, Any]] = []
+            nl_all_matched = True
+            for idx, (expected_intent, nl_q) in enumerate(nl_scenarios, start=2):
+                t_nl = time.perf_counter()
+                ask_resp = mcp.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "tools/call",
+                    "params": {"name": "omnibus_ask", "arguments": {"question": nl_q, "limit": 5}},
+                })
+                nl_ms = round((time.perf_counter() - t_nl) * 1000.0, 2)
+                assert ask_resp is not None
+                sc = ask_resp["result"]["structuredContent"]
+                got_intent = str((sc.get("intent") or {}).get("id") or "")
+                matched_ok = (
+                    not ask_resp["result"]["isError"]
+                    and got_intent == expected_intent
+                    and not sc.get("escalate_to_system2")
+                    and sc.get("llm_tokens") == 0
+                )
+                if not matched_ok:
+                    nl_all_matched = False
+                nl_results.append({
+                    "question": nl_q,
+                    "expected_intent": expected_intent,
+                    "detected_intent": got_intent,
+                    "confidence": sc.get("confidence"),
+                    "entropy_bits": sc.get("entropy_bits"),
+                    "escalate_to_system2": sc.get("escalate_to_system2"),
+                    "llm_tokens": sc.get("llm_tokens"),
+                    "matched_nodes": len(sc.get("matched_nodes") or []),
+                    "matched_observations": len(sc.get("matched_observations") or []),
+                    "neighbors": len(sc.get("neighbors") or []),
+                    "latency_ms": nl_ms,
+                    "answer": sc.get("answer"),
+                })
+
+            esc_resp = mcp.handle_request({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "omnibus_ask", "arguments": {"question": "Why is the office espresso grinder blinking purple?"}},
+            })
+            assert esc_resp is not None
+            esc_sc = esc_resp["result"]["structuredContent"]
+            escalation_verified = bool(esc_sc.get("escalate_to_system2")) and esc_sc.get("escalation_reason") == "no_graph_match"
+
             raw_corpus_bytes = int(corpus["corpus_bytes_indexed"])
             reduction_pct = (
                 round(((raw_corpus_bytes - query_bytes) / raw_corpus_bytes) * 100.0, 2)
@@ -242,6 +311,8 @@ def run_demo() -> dict[str, Any]:
                 and bool(validation["ok"])
                 and bool(relations["found"])
                 and relations["total_related_nodes"] >= 5
+                and nl_all_matched
+                and escalation_verified
                 and canary_hits == 0
                 and redacted_verified
             )
@@ -257,6 +328,13 @@ def run_demo() -> dict[str, Any]:
                     "core_plugins_ready": core_types,
                     "connectors_ready_next": connector_types,
                     "entry_point_group": "omnibus.harvesters",
+                },
+                "system1_natural_language_proof": {
+                    "engine": "omnibus-system1-tree-v1",
+                    "all_intents_matched": nl_all_matched,
+                    "fail_closed_escalation_verified": escalation_verified,
+                    "llm_tokens_used": 0,
+                    "scenarios": nl_results,
                 },
                 "token_savings_comparison": {
                     "sources_combined": ["4-layer Git repos (company/group/personal/project)", "Obsidian vault"],

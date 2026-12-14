@@ -277,9 +277,11 @@
 
   <section class="panel" id="panel-graph">
     <div class="row">
-      <input id="queryInput" type="text" placeholder="Search company, group, personal, and Obsidian nodes...">
-      <button class="primary" id="searchBtn" type="button">Search</button>
+      <input id="queryInput" type="text" placeholder="Ask a natural-language question or search nodes (e.g. 'how do we rotate TLS certs?')...">
+      <button class="primary" id="askBtn" type="button">Ask (System-1)</button>
+      <button class="secondary" id="searchBtn" type="button">Search</button>
     </div>
+    <div class="rel-drawer" id="askDrawer"></div>
     <div class="rel-drawer" id="relDrawer"></div>
     <div class="card-list" id="graphList"></div>
   </section>
@@ -585,6 +587,58 @@
         drawer.appendChild(item);
       });
     });
+  }
+
+  function renderAskAnswer(res) {
+    const drawer = document.getElementById("askDrawer");
+    clear(drawer);
+    if (!res || res.ok === false || !res.answer) {
+      drawer.classList.remove("active");
+      return;
+    }
+    drawer.classList.add("active");
+    const intent = res.intent || {};
+    const confPct = Math.round(Number(res.confidence || 0) * 100);
+    const top = el("div", "card-top");
+    top.appendChild(el("div", "card-title", "System-1 Decision: " + (intent.label || "Discovery")));
+    const badges = el("div");
+    badges.appendChild(el("span", "badge " + (res.escalate_to_system2 ? "lock" : "override"), res.escalate_to_system2 ? "Escalate System-2" : "0 LLM Tokens"));
+    badges.appendChild(document.createTextNode(" "));
+    badges.appendChild(el("span", "badge personal", confPct + "% conf | H=" + (res.entropy_bits || 0)));
+    const closeBtn = el("button", "action-btn", "Close");
+    closeBtn.type = "button";
+    closeBtn.style.marginLeft = "6px";
+    closeBtn.addEventListener("click", function () { drawer.classList.remove("active"); });
+    badges.appendChild(closeBtn);
+    top.appendChild(badges);
+    drawer.appendChild(top);
+
+    drawer.appendChild(el("div", "card-desc", res.answer));
+
+    const obs = res.matched_observations || [];
+    if (obs.length) {
+      drawer.appendChild(el("div", "hop-title", "Matched Operational Observations (" + obs.length + ")"));
+      obs.slice(0, 3).forEach(function (o) {
+        drawer.appendChild(el("div", "card-desc", "[" + (o.subject_id || "obs") + "] " + (o.symptom || "") + " -> " + (o.resolution || "")));
+      });
+    }
+
+    const nbrs = res.neighbors || [];
+    if (nbrs.length) {
+      drawer.appendChild(el("div", "hop-title", "Related Neighbors (" + nbrs.length + ")"));
+      const bar = el("div", "card-actions");
+      nbrs.slice(0, 8).forEach(function (n) {
+        const nb = el("button", "action-btn", (n.label || n.id) + " (hop " + (n.hop || 1) + ")");
+        nb.type = "button";
+        nb.addEventListener("click", function () { delveNode(n.id, 2); });
+        bar.appendChild(nb);
+      });
+      drawer.appendChild(bar);
+    }
+
+    if (res.decision_trace && res.decision_trace.length) {
+      drawer.appendChild(el("div", "card-desc mono", "Trace: " + res.decision_trace.join(" -> ")));
+    }
   }
 
   function delveNode(nodeId, depth) {
@@ -959,10 +1013,43 @@
     callTool("omnibus_resolve_overrides", ws ? { workspace: ws } : {}).then(renderOverrides);
   }
 
+  function triggerAsk() {
+    const q = document.getElementById("queryInput").value.trim();
+    if (!q) {
+      triggerSearch();
+      return;
+    }
+    const ws = document.getElementById("workspaceInput").value.trim();
+    const args = { question: q, limit: 12 };
+    if (ws) args.workspace = ws;
+    callTool("omnibus_ask", args).then(function (r) {
+      if (r && r.ok !== false) {
+        renderAskAnswer(r);
+        renderGraph(r.matched_nodes || []);
+      }
+    });
+  }
+
   function triggerSearch() {
     const q = document.getElementById("queryInput").value.trim();
+    const askDrawer = document.getElementById("askDrawer");
+    if (askDrawer && !q) askDrawer.classList.remove("active");
     callTool("omnibus_query", { query: q, limit: 20 }).then(function (r) {
-      if (r && r.ok !== false) renderGraph(r.matched_nodes || r.matches || []);
+      if (r && r.ok !== false) {
+        if (r.interpretation && q) {
+          renderAskAnswer({
+            answer: r.interpretation.answer,
+            intent: r.interpretation.intent,
+            confidence: r.interpretation.confidence,
+            entropy_bits: r.interpretation.entropy_bits,
+            escalate_to_system2: r.interpretation.escalate_to_system2,
+            decision_trace: r.interpretation.decision_trace,
+            matched_observations: r.matched_observations || [],
+            neighbors: [],
+          });
+        }
+        renderGraph(r.matched_nodes || r.matches || []);
+      }
     });
   }
 
@@ -993,10 +1080,11 @@
     });
   });
   document.getElementById("resolveBtn").addEventListener("click", triggerResolve);
+  document.getElementById("askBtn").addEventListener("click", triggerAsk);
   document.getElementById("searchBtn").addEventListener("click", triggerSearch);
   document.getElementById("browseBtn").addEventListener("click", triggerBrowse);
   bindEnterKey("workspaceInput", triggerResolve);
-  bindEnterKey("queryInput", triggerSearch);
+  bindEnterKey("queryInput", triggerAsk);
   bindEnterKey("vaultInput", triggerBrowse);
   document.getElementById("addGitSrcBtn").addEventListener("click", function () {
     const sid = document.getElementById("srcIdInput").value.trim();
@@ -1025,8 +1113,10 @@
   });
   document.addEventListener("keydown", function (event) {
     if (event.key === "Escape") {
+      const askDrawer = document.getElementById("askDrawer");
       const relDrawer = document.getElementById("relDrawer");
       const notePreview = document.getElementById("notePreview");
+      if (askDrawer) askDrawer.classList.remove("active");
       if (relDrawer) relDrawer.classList.remove("active");
       if (notePreview) notePreview.classList.remove("active");
     }

@@ -17,6 +17,7 @@ from omnibus_engine.harvesters.vault_browser import discover_obsidian_vaults, re
 from omnibus_engine.kg.backstage_export import dump_backstage_yaml, export_backstage_entities
 from omnibus_engine.kg.curator import (
     add_curated_edge,
+    ask_unified_knowledge,
     curator_status,
     merge_obsidian_harvest,
     query_unified_knowledge,
@@ -48,6 +49,16 @@ def register_kg_commands(subparsers: Any) -> None:
     p_q.add_argument("--limit", type=int, default=25)
     p_q.add_argument("--opscryer-url", default=None, help="Optional OpsCryer base URL for deep links.")
     p_q.set_defaults(handler=_cmd_kg_query)
+
+    p_ask = kg_sub.add_parser(
+        "ask",
+        help="Ask a natural-language question using the calibrated System-1 Decision Tree (0 LLM tokens).",
+    )
+    p_ask.add_argument("question", help="Natural-language operational or architecture question.")
+    p_ask.add_argument("--limit", type=int, default=8)
+    p_ask.add_argument("--workspace", default=None, help="Optional repo path for live .ai/skills override resolution.")
+    p_ask.add_argument("--opscryer-url", default=None, help="Optional OpsCryer base URL for deep links.")
+    p_ask.set_defaults(handler=_cmd_kg_ask)
 
     p_rel = kg_sub.add_parser(
         "relations",
@@ -151,6 +162,26 @@ def _cmd_kg_status(_args: argparse.Namespace) -> int:
 
 def _cmd_kg_query(args: argparse.Namespace) -> int:
     return _emit(query_unified_knowledge(args.query, limit=args.limit, opscryer_base_url=args.opscryer_url))
+
+
+def _cmd_kg_ask(args: argparse.Namespace) -> int:
+    from omnibus_engine.mcp.server import resolve_tier_overrides
+
+    overrides_summary: dict[str, Any] | None = None
+    q_low = str(args.question or "").lower()
+    if args.workspace or any(kw in q_low for kw in ("override", "precedence", "locked", "skill", "policy", "floor")):
+        try:
+            overrides_summary = resolve_tier_overrides(workspace=args.workspace)
+        except Exception:
+            overrides_summary = None
+    return _emit(
+        ask_unified_knowledge(
+            args.question,
+            limit=args.limit,
+            opscryer_base_url=args.opscryer_url,
+            overrides_summary=overrides_summary,
+        )
+    )
 
 
 def _cmd_kg_relations(args: argparse.Namespace) -> int:

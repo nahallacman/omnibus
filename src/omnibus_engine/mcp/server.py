@@ -20,6 +20,12 @@ from omnibus_engine.kg.curator import (
     record_jev_observation, traverse_relations, upsert_curated_node,
 )
 from omnibus_engine.mcp.app_ui import APP_MIME_TYPE, APP_RESOURCE_URI, load_app_html
+from omnibus_engine.mcp.ask_tools import (
+    ASK_TOOL_DEFINITION,
+    format_ask_markdown,
+    format_query_markdown,
+    handle_omnibus_ask,
+)
 from omnibus_engine.mcp.framing import (
     MAX_MCP_HEADER_LINE_BYTES,
     MAX_MCP_HEADERS,
@@ -76,13 +82,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "omnibus_query", "title": "Query Knowledge Graph",
-        "description": "Run a bounded search across company, group, and personal Omnibus Knowledge Graphs.",
+        "description": "Run a bounded keyword or natural-language search across company, group, and personal Omnibus Knowledge Graphs using System-1 ranked matching.",
         "inputSchema": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "Search keywords."},
+            "query": {"type": "string", "description": "Search keywords or natural-language question."},
             "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
             "opscryer_url": {"type": "string", "description": "Optional OpsCryer cockpit URL for deep links."},
         }},
     },
+    ASK_TOOL_DEFINITION,
     {
         "name": "omnibus_relations", "title": "Delve Into KG Relations",
         "description": (
@@ -325,18 +332,10 @@ def _format_cli_markdown(tool_name: str, payload: dict[str, Any]) -> str:
         return "\n".join(lines)
     if tool_name == "omnibus_sources":
         return format_sources_markdown(payload)
+    if tool_name == "omnibus_ask":
+        return format_ask_markdown(payload)
     if tool_name == "omnibus_query":
-        matches = payload.get("matched_nodes") or payload.get("matches") or []
-        lines = [f"Found {len(matches)} match(es) for `{payload.get('query', '')}`:"]
-        for m in matches[:10]:
-            links: list[str] = []
-            if m.get("primary_url"):
-                links.append(f"[Link]({m['primary_url']})")
-            if m.get("opscryer_url"):
-                links.append(f"[OpsCryer]({m['opscryer_url']})")
-            link_str = f" ({' | '.join(links)})" if links else ""
-            lines.append(f"- `{m.get('id')}` [{m.get('tier', 'personal')}/{m.get('kind', 'node')}]: {m.get('label', '')}{link_str} — {m.get('summary', '')}")
-        return "\n".join(lines)
+        return format_query_markdown(payload)
     if tool_name == "omnibus_relations":
         if not payload.get("found"):
             return f"No KG node matched `{payload.get('query', '')}`. [Search in OpsCryer]({payload.get('opscryer_url', '')})"
@@ -417,6 +416,10 @@ class OmnibusMCPServer:
                 limit = _validate_int_arg(arguments.get("limit"), 8, min_val=1, max_val=50, name="limit")
                 safe_url = _validate_opscryer_url(arguments.get("opscryer_url"))
                 payload = query_unified_knowledge(q, limit=limit, opscryer_base_url=safe_url)
+            elif name == "omnibus_ask":
+                raw_bytes = _estimate_raw_kg_bytes()
+                corpus_bytes = estimate_corpus_bytes()
+                payload = handle_omnibus_ask(arguments, resolve_overrides_fn=resolve_tier_overrides)
             elif name == "omnibus_relations":
                 raw_bytes = _estimate_raw_kg_bytes()
                 corpus_bytes = estimate_corpus_bytes()

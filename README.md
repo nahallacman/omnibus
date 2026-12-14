@@ -55,6 +55,7 @@ flowchart LR
 | :--- | :--- |
 | **Hierarchical Override Precedence** | Compiles `company` (`1`) < `group` (`2`) < `personal` (`3`) < `project .ai/` (`4`) < `project_local .ai/local/` (`5`) deterministically—teams and individuals can override company defaults for their specific area while `non_overridable` security baselines stay pinned. |
 | **Bell-LaPadula MLS Lattice & Storage Isolation** | Enforces `(rank 0-50, compartments)` dominance across nodes and skills (`src/omnibus_engine/security/mls_lattice.py`). Central sync filters slices server-side, stores ranks `< 40` in AES-256-GCM HKDF envelopes (`cryptography`), and streams ranks `>= 40` in memory only. |
+| **System-1 Decision Tree Natural-Language Q&A** | Dynamically compiles a calibrated System-1 Decision Tree (`src/omnibus_engine/kg/system1_nl.py`) directly from your harvested sources, routing natural-language questions (`omnibus_ask`, `omnibus kg ask`, and `omnibus_query`) across blast radius, incident triage, runbooks, ownership, and governance overrides with logistic-sigmoid confidence + Shannon entropy `H(p)` at **`0` LLM tokens**, fail-closed System-2 escalation hints, a pluggable `register_predicate_scorer` hook, and automatic optional `meshworks` triage enrichment. |
 | **Extensible Multi-Source Harvesters & Vault Browser** | Unifies **4-layer Git repos** (`company` < `group` < `personal` < `project .ai/`), **Obsidian vaults** (`omnibus kg vaults`, `omnibus_browse_vault`), Markdown docs/ADRs, and ready-to-enable **Kubernetes / GitLab / Backstage** connectors behind one `HarvesterPlugin` contract + Python `omnibus.harvesters` entry points (`omnibus sources add\|sync`), tracking exact raw-corpus bytes indexed so `omnibus_metrics` proves >98% lookup token savings. |
 | **Zero-Lock-In Multi-Host Integration** | Core capabilities run standalone (with **Meshworks optional but recommended** via `pip install "omnibus-engine[meshworks]"`) over **open stdio MCP**, **SEP-1865 MCP App UI**, and **auto-detecting stdlib hooks** (`omnibus-hook --format auto\|generic\|claude-code\|cursor\|antigravity`). Thin adapters wire **VS Code, Cursor, Claude Code, Codex CLI, Antigravity (CLI & GUI), or standalone shells** in one command (`omnibus integrate <host>`). |
 | **Multi-Replica Ready & Air-Gap Verified** | Pluggable `SQLiteStore` (WAL) and `PostgresStore` (advisory locks), pluggable `K8s TokenReview` + `OIDC JWKS` + constant-time bearer auth, Backstage `v1alpha1` YAML export, and sub-second air-gapped unit tests (`meshworks.airgap.enforce_airgap_socket_trap()`). |
@@ -93,8 +94,9 @@ omnibus sources add --id work-4layer --type git_layers \
 omnibus sources add --id my-vault --type obsidian_vault --path examples/sample-vault
 omnibus sources sync
 
-# Query, traverse 2-hop relations, generate OpsCryer deep links, and validate all tiers
+# System-1 natural-language Ask, bounded queries, 2-hop relations, OpsCryer deep links, and tier validation
 omnibus kg status
+omnibus kg ask "How do we rotate TLS certs for payments?"
 omnibus kg query "payments-api" --limit 8
 omnibus kg relations "Payments Service" --depth 2 --open
 omnibus kg link "Payments Service" --view local_links --depth 2 --open

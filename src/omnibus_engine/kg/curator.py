@@ -10,6 +10,11 @@ from typing import Any
 
 from omnibus_engine.kg.graph import compute_graph_revision
 from omnibus_engine.kg.opscryer_view import build_opscryer_deep_link
+from omnibus_engine.kg.system1_nl import (
+    DEFAULT_MIN_CONFIDENCE,
+    PredicateScorer,
+    interpret_natural_language_query,
+)
 from omnibus_engine.platform.tier_storage import (
     assert_external_kg_write_target,
     resolve_tier_kg_file,
@@ -251,16 +256,13 @@ def record_jev_observation(
     return {"observation_id": entry["id"], **receipt}
 
 
-def query_unified_knowledge(
-    query: str = "",
+def _load_merged_tiers(
     *,
     tiers: tuple[str, ...] = VALID_TIERS,
     tier_paths: dict[str, Path] | None = None,
     home: Path | None = None,
-    limit: int = 25,
-    opscryer_base_url: str | None = None,
-) -> dict[str, Any]:
-    """Query merged nodes, edges, and observations across company -> group -> personal."""
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load and merge nodes, edges, and observations across company -> group -> personal."""
     merged_nodes: dict[str, dict[str, Any]] = {}
     all_edges: list[dict[str, Any]] = []
     all_observations: list[dict[str, Any]] = []
@@ -275,53 +277,109 @@ def query_unified_knowledge(
                 merged_nodes[str(node["id"])] = existing
         all_edges.extend(e for e in doc.get("edges", []) if isinstance(e, dict))
         all_observations.extend(o for o in doc.get("observations", []) if isinstance(o, dict))
+    return merged_nodes, all_edges, all_observations
 
-    tokens = [tok for tok in query.lower().split() if tok]
-    matched_nodes: list[dict[str, Any]] = []
-    for node in merged_nodes.values():
-        haystack = " ".join(
-            [
-                str(node.get("id", "")),
-                str(node.get("label", "")),
-                str(node.get("name", "")),
-                str(node.get("kind", "")),
-                str(node.get("summary", "")),
-                " ".join(str(t) for t in node.get("tags", [])),
-            ]
-        ).lower()
-        if not tokens or all(tok in haystack for tok in tokens):
-            matched_nodes.append(node)
 
-    # Rank concrete notes/services ahead of structural folder containers for sharper bounded queries.
-    matched_nodes.sort(key=lambda item: (1 if str(item.get("kind", "")).lower() == "folder" else 0, str(item.get("id", ""))))
-    top_nodes: list[dict[str, Any]] = []
-    for item in matched_nodes[:limit]:
-        enriched = dict(item)
-        enriched["opscryer_url"] = build_opscryer_deep_link(
-            str(item["id"]),
-            base_url=opscryer_base_url,
-            view="local_links",
-            depth=2,
-            home=home,
+def ask_unified_knowledge(
+    question: str,
+    *,
+    tiers: tuple[str, ...] = VALID_TIERS,
+    tier_paths: dict[str, Path] | None = None,
+    home: Path | None = None,
+    limit: int = 8,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    opscryer_base_url: str | None = None,
+    overrides_summary: dict[str, Any] | None = None,
+    predicate_scorer: PredicateScorer | None = None,
+) -> dict[str, Any]:
+    """Answer a natural-language question deterministically across company -> group -> personal."""
+    merged_nodes, all_edges, all_observations = _load_merged_tiers(tiers=tiers, tier_paths=tier_paths, home=home)
+    graph = {
+        "nodes": list(merged_nodes.values()),
+        "edges": all_edges,
+        "observations": all_observations,
+    }
+    res = interpret_natural_language_query(
+        question,
+        graph,
+        limit=limit,
+        min_confidence=min_confidence,
+        opscryer_base_url=opscryer_base_url,
+        home=home,
+        overrides_summary=overrides_summary,
+        predicate_scorer=predicate_scorer,
+    )
+    res["graph_revision"] = compute_graph_revision(merged_nodes.values(), all_edges)
+    res["total_nodes"] = len(merged_nodes)
+    return res
+
+
+def query_unified_knowledge(
+    query: str = "",
+    *,
+    tiers: tuple[str, ...] = VALID_TIERS,
+    tier_paths: dict[str, Path] | None = None,
+    home: Path | None = None,
+    limit: int = 25,
+    opscryer_base_url: str | None = None,
+) -> dict[str, Any]:
+    """Query merged nodes, edges, and observations with System-1 NL ranking and exact-match priority."""
+    merged_nodes, all_edges, all_observations = _load_merged_tiers(tiers=tiers, tier_paths=tier_paths, home=home)
+    clean_q = str(query or "").strip()
+
+    if not clean_q:
+        # Rank concrete notes/services ahead of structural folder containers for sharper bounded queries.
+        ordered = sorted(
+            merged_nodes.values(),
+            key=lambda item: (1 if str(item.get("kind", "")).lower() == "folder" else 0, str(item.get("id", ""))),
         )
-        top_nodes.append(enriched)
-    matched_ids = {str(n["id"]) for n in top_nodes}
-    matched_edges = [
-        e for e in all_edges
-        if not tokens or str(e.get("source") or e.get("from")) in matched_ids or str(e.get("target") or e.get("to")) in matched_ids
-    ]
-    matched_obs = [
-        o for o in all_observations
-        if not tokens or all(tok in f"{o.get('subject_id', '')} {o.get('symptom', '')} {o.get('resolution', '')}".lower() for tok in tokens)
-    ]
+        top_nodes: list[dict[str, Any]] = []
+        for item in ordered[:limit]:
+            enriched = dict(item)
+            enriched["opscryer_url"] = build_opscryer_deep_link(
+                str(item["id"]),
+                base_url=opscryer_base_url,
+                view="local_links",
+                depth=2,
+                home=home,
+            )
+            top_nodes.append(enriched)
+        return {
+            "query": query,
+            "graph_revision": compute_graph_revision(merged_nodes.values(), all_edges),
+            "total_nodes": len(merged_nodes),
+            "matched_nodes": top_nodes,
+            "matched_edges": all_edges[: limit * 2],
+            "matched_observations": all_observations[:limit],
+        }
 
+    interpreted = interpret_natural_language_query(
+        clean_q,
+        {"nodes": list(merged_nodes.values()), "edges": all_edges, "observations": all_observations},
+        limit=limit,
+        opscryer_base_url=opscryer_base_url,
+        home=home,
+    )
     return {
         "query": query,
         "graph_revision": compute_graph_revision(merged_nodes.values(), all_edges),
         "total_nodes": len(merged_nodes),
-        "matched_nodes": top_nodes,
-        "matched_edges": matched_edges[: limit * 2],
-        "matched_observations": matched_obs[:limit],
+        "matched_nodes": interpreted["matched_nodes"],
+        "matched_edges": interpreted["matched_edges"][: limit * 2],
+        "matched_observations": interpreted["matched_observations"][:limit],
+        "interpretation": {
+            "engine": interpreted["engine"],
+            "tree_digest": interpreted["tree_digest"],
+            "intent": interpreted["intent"],
+            "confidence": interpreted["confidence"],
+            "entropy_bits": interpreted["entropy_bits"],
+            "escalate_to_system2": interpreted["escalate_to_system2"],
+            "escalation_reason": interpreted["escalation_reason"],
+            "tokens": interpreted["tokens"],
+            "answer": interpreted["answer"],
+            "decision_trace": interpreted["decision_trace"],
+            "meshworks_enriched": interpreted["meshworks_enriched"],
+        },
     }
 
 

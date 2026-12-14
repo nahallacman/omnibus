@@ -120,10 +120,18 @@ omnibus kg add-node \
 
 ---
 
-## Backstage "Ask Omnibus" API (`GET/POST /api/v1/ask`)
+## System-1 Decision Tree Natural-Language Ask (`omnibus_ask`, `omnibus kg ask`, & `/api/v1/ask`)
 
-When running the optional ASGI server (`pip install "omnibus-engine[server]"`), Omnibus exposes a deterministic, zero-AI, MLS-filtered Q&A API:
+Omnibus dynamically compiles an acyclic **System-1 Decision Tree** (`src/omnibus_engine/kg/system1_nl.py`) directly from whatever sources you have harvested—with **zero hardcoded services** and **`0` LLM tokens** by default:
 
-- `GET /api/v1/harvesters` — Active registered plugin types and status.
-- `GET /api/v1/ask?q=<question>&limit=6&live=0` — Query the merged Knowledge Graph, live telemetry, and curated deep-links.
-- `POST /api/v1/ask` — Read-only JSON query body `{"question": "...", "limit": 6, "live": false}`.
+- **Typed Intent Predicates with Calibrated Confidence & Entropy:** Classifies `blast_radius`, `incident_triage`, `runbook_how_to`, `ownership_lookup`, `governance_override`, and `topology_lookup` using logistic-sigmoid probabilities and Bernoulli Shannon entropy `H(p)`, emitting `escalate_to_system2: true` when no graph match exists or confidence drops below threshold.
+- **MCP & CLI Entry Points:**
+  - MCP tool: `omnibus_ask(question="What breaks if payments-api restarts?", limit=6)` (plus upgraded natural-language `omnibus_query`).
+  - CLI command: `omnibus kg ask "How do we rotate TLS certs for payments?"`
+- **Optional Upgrades:**
+  - Automatically enriches parameters and incident triage playbooks when optional `meshworks` is installed (`pip install "omnibus-engine[meshworks]"`), while running 100% standalone without it.
+  - Pluggable System-1 scorer hook (`register_predicate_scorer(fn)`) allows teams to attach an optional local or enterprise small classifier only for ambiguous high-entropy queries (`H(p) >= 0.85`).
+- **Backstage / ASGI HTTP API (`pip install "omnibus-engine[server]"`):**
+  - `GET /api/v1/harvesters` — Active registered plugin types and status.
+  - `GET /api/v1/ask?q=<question>&limit=6&live=0` — Query the merged Knowledge Graph, live telemetry, and curated deep-links.
+  - `POST /api/v1/ask` — Read-only JSON query body `{"question": "...", "limit": 6, "live": false}`.

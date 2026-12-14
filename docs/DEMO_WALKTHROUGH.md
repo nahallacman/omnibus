@@ -26,7 +26,8 @@ What it executes automatically inside an isolated temporary `OMNIBUS_HOME`:
    - Lists ready-to-enable Phase 2 connectors (`kubernetes_live`, `gitlab_direct`, `backstage_gitlab`, `prometheus_metrics`, `harbor_registry`) and the `omnibus.harvesters` Python entry-point extension hook.
    - Excludes `.obsidian/` and `Private/` automatically (`PRIVATE_CANARY_EXCLUDED` returns **`0` hits**) and redacts `glpat-DEMO00001234` inside [`Security/Redaction_Proof.md`](../examples/sample-vault/Security/Redaction_Proof.md) to `[REDACTED_TOKEN]`.
 4. **Boundary linting (`validate_all_tiers()`):** Verifies Bell-LaPadula no-write-down provenance, Vault-ref hygiene, and zero credential leaks across all tiers.
-5. **2-hop neighborhood traversal (`traverse_relations("Payments Service", depth=2)`):** Resolves 1-hop (`TLS Rotation`, `Precedence Policy`, `Home`) and 2-hop (`MLS Clearance Example`, `Redaction Proof`) neighbors and generates a ready-to-open OpsCryer deep link.
+5. **System-1 Natural-Language Q&A (`omnibus_ask` MCP, `0` LLM tokens):** Routes 4 real natural-language operational questions (*runbook how-to*, *2-hop blast radius*, *503 incident triage matching recorded operational observations*, and *skill override/lock governance*) with calibrated confidence + Shannon entropy `H(p)`, and proves fail-closed `escalate_to_system2: true` on an out-of-scope question.
+6. **2-hop neighborhood traversal (`traverse_relations("Payments Service", depth=2)`):** Resolves 1-hop (`TLS Rotation`, `Precedence Policy`, `Home`) and 2-hop (`MLS Clearance Example`, `Redaction Proof`) neighbors and generates a ready-to-open OpsCryer deep link.
 
 ---
 
@@ -50,7 +51,8 @@ omnibus kg harvest-obsidian --vault examples/sample-vault
 # 5. Validate boundary hygiene across company, group, and personal tiers
 omnibus kg validate
 
-# 6. Run bounded queries and verify Private/ exclusion + secret redaction
+# 6. Run System-1 natural-language questions and bounded queries
+omnibus kg ask "How do we rotate TLS certs for payments?"
 omnibus kg query "Payments Service" --limit 5
 omnibus kg query "PRIVATE_CANARY_EXCLUDED"        # 0 matches (Private/ excluded)
 omnibus kg query "Redaction Proof" --limit 3      # Summary contains [REDACTED_TOKEN]
@@ -79,7 +81,7 @@ Once connected, open the **Omnibus Inspector** (`omnibus_open_inspector`) in any
 
 - **Precedence & Overrides tab:** Inspect winning tier overrides (`company < group < personal < project .ai/ < project_local`) alongside pinned `non_overridable` security locks.
 - **Sources tab:** Register and sync extensible multi-source harvesters (`git_layers`, `obsidian_vault`, `git_repo`, `markdown_docs`, plus ready-to-enable `kubernetes_live` and `gitlab_direct` connectors) and inspect raw indexed corpus bytes/tokens.
-- **Knowledge Graph tab:** Search across all tiers, expand 2-hop inbound/outbound relations inline (`omnibus_relations`), open clickable company source/control-plane links, and jump straight to OpsCryer.
+- **Knowledge Graph tab:** Ask natural-language questions via **Ask (System-1)** (`omnibus_ask`, showing intent, calibrated confidence/entropy, matched observations, neighbor pills, and decision trace) or search across all tiers, expand 2-hop inbound/outbound relations inline (`omnibus_relations`), open clickable company source/control-plane links, and jump straight to OpsCryer.
 - **Obsidian Vault tab (Interactive Vault Browser):** Powered by `omnibus_browse_vault`, auto-discovers your local vaults as one-click chips, lets you browse folders and inspect secret-redacted `.md` note previews read-only (excluding `.obsidian`, `.trash`, `Private`, and binary/key files), and triggers one-click **Harvest Vault** directly into your personal tier.
 - **Empirical Proof tab:** Displays live measured telemetry from `omnibus_metrics`.
 
