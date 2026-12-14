@@ -18,6 +18,7 @@ Do **not** open raw `knowledge-graph.json` or `curated-graph.json` files directl
    - `omnibus_sources(action="sync")` — deterministic Zero-AI harvest into external tiers with exact raw-corpus byte tracking.
 2. **System-1 Natural-Language Q&A & Bounded Lookups (`omnibus_ask`, `omnibus_query`, `omnibus_relations`, `omnibus_resolve_overrides`):**
    - `omnibus_ask(question="What breaks if payments-api restarts?", limit=6)` — calibrated System-1 Decision Tree natural-language interpretation (`0` LLM tokens, intent classification, confidence/entropy, observations, 1-2 hop neighbors, and explicit System-2 escalation hints).
+   - `omnibus_route_local(request="check git status")` — air-gapped 3-stage local action router (Stage-0 Jev zero-LLM -> Stage-1 loopback Ollama/llama-server -> Stage-2 fail-closed escalation) for safe parameterized git/CI checks without cloud LLM spend.
    - `omnibus_query(query="payments-api", limit=8)` — returns a compact bounded slice across all connected sources + clickable links (supports both keywords and natural-language queries).
    - `omnibus_relations(node="payments-api", depth=2)` — traverses multi-hop dependencies across repos, docs, and notes.
    - `omnibus_resolve_overrides(workspace="...")` — compiles 5-tier precedence and shows pinned `non_overridable` security locks.
@@ -42,6 +43,7 @@ omnibus sources sync
 
 # System-1 natural-language Q&A, bounded queries, 2-hop relations, clickable deep-links, and token-savings proof
 omnibus kg ask "How do we rotate TLS certs for payments?"
+omnibus route "check git status" --repo .
 omnibus kg query "payments-api" --limit 8
 omnibus kg relations "payments-api" --depth 2
 omnibus kg add-node --tier personal --id svc:payments --label "Payments API" \

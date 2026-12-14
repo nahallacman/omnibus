@@ -20,12 +20,7 @@ from omnibus_engine.kg.curator import (
     record_jev_observation, traverse_relations, upsert_curated_node,
 )
 from omnibus_engine.mcp.app_ui import APP_MIME_TYPE, APP_RESOURCE_URI, load_app_html
-from omnibus_engine.mcp.ask_tools import (
-    ASK_TOOL_DEFINITION,
-    format_ask_markdown,
-    format_query_markdown,
-    handle_omnibus_ask,
-)
+from omnibus_engine.mcp.ask_tools import ASK_TOOL_DEFINITION, format_ask_markdown, format_query_markdown, handle_omnibus_ask
 from omnibus_engine.mcp.framing import (
     MAX_MCP_HEADER_LINE_BYTES,
     MAX_MCP_HEADERS,
@@ -38,11 +33,8 @@ from omnibus_engine.mcp.framing import (
     _write_message,
 )
 from omnibus_engine.mcp.metrics import MetricsLedger, resolve_metrics_path
-from omnibus_engine.mcp.queue_tools import (
-    QUEUE_TOOL_DEFINITION,
-    format_queue_markdown,
-    handle_omnibus_queue,
-)
+from omnibus_engine.mcp.queue_tools import QUEUE_TOOL_DEFINITION, format_queue_markdown, handle_omnibus_queue
+from omnibus_engine.mcp.route_tools import ROUTE_TOOL_DEFINITION, format_route_markdown, handle_omnibus_route_local
 from omnibus_engine.mcp.source_tools import (
     SOURCES_TOOL_DEFINITION,
     build_curated_node_payload,
@@ -178,6 +170,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     SOURCES_TOOL_DEFINITION,
     QUEUE_TOOL_DEFINITION,
+    ROUTE_TOOL_DEFINITION,
     {
         "name": "omnibus_metrics", "title": "Empirical Proof Scorecard",
         "description": (
@@ -372,6 +365,8 @@ def _format_cli_markdown(tool_name: str, payload: dict[str, Any]) -> str:
             f"**Folders:** {payload.get('total_directories', 0)} | "
             f"**Markdown Notes:** {payload.get('total_markdown_files', 0)}"
         )
+    if tool_name == "omnibus_route_local":
+        return format_route_markdown(payload)
     return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
 
 
@@ -542,6 +537,9 @@ class OmnibusMCPServer:
                 payload = handle_omnibus_sources(arguments, data_dir=self.data_dir)
             elif name == "omnibus_queue":
                 payload = handle_omnibus_queue(arguments)
+            elif name == "omnibus_route_local":
+                payload = handle_omnibus_route_local(arguments)
+                raw_bytes = int(payload.get("estimated_cloud_tokens_saved", 0) or 0) * 4
             elif name == "omnibus_metrics":
                 payload = self.ledger.summarize()
             else:
