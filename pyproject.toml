@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omnibus-engine"
+version = "2.0.0"
+description = "Omnibus — Governed multi-tier Knowledge Graph, hierarchical skill override plane, Bell-LaPadula MLS lattice, and local Obsidian vault harvester."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+authors = [{name = "Omnibus Authors and Contributors"}]
+keywords = [
+    "knowledge-graph",
+    "ai-agents",
+    "mls-security",
+    "bell-lapadula",
+    "obsidian",
+    "mcp",
+    "model-context-protocol",
+    "platform-engineering",
+    "gitops",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
+dependencies = [
+    "meshworks>=2.0,<3.0",
+    "cryptography>=42",
+    "PyJWT[crypto]>=2.13.0,<3",
+    "pyyaml>=6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/nahallacman/omnibus"
+Repository = "https://github.com/nahallacman/omnibus"
+Issues = "https://github.com/nahallacman/omnibus/issues"
+Changelog = "https://github.com/nahallacman/omnibus/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+server = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.32,<1",
+    "pydantic>=2.9,<3",
+]
+postgres = [
+    "psycopg[binary]>=3.2,<4",
+]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+omnibus = "omnibus_engine.cli.main:main"
+omnibus-mcp = "omnibus_engine.mcp.server:main"
+omnibus-hook = "omnibus_engine.mcp.hooks:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["omnibus_engine*"]
+
+[tool.setuptools.package-data]
+"omnibus_engine.mcp" = ["assets/*.html"]

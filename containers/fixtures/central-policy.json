@@ -1,0 +1,38 @@
+{
+  "oidc": {
+    "issuer": "http://idp:9000",
+    "audience": "omnibus-central",
+    "client_id": "omnibus-central",
+    "allow_insecure_http": true
+  },
+  "groups_claim": "groups",
+  "default_label": {
+    "rank": 0,
+    "compartments": []
+  },
+  "group_mappings": {
+    "all-staff": {
+      "rank": 10,
+      "compartments": []
+    },
+    "team-alpha": {
+      "rank": 30,
+      "compartments": ["alpha"]
+    },
+    "alpha-enclave": {
+      "rank": 40,
+      "compartments": ["alpha"]
+    },
+    "team-beta": {
+      "rank": 20,
+      "compartments": ["beta"]
+    }
+  },
+  "unlabeled_node_label": {
+    "rank": 10,
+    "compartments": []
+  },
+  "stream_only_min_rank": 40,
+  "lease_ttl_seconds": 300,
+  "writer_groups": ["kg-writers"]
+}

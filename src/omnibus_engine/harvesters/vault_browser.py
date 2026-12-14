@@ -1,0 +1,312 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Sandboxed Obsidian vault auto-discovery, folder browser, and redacted Markdown note preview."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from omnibus_engine.harvesters.obsidian import (
+    DEFAULT_OBSIDIAN_EXCLUDE_DIRS,
+    _parse_markdown_note,
+    _redact_secrets,
+    _slugify,
+    _slugify_rel,
+)
+from omnibus_engine.kg.opscryer_view import build_opscryer_deep_link
+from omnibus_engine.platform.keystore import omnibus_home
+from omnibus_engine.store.factory import read_json_safe, write_json_atomic
+
+_MAX_COUNT_SCAN = 500
+_MAX_PREVIEW_CHARS = 1500
+_EXCLUDED_LOWER = frozenset(d.lower() for d in DEFAULT_OBSIDIAN_EXCLUDE_DIRS)
+
+
+def _candidate_obsidian_registry_files(user_home: Path) -> list[Path]:
+    """Return cross-platform Obsidian Desktop registry JSON paths without OS branching."""
+    candidates: list[Path] = []
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidates.append(Path(appdata) / "obsidian" / "obsidian.json")
+    candidates.append(user_home / "Library" / "Application Support" / "obsidian" / "obsidian.json")
+    candidates.append(user_home / ".config" / "obsidian" / "obsidian.json")
+    return candidates
+
+
+def _count_markdown_capped(root: Path, cap: int = _MAX_COUNT_SCAN) -> int:
+    count = 0
+    stack = [root]
+    while stack and count < cap:
+        cur = stack.pop()
+        try:
+            entries = list(cur.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if entry.name.lower() not in _EXCLUDED_LOWER and not entry.name.startswith("."):
+                    stack.append(entry)
+            elif entry.is_file() and entry.suffix.lower() == ".md":
+                count += 1
+                if count >= cap:
+                    break
+    return count
+
+
+def remember_obsidian_vault(vault_path: Path | str, *, home: Path | None = None) -> list[str]:
+    """Persist a harvested vault path into ~/.omnibus/config.json so UI pickers open it automatically."""
+    resolved = str(Path(vault_path).resolve())
+    eff_home = Path(home) if home is not None else omnibus_home()
+    cfg_path = eff_home / "config.json"
+    cfg = read_json_safe(cfg_path, {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    existing = [str(p).strip() for p in cfg.get("obsidian_vaults", []) if str(p).strip()]
+    updated = [resolved] + [p for p in existing if p.lower() != resolved.lower()]
+    cfg["obsidian_vaults"] = updated[:12]
+    cfg["last_obsidian_vault"] = resolved
+    write_json_atomic(cfg_path, cfg)
+    return cfg["obsidian_vaults"]
+
+
+def discover_obsidian_vaults(
+    *,
+    home: Path | None = None,
+    user_home: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Auto-discover local Obsidian vaults from Omnibus config, Obsidian Desktop, and common folders."""
+    eff_home = Path(home) if home is not None else omnibus_home()
+    u_home = (Path(user_home) if user_home is not None else Path.home()).resolve()
+    cfg = read_json_safe(eff_home / "config.json", {})
+    last_used = str(cfg.get("last_obsidian_vault") or "").strip().lower() if isinstance(cfg, dict) else ""
+
+    found: dict[str, dict[str, Any]] = {}
+
+    def _register(raw_path: str | Path, source: str) -> None:
+        try:
+            resolved = Path(raw_path).resolve(strict=True)
+        except OSError:
+            return
+        if not resolved.is_dir():
+            return
+        key = str(resolved).lower()
+        if key in found:
+            return
+        found[key] = {
+            "name": resolved.name,
+            "path": str(resolved),
+            "source": source,
+            "has_obsidian_dir": (resolved / ".obsidian").is_dir(),
+            "is_last_used": key == last_used,
+            "md_count": _count_markdown_capped(resolved),
+        }
+
+    if isinstance(cfg, dict):
+        if cfg.get("last_obsidian_vault"):
+            _register(str(cfg["last_obsidian_vault"]), "omnibus_config")
+        for vp in cfg.get("obsidian_vaults", []) or []:
+            if str(vp).strip():
+                _register(str(vp), "omnibus_config")
+
+    for reg_file in _candidate_obsidian_registry_files(u_home):
+        if not reg_file.is_file():
+            continue
+        try:
+            parsed = json.loads(reg_file.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        vaults_map = parsed.get("vaults") if isinstance(parsed, dict) else None
+        if isinstance(vaults_map, dict):
+            for info in vaults_map.values():
+                if isinstance(info, dict) and info.get("path"):
+                    _register(str(info["path"]), "obsidian_app")
+
+    for base_name in ("Documents", "Obsidian", "Vaults", "Notes"):
+        base_dir = u_home / base_name
+        if not base_dir.is_dir():
+            continue
+        if (base_dir / ".obsidian").is_dir():
+            _register(base_dir, "detected")
+        try:
+            for child in sorted(base_dir.iterdir(), key=lambda p: p.name.lower()):
+                if child.is_dir() and not child.is_symlink() and (child / ".obsidian").is_dir():
+                    _register(child, "detected")
+        except OSError:
+            continue
+
+    vault_list = list(found.values())
+    vault_list.sort(key=lambda item: (0 if item["is_last_used"] else 1, 0 if item["has_obsidian_dir"] else 1, item["name"].lower()))
+    return vault_list
+
+
+def _allowed_roots(*, home: Path | None = None, user_home: Path | None = None) -> list[Path]:
+    u_home = (Path(user_home) if user_home is not None else Path.home()).resolve()
+    roots: list[Path] = [u_home]
+    for v in discover_obsidian_vaults(home=home, user_home=u_home):
+        vp = Path(v["path"])
+        if not any(vp.is_relative_to(r) for r in roots):
+            roots.append(vp)
+    return roots
+
+
+def _resolve_within_allowed_roots(target: Path, roots: list[Path]) -> tuple[Path, Path]:
+    resolved = target.resolve(strict=True)
+    for root in roots:
+        if resolved.is_relative_to(root):
+            return resolved, root
+    raise PermissionError(f"Path '{resolved}' is outside permitted user home and configured Obsidian vaults.")
+
+
+def browse_vault_directory(
+    path: str | Path | None = None,
+    *,
+    home: Path | None = None,
+    user_home: Path | None = None,
+    limit: int = 120,
+) -> dict[str, Any]:
+    """List subdirectories and Markdown (.md) notes inside an allowed user directory or vault."""
+    u_home = (Path(user_home) if user_home is not None else Path.home()).resolve()
+    vaults = discover_obsidian_vaults(home=home, user_home=u_home)
+    roots = _allowed_roots(home=home, user_home=u_home)
+
+    if path is not None and str(path).strip():
+        target = Path(str(path).strip())
+    elif vaults:
+        target = Path(vaults[0]["path"])
+    elif (u_home / "Documents").is_dir():
+        target = u_home / "Documents"
+    else:
+        target = u_home
+
+    resolved, matched_root = _resolve_within_allowed_roots(target, roots)
+    if not resolved.is_dir():
+        raise NotADirectoryError(f"Not a directory: {resolved}")
+
+    dirs: list[dict[str, Any]] = []
+    md_files: list[dict[str, Any]] = []
+    for entry in sorted(resolved.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_symlink():
+            continue
+        if entry.is_dir():
+            if entry.name.startswith("."):
+                continue
+            excluded = entry.name.lower() in _EXCLUDED_LOWER
+            dirs.append({
+                "name": entry.name,
+                "path": str(entry),
+                "has_obsidian_dir": (entry / ".obsidian").is_dir(),
+                "excluded": excluded,
+            })
+        elif entry.is_file() and entry.suffix.lower() == ".md":
+            try:
+                size = entry.stat().st_size
+            except OSError:
+                size = 0
+            md_files.append({
+                "name": entry.name,
+                "stem": entry.stem,
+                "path": str(entry),
+                "size_bytes": size,
+            })
+
+    max_items = max(1, min(300, int(limit or 120)))
+    breadcrumbs: list[dict[str, str]] = []
+    rel_parts = resolved.relative_to(matched_root).parts
+    breadcrumbs.append({"name": matched_root.name or str(matched_root), "path": str(matched_root)})
+    cursor = matched_root
+    for part in rel_parts:
+        cursor = cursor / part
+        breadcrumbs.append({"name": part, "path": str(cursor)})
+
+    parent_path = str(resolved.parent) if resolved != matched_root else None
+    has_obs = (resolved / ".obsidian").is_dir()
+
+    return {
+        "ok": True,
+        "current_path": str(resolved),
+        "parent_path": parent_path,
+        "root_path": str(matched_root),
+        "has_obsidian_dir": has_obs,
+        "is_vault_candidate": has_obs or len(md_files) > 0,
+        "breadcrumbs": breadcrumbs,
+        "directories": dirs[:max_items],
+        "markdown_files": md_files[:max_items],
+        "total_directories": len(dirs),
+        "total_markdown_files": len(md_files),
+        "truncated": len(dirs) > max_items or len(md_files) > max_items,
+        "vaults": vaults,
+    }
+
+
+def preview_vault_markdown(
+    file_path: str | Path,
+    *,
+    vault_root: str | Path | None = None,
+    home: Path | None = None,
+    user_home: Path | None = None,
+) -> dict[str, Any]:
+    """Return a secret-redacted preview and metadata for one Markdown note inside an allowed root."""
+    u_home = (Path(user_home) if user_home is not None else Path.home()).resolve()
+    roots = _allowed_roots(home=home, user_home=u_home)
+    raw_target = Path(str(file_path))
+    if raw_target.is_symlink():
+        raise PermissionError("Refused symlink Markdown preview.")
+    resolved, matched_root = _resolve_within_allowed_roots(raw_target, roots)
+    if not resolved.is_file() or resolved.suffix.lower() != ".md":
+        raise ValueError("Preview supports existing .md Markdown files only.")
+
+    rel_from_root = resolved.relative_to(matched_root)
+    # Refuse previewing notes located inside excluded directories such as Private/ or .trash/.
+    if any(part.lower() in _EXCLUDED_LOWER for part in rel_from_root.parts[:-1]):
+        raise PermissionError("Preview blocked: note resides inside an excluded directory (e.g. Private/).")
+
+    eff_vault: Path | None = None
+    if vault_root is not None and str(vault_root).strip():
+        cand = Path(str(vault_root).strip()).resolve(strict=True)
+        if resolved.is_relative_to(cand):
+            eff_vault = cand
+    if eff_vault is None:
+        for v in discover_obsidian_vaults(home=home, user_home=u_home):
+            vp = Path(v["path"])
+            if resolved.is_relative_to(vp):
+                eff_vault = vp
+                break
+
+    rel_posix = (resolved.relative_to(eff_vault) if eff_vault else rel_from_root).as_posix()
+    parsed = _parse_markdown_note(resolved, rel_posix)
+    raw_text = resolved.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    excerpt = _redact_secrets(raw_text)[:_MAX_PREVIEW_CHARS]
+
+    node_id = ""
+    obsidian_uri = ""
+    opscryer_url = ""
+    if eff_vault is not None:
+        v_slug = _slugify(eff_vault.name, fallback="vault")
+        rel_no_ext = rel_posix[:-3] if rel_posix.lower().endswith(".md") else rel_posix
+        node_id = f"obsidian-note:{v_slug}:{_slugify_rel(rel_no_ext)}"
+        obsidian_uri = f"obsidian://open?vault={quote(eff_vault.name, safe='')}&file={quote(rel_posix, safe='/')}"
+        opscryer_url = build_opscryer_deep_link(node_id, view="local_links", depth=2, home=home)
+
+    return {
+        "ok": True,
+        "path": str(resolved),
+        "file_uri": resolved.as_uri(),
+        "relative_path": rel_posix,
+        "label": parsed["label"],
+        "kind": parsed["kind"],
+        "domain": parsed["domain"],
+        "security_label": parsed["security_label"],
+        "tags": parsed["tags"],
+        "wikilinks": parsed["wikilinks"],
+        "summary": parsed["summary"],
+        "excerpt": excerpt,
+        "truncated": len(raw_text) > _MAX_PREVIEW_CHARS,
+        "node_id": node_id,
+        "obsidian_uri": obsidian_uri,
+        "opscryer_url": opscryer_url,
+    }

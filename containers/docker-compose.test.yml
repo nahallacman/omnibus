@@ -1,0 +1,99 @@
+services:
+  idp:
+    build:
+      context: ..
+      dockerfile: containers/Containerfile
+    command:
+      - python
+      - -m
+      - omnibus_engine.dev_idp
+      - --issuer
+      - http://idp:9000
+      - --users
+      - /workspace/containers/fixtures/users.json
+      - --host
+      - 0.0.0.0
+      - --port
+      - "9000"
+      - --auto-approve
+      - --id-token-ttl
+      - "120"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/healthz', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  omnibus:
+    build:
+      context: ..
+      dockerfile: containers/Containerfile
+    depends_on:
+      idp:
+        condition: service_healthy
+    command:
+      - python
+      - -c
+      - >
+        import os, pathlib, secrets, shutil;
+        d = pathlib.Path('/tmp/central');
+        d.mkdir(parents=True, exist_ok=True);
+        shutil.copyfile('/workspace/containers/fixtures/seed-graph.json', d / 'knowledge-graph.json');
+        os.environ['OMNIBUS_CENTRAL_LEASE_SECRET'] = os.environ.get('OMNIBUS_CENTRAL_LEASE_SECRET') or secrets.token_hex(32);
+        os.execvp('python', ['python', '-m', 'omnibus_engine.cli', 'central', 'serve',
+        '--graph', str(d / 'knowledge-graph.json'),
+        '--policy', '/workspace/containers/fixtures/central-policy.json',
+        '--host', '0.0.0.0', '--port', '8443', '--allow-insecure-http'])
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8443/healthz', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  verifier:
+    build:
+      context: ..
+      dockerfile: containers/Containerfile
+    depends_on:
+      omnibus:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - python scripts/ci_verify.py && python containers/run_e2e_harness.py --central-url http://omnibus:8443
+
+  laptop-alice:
+    profiles: ["interactive"]
+    build:
+      context: ..
+      dockerfile: containers/Containerfile
+    depends_on:
+      omnibus:
+        condition: service_healthy
+    environment:
+      OMNIBUS_HOME: /tmp/omnibus-alice
+      OMNIBUS_CENTRAL_URL: http://omnibus:8443
+      OMNIBUS_CENTRAL_ALLOW_INSECURE_HTTP: "1"
+      OMNIBUS_LOGIN_HINT: alice
+      OMNIBUS_AUTO_LOGIN: "1"
+    stdin_open: true
+    tty: true
+    command: ["bash"]
+
+  laptop-bob:
+    profiles: ["interactive"]
+    build:
+      context: ..
+      dockerfile: containers/Containerfile
+    depends_on:
+      omnibus:
+        condition: service_healthy
+    environment:
+      OMNIBUS_HOME: /tmp/omnibus-bob
+      OMNIBUS_CENTRAL_URL: http://omnibus:8443
+      OMNIBUS_CENTRAL_ALLOW_INSECURE_HTTP: "1"
+      OMNIBUS_LOGIN_HINT: bob
+      OMNIBUS_AUTO_LOGIN: "1"
+    stdin_open: true
+    tty: true
+    command: ["bash"]

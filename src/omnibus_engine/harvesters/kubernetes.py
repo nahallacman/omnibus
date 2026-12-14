@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Kubernetes live topology harvester (services, deployments, and namespace edges)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from omnibus_engine.harvesters.registry import HarvestContext, HarvesterPlugin, HarvestResult
+from omnibus_engine.security.harness_guard import GitAndEgressGuard
+
+
+class KubernetesLiveHarvester(HarvesterPlugin):
+    """Harvests Kubernetes namespaces and workloads using a read-only bearer token."""
+
+    plugin_id = "kubernetes_live"
+    description = "Harvests Kubernetes Deployments and Services via Kubernetes API."
+    requires_auth = True
+
+    def __init__(self, api_server: str = "") -> None:
+        self.api_server = api_server.rstrip("/")
+        self._guard = GitAndEgressGuard()
+
+    def harvest(self, ctx: HarvestContext) -> HarvestResult:
+        api_server = str(ctx.options.get("k8s_api_server") or self.api_server).rstrip("/")
+        token = str(ctx.delegated_tokens.get("kubernetes") or ctx.options.get("k8s_token") or "").strip()
+        namespace = str(ctx.options.get("k8s_namespace") or "default").strip()
+        if not api_server or not token:
+            return HarvestResult(plugin_id=self.plugin_id, status="auth_required")
+
+        url = f"{api_server}/apis/apps/v1/namespaces/{namespace}/deployments"
+        self._guard.validate_outbound_url(url)
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        try:
+            if ctx.http_fetcher is not None:
+                status, raw = ctx.http_fetcher(url, headers)
+                payload: Any = json.loads(raw.decode("utf-8")) if raw else {}
+            else:
+                req = Request(url, headers=headers)
+                with urlopen(req, timeout=10) as resp:  # noqa: S310
+                    status = int(getattr(resp, "status", 200))
+                    payload = json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            status = int(exc.code)
+            payload = {}
+        except URLError as exc:
+            return HarvestResult(plugin_id=self.plugin_id, status="degraded", warnings=[str(exc)])
+
+        if status in {401, 403}:
+            return HarvestResult(plugin_id=self.plugin_id, status="auth_required", nodes=[], edges=[])
+        if status < 200 or status >= 300 or not isinstance(payload, dict):
+            return HarvestResult(plugin_id=self.plugin_id, status="degraded", warnings=[f"K8s HTTP {status}"])
+
+        ns_id = f"k8s-ns:{namespace}"
+        nodes: list[dict[str, Any]] = [{"id": ns_id, "label": namespace, "kind": "system", "tier": "company"}]
+        edges: list[dict[str, Any]] = []
+        for item in payload.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+            st = item.get("status") if isinstance(item.get("status"), dict) else {}
+            name = str(meta.get("name") or "").strip()
+            if not name:
+                continue
+            desired = int(spec.get("replicas", 1))
+            ready = int(st.get("readyReplicas", 0))
+            dep_id = f"k8s-deploy:{namespace}/{name}"
+            nodes.append({
+                "id": dep_id,
+                "label": name,
+                "kind": "service",
+                "tier": "company",
+                "status": "healthy" if ready >= desired and desired > 0 else "degraded",
+                "metadata": {"namespace": namespace, "replicas": desired, "ready_replicas": ready},
+            })
+            edges.append({"source": ns_id, "target": dep_id, "relation": "contains"})
+        return HarvestResult(plugin_id=self.plugin_id, nodes=nodes, edges=edges)

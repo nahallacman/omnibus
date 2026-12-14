@@ -1,0 +1,19 @@
+{
+  "oidc": {
+    "issuer": "https://idp.example.com/realms/acme",
+    "audience": "omnibus-central",
+    "jwks_uri": ""
+  },
+  "groups_claim": "groups",
+  "default_label": {"rank": 0, "compartments": []},
+  "group_mappings": {
+    "all-staff": {"rank": 10, "compartments": []},
+    "team-platform": {"rank": 20, "compartments": ["platform"]},
+    "project-falcon": {"rank": 30, "compartments": ["falcon"]},
+    "falcon-enclave": {"rank": 40, "compartments": ["falcon"]}
+  },
+  "unlabeled_node_label": {"rank": 10, "compartments": []},
+  "stream_only_min_rank": 40,
+  "lease_ttl_seconds": 900,
+  "writer_groups": ["kg-writers"]
+}

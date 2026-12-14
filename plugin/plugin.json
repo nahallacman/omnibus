@@ -1,0 +1,21 @@
+{
+  "name": "omnibus",
+  "displayName": "Omnibus",
+  "version": "2.0.0",
+  "description": "Governed multi-tier Knowledge Graph, hierarchical skill override plane, and local Obsidian vault harvester. Query and curate company, group, and personal graphs in an isolated curator subagent without bloating context windows.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "nahallacman",
+    "url": "https://github.com/nahallacman"
+  },
+  "homepage": "https://github.com/nahallacman/omnibus",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nahallacman/omnibus.git"
+  },
+  "suggestedPrompts": [
+    "Query my Omnibus knowledge graph across company, group, and personal layers",
+    "Harvest my local Obsidian vault into my personal Omnibus knowledge graph",
+    "Add a personal architecture note or validate all Omnibus knowledge graph tiers"
+  ]
+}

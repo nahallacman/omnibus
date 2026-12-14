@@ -1,0 +1,790 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Omnibus Inspector</title>
+<style>
+  :root {
+    --bg: var(--color-background-primary, #0d1117);
+    --bg2: var(--color-background-secondary, #161b22);
+    --bg3: var(--color-background-tertiary, #21262d);
+    --fg: var(--color-text-primary, #e6edf3);
+    --fg2: var(--color-text-secondary, #8b949e);
+    --border: var(--color-border-primary, #30363d);
+    --accent: #2dd4bf;
+    --indigo: #818cf8;
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+    --font: var(--font-sans, system-ui, -apple-system, Segoe UI, sans-serif);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px 14px;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 700; font-size: 14px; display: flex; align-items: baseline; gap: 8px; }
+  .subtitle { color: var(--fg2); font-size: 11px; font-weight: 400; }
+  .tabs { display: flex; gap: 4px; margin-bottom: 10px; border-bottom: 1px solid var(--border); padding-bottom: 8px; flex-wrap: wrap; }
+  .tab {
+    background: transparent;
+    color: var(--fg2);
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 5px 10px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .tab:hover { color: var(--fg); background: var(--bg2); }
+  .tab.active { background: var(--bg2); color: var(--fg); border-color: var(--border); border-bottom-color: var(--accent); }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .row { display: flex; gap: 6px; margin-bottom: 10px; }
+  input[type="text"] {
+    flex: 1;
+    min-width: 0;
+    background: var(--bg2);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 9px;
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+  input[type="text"]:focus { outline: none; border-color: var(--accent); }
+  button.primary {
+    background: #0f766e;
+    color: #f8fafc;
+    border: 1px solid #14b8a6;
+    border-radius: 6px;
+    padding: 6px 11px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  button.primary:hover { background: #115e59; }
+  button.secondary {
+    background: var(--bg2);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    cursor: pointer;
+    font-size: 12px;
+  }
+  button.secondary:hover { border-color: var(--accent); }
+  button:disabled { opacity: 0.55; cursor: wait; }
+  .error-banner {
+    display: none;
+    background: rgba(248, 81, 73, 0.12);
+    border: 1px solid var(--red);
+    color: var(--fg);
+    border-radius: 6px;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+    font-size: 12px;
+  }
+  .error-banner.active { display: block; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px; margin-bottom: 10px; }
+  .kpi { background: var(--bg2); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+  .kpi-label { color: var(--fg2); font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .kpi-val { font-size: 18px; font-weight: 700; margin-top: 2px; color: var(--accent); }
+  .kpi-sub { color: var(--fg2); font-size: 11px; margin-top: 2px; }
+  .card-list { display: flex; flex-direction: column; gap: 6px; }
+  .card { background: var(--bg2); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+  .card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .card-title { font-weight: 600; font-size: 13px; }
+  .card-desc { color: var(--fg2); font-size: 12px; margin-top: 3px; word-break: break-word; }
+  .mono { font-family: var(--mono); font-size: 11px; }
+  .badge {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    border: 1px solid var(--border);
+  }
+  .badge.company { color: #79c0ff; border-color: #388bfd; }
+  .badge.group { color: #d2a8ff; border-color: #8957e5; }
+  .badge.personal { color: #5eead4; border-color: #14b8a6; }
+  .badge.project, .badge.project_local { color: #7ee787; border-color: #2ea043; }
+  .badge.lock { color: #f2cc60; border-color: #d29922; }
+  .badge.override { color: #56d364; border-color: #2ea043; }
+  .card-actions, .vault-chips, .crumb-bar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .card-actions { margin-top: 7px; }
+  .vault-chips, .crumb-bar { margin-bottom: 8px; }
+  button.action-btn {
+    background: var(--bg3);
+    color: var(--accent);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.action-btn:hover { border-color: var(--accent); }
+  .rel-drawer {
+    margin-bottom: 10px;
+    padding: 9px 11px;
+    background: var(--bg2);
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    display: none;
+  }
+  .rel-drawer.active { display: block; }
+  .hop-title { color: var(--indigo); font-size: 11px; font-weight: 700; text-transform: uppercase; margin: 8px 0 4px; }
+  .browser-box {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 9px 11px;
+    margin-bottom: 10px;
+  }
+  .browser-entries { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 5px; margin-top: 8px; }
+  .entry-btn {
+    text-align: left;
+    background: var(--bg3);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 5px 8px;
+    font-size: 12px;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .entry-btn:hover { border-color: var(--accent); }
+  .entry-btn.dir { color: #79c0ff; }
+  .entry-btn.vault { color: var(--accent); font-weight: 600; }
+  .entry-btn.excluded { opacity: 0.55; border-style: dashed; }
+  .preview-excerpt {
+    white-space: pre-wrap;
+    font-family: var(--mono);
+    font-size: 11px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 8px;
+    margin-top: 8px;
+    max-height: 220px;
+    overflow: auto;
+  }
+  .status-bar { color: var(--fg2); font-size: 11px; margin-top: 10px; border-top: 1px solid var(--border); padding-top: 6px; }
+  .empty { color: var(--fg2); padding: 12px; text-align: center; border: 1px dashed var(--border); border-radius: 6px; font-size: 12px; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">Omnibus <span class="subtitle">Precedence • Knowledge Graph • Vault Browser • Proof</span></div>
+    <button class="secondary" id="refreshBtn" type="button">Refresh</button>
+  </div>
+
+  <div class="error-banner" id="errorBanner" role="alert"></div>
+
+  <div class="tabs" role="tablist">
+    <button class="tab active" data-tab="overrides" type="button">Precedence &amp; Overrides</button>
+    <button class="tab" data-tab="graph" type="button">Knowledge Graph</button>
+    <button class="tab" data-tab="obsidian" type="button">Obsidian Vault</button>
+    <button class="tab" data-tab="metrics" type="button">Empirical Proof</button>
+  </div>
+
+  <section class="panel active" id="panel-overrides">
+    <div class="row">
+      <input id="workspaceInput" type="text" placeholder="Optional repo path containing .ai/skills">
+      <button class="primary" id="resolveBtn" type="button">Resolve Tiers</button>
+    </div>
+    <div class="kpi-grid" id="overrideKpis"></div>
+    <div class="card-list" id="overrideList"></div>
+  </section>
+
+  <section class="panel" id="panel-graph">
+    <div class="row">
+      <input id="queryInput" type="text" placeholder="Search company, group, personal, and Obsidian nodes...">
+      <button class="primary" id="searchBtn" type="button">Search</button>
+    </div>
+    <div class="rel-drawer" id="relDrawer"></div>
+    <div class="card-list" id="graphList"></div>
+  </section>
+
+  <section class="panel" id="panel-obsidian">
+    <div class="vault-chips" id="vaultChips"></div>
+    <div class="row">
+      <input id="vaultInput" type="text" placeholder="Select a detected vault above or browse folders below...">
+      <button class="secondary" id="browseBtn" type="button">Browse</button>
+      <button class="primary" id="harvestBtn" type="button">Harvest Vault</button>
+    </div>
+    <div class="browser-box" id="vaultBrowser"><div class="empty">Click Browse to load detected vaults and folders.</div></div>
+    <div class="rel-drawer" id="notePreview"></div>
+    <div class="kpi-grid" id="obsidianKpis"></div>
+    <div class="card-list" id="obsidianList"></div>
+  </section>
+
+  <section class="panel" id="panel-metrics">
+    <div class="kpi-grid" id="metricsKpis"></div>
+    <div class="card-list" id="metricsDetails"></div>
+  </section>
+
+  <div class="status-bar" id="statusBar">Connecting to Omnibus MCP host...</div>
+
+<script>
+(function () {
+  "use strict";
+  let nextId = 1;
+  let hydrated = false;
+  let hostCaps = {};
+  const pending = new Map();
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clear(node) {
+    while (node && node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function setStatus(msg) {
+    document.getElementById("statusBar").textContent = msg;
+  }
+
+  function showError(msg) {
+    const banner = document.getElementById("errorBanner");
+    if (!msg) {
+      banner.classList.remove("active");
+      banner.textContent = "";
+      return;
+    }
+    banner.textContent = msg;
+    banner.classList.add("active");
+    setStatus("Error: " + msg);
+  }
+
+  function applyTheme(ctx) {
+    if (!ctx || !ctx.styles || !ctx.styles.variables) return;
+    const vars = ctx.styles.variables;
+    const root = document.documentElement;
+    Object.keys(vars).forEach(function (k) {
+      if (k.startsWith("--")) root.style.setProperty(k, String(vars[k]));
+    });
+  }
+
+  function sendRequest(method, params) {
+    const id = nextId++;
+    return new Promise(function (resolve, reject) {
+      pending.set(id, { resolve: resolve, reject: reject });
+      window.parent.postMessage({ jsonrpc: "2.0", id: id, method: method, params: params || {} }, "*");
+    });
+  }
+
+  function sendNotification(method, params) {
+    window.parent.postMessage({ jsonrpc: "2.0", method: method, params: params || {} }, "*");
+  }
+
+  function extractErrorText(res) {
+    if (!res) return "Empty response from MCP server.";
+    if (res.structuredContent && res.structuredContent.error) return String(res.structuredContent.error);
+    if (Array.isArray(res.content) && res.content[0] && res.content[0].text) return String(res.content[0].text);
+    if (res.message) return String(res.message);
+    return "Tool call failed.";
+  }
+
+  function callTool(name, args) {
+    showError("");
+    setStatus("Running " + name + "...");
+    return sendRequest("tools/call", { name: name, arguments: args || {} }).then(function (res) {
+      if (res && res.isError) {
+        const errMsg = extractErrorText(res);
+        showError(errMsg);
+        return { ok: false, error: errMsg };
+      }
+      setStatus("Ready");
+      return (res && res.structuredContent) ? res.structuredContent : res;
+    }).catch(function (err) {
+      const msg = (err && err.message) ? err.message : String(err || "MCP tool request failed.");
+      const hint = msg.indexOf("Unknown") >= 0 || msg.indexOf("not found") >= 0
+        ? " — reload the Omnibus MCP server in Customizations (Off -> On) to load the latest tools."
+        : "";
+      showError(name + ": " + msg + hint);
+      return { ok: false, error: msg + hint };
+    });
+  }
+
+  function copyWithFeedback(btn, text, origLabel) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        btn.textContent = "Copied!";
+        setStatus("Copied to clipboard: " + text);
+        window.setTimeout(function () { btn.textContent = origLabel; }, 1400);
+      }).catch(function () {
+        setStatus("Link: " + text);
+      });
+    } else {
+      setStatus("Link: " + text);
+    }
+  }
+
+  function makeExternalOpenBtn(rawUrl, label) {
+    if (!rawUrl) return null;
+    let parsed;
+    try {
+      parsed = new URL(String(rawUrl));
+    } catch (_err) {
+      return null;
+    }
+    const proto = parsed.protocol;
+    if (proto !== "http:" && proto !== "https:" && proto !== "obsidian:") return null;
+    const btn = el("button", "action-btn", label);
+    btn.type = "button";
+    btn.title = parsed.href;
+    btn.addEventListener("click", function () {
+      if (proto === "obsidian:") {
+        copyWithFeedback(btn, parsed.href, label);
+        return;
+      }
+      // Use SEP-1865 ui/open-link so sandboxed MCP iframes reliably open external URLs in the host browser.
+      sendRequest("ui/open-link", { url: parsed.href }).then(function () {
+        setStatus("Opened " + parsed.href);
+      }).catch(function () {
+        copyWithFeedback(btn, parsed.href, label);
+      });
+    });
+    return btn;
+  }
+
+  function makeOpenFileBtn(fileUri, label) {
+    if (!fileUri || String(fileUri).indexOf("file:") !== 0) return null;
+    const btn = el("button", "action-btn", label);
+    btn.type = "button";
+    btn.addEventListener("click", function () {
+      sendRequest("com.google.antigravity/toggle-aux-pane", {
+        tabType: "fileView",
+        uri: String(fileUri)
+      }).then(function (res) {
+        if (res && res.isError) setStatus("File preview unavailable in this surface.");
+        else setStatus("Opened file in editor pane.");
+      }).catch(function () {
+        setStatus("Host does not support direct file-pane open.");
+      });
+    });
+    return btn;
+  }
+
+  function addKpi(container, label, value, sub) {
+    const box = el("div", "kpi");
+    box.appendChild(el("div", "kpi-label", label));
+    box.appendChild(el("div", "kpi-val", value));
+    if (sub) box.appendChild(el("div", "kpi-sub", sub));
+    container.appendChild(box);
+  }
+
+  function renderOverrides(ov) {
+    const kpis = document.getElementById("overrideKpis");
+    const list = document.getElementById("overrideList");
+    clear(kpis);
+    clear(list);
+    if (!ov) { list.appendChild(el("div", "empty", "Click Resolve Tiers to inspect precedence.")); return; }
+    addKpi(kpis, "Winning Skills", ov.total_skills || 0, "Across active tiers");
+    addKpi(kpis, "Local Overrides", ov.overrides_count || 0, "Area-specific winners");
+    addKpi(kpis, "Pinned Locks", ov.locks_count || 0, "non_overridable floors");
+    addKpi(kpis, "Blocked", ov.blocked_count || 0, "Lock/consent rejections");
+
+    const skills = ov.winning_skills || [];
+    if (!skills.length) {
+      list.appendChild(el("div", "empty", "No skill tiers found yet. Run omnibus init --mode local or enter a repo path above."));
+      return;
+    }
+    skills.forEach(function (s) {
+      const card = el("div", "card");
+      const top = el("div", "card-top");
+      top.appendChild(el("div", "card-title", s.name + " (" + s.id + ")"));
+      const badges = el("div");
+      badges.appendChild(el("span", "badge " + s.winning_tier, s.winning_tier));
+      if (s.locked_by_tier) {
+        badges.appendChild(document.createTextNode(" "));
+        badges.appendChild(el("span", "badge lock", "locked"));
+      } else if (s.overridden_tiers && s.overridden_tiers.length) {
+        badges.appendChild(document.createTextNode(" "));
+        badges.appendChild(el("span", "badge override", "overrides " + s.overridden_tiers.join(",")));
+      }
+      top.appendChild(badges);
+      card.appendChild(top);
+      if (s.description) card.appendChild(el("div", "card-desc", s.description));
+      list.appendChild(card);
+    });
+  }
+
+  function renderRelations(rel) {
+    const drawer = document.getElementById("relDrawer");
+    clear(drawer);
+    if (!rel || !rel.found) {
+      drawer.classList.remove("active");
+      return;
+    }
+    drawer.classList.add("active");
+    const focus = rel.focus || {};
+    const top = el("div", "card-top");
+    top.appendChild(el("div", "card-title", "Relations: " + (focus.label || focus.id) + " (" + (rel.total_related_nodes || 0) + " neighbors)"));
+    const closeBtn = el("button", "action-btn", "Close");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", function () { drawer.classList.remove("active"); });
+    top.appendChild(closeBtn);
+    drawer.appendChild(top);
+
+    const bar = el("div", "card-actions");
+    [1, 2, 3].forEach(function (d) {
+      const b = el("button", "action-btn", d + "-Hop" + (rel.depth === d ? " *" : ""));
+      b.type = "button";
+      b.addEventListener("click", function () { delveNode(focus.id, d); });
+      bar.appendChild(b);
+    });
+    const opsBtn = makeExternalOpenBtn(rel.opscryer_url, "Open in OpsCryer");
+    if (opsBtn) bar.appendChild(opsBtn);
+    const mapBtn = makeExternalOpenBtn(rel.opscryer_map_url, "OpsCryer 2D Map");
+    if (mapBtn) bar.appendChild(mapBtn);
+    const obsBtn = makeExternalOpenBtn(focus.metadata && focus.metadata.local_uri, "Copy Obsidian URI");
+    if (obsBtn) bar.appendChild(obsBtn);
+    drawer.appendChild(bar);
+
+    const hops = rel.hops || {};
+    const hopKeys = Object.keys(hops).sort();
+    if (!hopKeys.length) {
+      drawer.appendChild(el("div", "card-desc", "No connected edges found at depth " + (rel.depth || 2) + "."));
+      return;
+    }
+    hopKeys.forEach(function (hk) {
+      drawer.appendChild(el("div", "hop-title", "Hop " + hk + " (" + hops[hk].length + ")"));
+      hops[hk].slice(0, 12).forEach(function (n) {
+        const item = el("div", "card-actions");
+        const jump = el("button", "action-btn", (n.label || n.id) + " [" + (n.relations || []).join(",") + "]");
+        jump.type = "button";
+        jump.addEventListener("click", function () { delveNode(n.id, rel.depth || 2); });
+        item.appendChild(jump);
+        const nl = makeExternalOpenBtn(n.opscryer_url, "OpsCryer");
+        if (nl) item.appendChild(nl);
+        drawer.appendChild(item);
+      });
+    });
+  }
+
+  function delveNode(nodeId, depth) {
+    callTool("omnibus_relations", { node: nodeId, depth: depth || 2 }).then(renderRelations);
+  }
+
+  function renderGraph(matches) {
+    const list = document.getElementById("graphList");
+    clear(list);
+    if (!matches || !matches.length) {
+      list.appendChild(el("div", "empty", "No matching Knowledge Graph nodes yet."));
+      return;
+    }
+    matches.forEach(function (m) {
+      const card = el("div", "card");
+      const top = el("div", "card-top");
+      top.appendChild(el("div", "card-title", (m.label || m.id) + " [" + (m.kind || "node") + "]"));
+      top.appendChild(el("span", "badge " + (m.tier || "personal"), m.tier || "personal"));
+      card.appendChild(top);
+      card.appendChild(el("div", "card-desc mono", m.id));
+      if (m.summary) card.appendChild(el("div", "card-desc", m.summary));
+      const actions = el("div", "card-actions");
+      const delveBtn = el("button", "action-btn", "Delve Relations (2-hop)");
+      delveBtn.type = "button";
+      delveBtn.addEventListener("click", function () { delveNode(m.id, 2); });
+      actions.appendChild(delveBtn);
+      const opsBtn = makeExternalOpenBtn(m.opscryer_url, "Open in OpsCryer");
+      if (opsBtn) actions.appendChild(opsBtn);
+      const obsBtn = makeExternalOpenBtn(m.metadata && m.metadata.local_uri, "Copy Obsidian URI");
+      if (obsBtn) actions.appendChild(obsBtn);
+      card.appendChild(actions);
+      list.appendChild(card);
+    });
+  }
+
+  function renderNotePreview(note) {
+    const box = document.getElementById("notePreview");
+    clear(box);
+    if (!note || note.ok === false) {
+      if (note && note.error) {
+        box.classList.add("active");
+        box.appendChild(el("div", "card-desc", note.error));
+      } else {
+        box.classList.remove("active");
+      }
+      return;
+    }
+    box.classList.add("active");
+    const top = el("div", "card-top");
+    top.appendChild(el("div", "card-title", (note.label || note.relative_path) + " [" + (note.kind || "note") + "]"));
+    const closeBtn = el("button", "action-btn", "Close");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", function () { box.classList.remove("active"); });
+    top.appendChild(closeBtn);
+    box.appendChild(top);
+    const rank = (note.security_label && note.security_label.rank) || 0;
+    box.appendChild(el("div", "card-desc mono", note.relative_path + " | domain=" + note.domain + " | mls_rank=" + rank + (note.tags && note.tags.length ? " | #" + note.tags.join(" #") : "")));
+    const actions = el("div", "card-actions");
+    const openFile = makeOpenFileBtn(note.file_uri, "Open File");
+    if (openFile) actions.appendChild(openFile);
+    if (note.node_id) {
+      const relBtn = el("button", "action-btn", "Delve Relations");
+      relBtn.type = "button";
+      relBtn.addEventListener("click", function () {
+        switchTab("graph");
+        delveNode(note.node_id, 2);
+      });
+      actions.appendChild(relBtn);
+    }
+    const opsBtn = makeExternalOpenBtn(note.opscryer_url, "Open in OpsCryer");
+    if (opsBtn) actions.appendChild(opsBtn);
+    const obsBtn = makeExternalOpenBtn(note.obsidian_uri, "Copy Obsidian URI");
+    if (obsBtn) actions.appendChild(obsBtn);
+    box.appendChild(actions);
+    box.appendChild(el("pre", "preview-excerpt", note.excerpt || ""));
+  }
+
+  function browseDir(dirPath) {
+    const btn = document.getElementById("browseBtn");
+    if (btn) btn.disabled = true;
+    const args = dirPath ? { action: "browse", path: dirPath } : { action: "browse" };
+    return callTool("omnibus_browse_vault", args).then(function (res) {
+      if (btn) btn.disabled = false;
+      renderVaultBrowser(res);
+    });
+  }
+
+  function previewNote(filePath, vaultRoot) {
+    const args = { action: "preview", path: filePath };
+    if (vaultRoot) args.vault_root = vaultRoot;
+    callTool("omnibus_browse_vault", args).then(renderNotePreview);
+  }
+
+  function renderVaultBrowser(data) {
+    const chips = document.getElementById("vaultChips");
+    const box = document.getElementById("vaultBrowser");
+    const input = document.getElementById("vaultInput");
+    clear(chips);
+    clear(box);
+    if (!data || data.ok === false) {
+      box.appendChild(el("div", "empty", (data && data.error) || "Click Browse to pick a local Obsidian vault or Markdown folder."));
+      return;
+    }
+    if (data.current_path) input.value = data.current_path;
+    const vaults = data.vaults || [];
+    if (vaults.length) {
+      chips.appendChild(el("span", "subtitle", "Detected vaults:"));
+      vaults.forEach(function (v) {
+        const b = el("button", "action-btn", v.name + " (" + v.md_count + " .md)");
+        b.type = "button";
+        b.addEventListener("click", function () {
+          input.value = v.path;
+          browseDir(v.path);
+        });
+        chips.appendChild(b);
+      });
+    }
+
+    const crumbs = el("div", "crumb-bar");
+    if (data.parent_path) {
+      const up = el("button", "action-btn", "Up");
+      up.type = "button";
+      up.addEventListener("click", function () { browseDir(data.parent_path); });
+      crumbs.appendChild(up);
+    }
+    (data.breadcrumbs || []).forEach(function (c, idx) {
+      if (idx > 0) crumbs.appendChild(el("span", "subtitle", "/"));
+      const cb = el("button", "action-btn", c.name);
+      cb.type = "button";
+      cb.addEventListener("click", function () { browseDir(c.path); });
+      crumbs.appendChild(cb);
+    });
+    const useBtn = el("button", "primary", "Harvest This Folder");
+    useBtn.type = "button";
+    useBtn.addEventListener("click", function () {
+      input.value = data.current_path;
+      callTool("omnibus_harvest_obsidian", { vault: data.current_path }).then(renderObsidian);
+    });
+    crumbs.appendChild(useBtn);
+    box.appendChild(crumbs);
+
+    box.appendChild(el("div", "subtitle", (data.total_directories || 0) + " folders, " + (data.total_markdown_files || 0) + " Markdown notes (.md only; binaries hidden)"));
+    const grid = el("div", "browser-entries");
+    (data.directories || []).forEach(function (d) {
+      const cls = "entry-btn " + (d.has_obsidian_dir ? "vault" : "dir") + (d.excluded ? " excluded" : "");
+      const label = (d.has_obsidian_dir ? "[Vault] " : "[Dir] ") + d.name + (d.excluded ? " (excluded)" : "");
+      const btn = el("button", cls, label);
+      btn.type = "button";
+      btn.addEventListener("click", function () { browseDir(d.path); });
+      grid.appendChild(btn);
+    });
+    (data.markdown_files || []).forEach(function (f) {
+      const btn = el("button", "entry-btn", f.name);
+      btn.type = "button";
+      btn.addEventListener("click", function () { previewNote(f.path, data.current_path); });
+      grid.appendChild(btn);
+    });
+    if (!grid.childNodes.length) {
+      box.appendChild(el("div", "empty", "No subdirectories or .md notes in this folder."));
+    } else {
+      box.appendChild(grid);
+    }
+  }
+
+  function renderObsidian(data) {
+    const kpis = document.getElementById("obsidianKpis");
+    const list = document.getElementById("obsidianList");
+    clear(kpis);
+    clear(list);
+    if (!data || data.ok === false) {
+      list.appendChild(el("div", "empty", (data && data.error) || "Pick a vault above and click Harvest Vault."));
+      return;
+    }
+    addKpi(kpis, "Notes Indexed", data.notes_indexed || 0, "Personal tier only");
+    addKpi(kpis, "Wikilink Edges", data.edges_indexed || 0, "Directed references");
+    addKpi(kpis, "Secrets Redacted", data.secrets_redacted || 0, "DLP auto-scrub");
+    (data.sample_nodes || []).forEach(function (n) {
+      const card = el("div", "card");
+      const top = el("div", "card-top");
+      top.appendChild(el("div", "card-title", n.label || n.id));
+      top.appendChild(el("span", "badge personal", n.kind || "note"));
+      card.appendChild(top);
+      if (n.summary) card.appendChild(el("div", "card-desc", n.summary));
+      list.appendChild(card);
+    });
+  }
+
+  function renderMetrics(m) {
+    const kpis = document.getElementById("metricsKpis");
+    const details = document.getElementById("metricsDetails");
+    clear(kpis);
+    clear(details);
+    if (!m || !m.mcp) { details.appendChild(el("div", "empty", "No telemetry events recorded yet.")); return; }
+    addKpi(kpis, "MCP Calls", m.mcp.calls, "p50 " + m.mcp.p50_latency_ms + "ms / p95 " + m.mcp.p95_latency_ms + "ms");
+    addKpi(kpis, "Tokens Saved", m.context_efficiency.estimated_tokens_saved, m.context_efficiency.context_reduction_pct + "% vs raw KG");
+    addKpi(kpis, "Hooks Blocked", m.hooks.violations_blocked, m.hooks.pre_tool_checks + " checks (" + m.hooks.p50_latency_ms + "ms p50)");
+    addKpi(kpis, "Overrides & Locks", m.governance.overrides_resolved, m.governance.non_overridable_locks_enforced + " locks enforced");
+    addKpi(kpis, "Obsidian Notes", m.obsidian.notes_indexed, m.obsidian.secrets_redacted + " secrets redacted");
+
+    const card = el("div", "card");
+    card.appendChild(el("div", "card-title", "Telemetry Ledger Breakdown"));
+    card.appendChild(el("div", "card-desc", "Events: " + m.events_recorded + " | Raw KG bytes avoided: " + m.context_efficiency.context_bytes_saved + " | Sessions: " + m.hooks.sessions_started));
+    details.appendChild(card);
+  }
+
+  function switchTab(name) {
+    document.querySelectorAll(".tab").forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-tab") === name);
+    });
+    document.querySelectorAll(".panel").forEach(function (sec) {
+      sec.classList.toggle("active", sec.id === "panel-" + name);
+    });
+  }
+
+  function applyInspectorData(data) {
+    if (!data || data.ok === false) return;
+    hydrated = true;
+    if (data.tab) switchTab(data.tab);
+    if (data.overrides) renderOverrides(data.overrides);
+    if (data.recent_matches) renderGraph(data.recent_matches);
+    if (data.vault_browser) renderVaultBrowser(data.vault_browser);
+    if (data.metrics) renderMetrics(data.metrics);
+    setStatus("Omnibus live • " + ((data.metrics && data.metrics.events_recorded) || 0) + " telemetry events");
+  }
+
+  document.querySelectorAll(".tab").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const t = btn.getAttribute("data-tab");
+      switchTab(t);
+      if (t === "obsidian") {
+        browseDir(document.getElementById("vaultInput").value.trim());
+      }
+    });
+  });
+  document.getElementById("resolveBtn").addEventListener("click", function () {
+    const ws = document.getElementById("workspaceInput").value.trim();
+    callTool("omnibus_resolve_overrides", ws ? { workspace: ws } : {}).then(renderOverrides);
+  });
+  document.getElementById("searchBtn").addEventListener("click", function () {
+    const q = document.getElementById("queryInput").value.trim();
+    callTool("omnibus_query", { query: q, limit: 20 }).then(function (r) {
+      if (r && r.ok !== false) renderGraph(r.matched_nodes || r.matches || []);
+    });
+  });
+  document.getElementById("browseBtn").addEventListener("click", function () {
+    browseDir(document.getElementById("vaultInput").value.trim());
+  });
+  document.getElementById("harvestBtn").addEventListener("click", function () {
+    const v = document.getElementById("vaultInput").value.trim();
+    if (!v) { showError("Select a detected vault or click Browse to pick a folder first."); return; }
+    callTool("omnibus_harvest_obsidian", { vault: v }).then(renderObsidian);
+  });
+  document.getElementById("refreshBtn").addEventListener("click", function () {
+    callTool("omnibus_open_inspector", {}).then(applyInspectorData);
+  });
+
+  window.addEventListener("message", function (event) {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.method === "ping" && msg.id !== undefined) {
+      window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+      return;
+    }
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const h = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) h.reject(msg.error);
+      else h.resolve(msg.result);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-result" && msg.params) {
+      const sc = msg.params.structuredContent || (msg.params.result && msg.params.result.structuredContent);
+      if (sc) applyInspectorData(sc);
+    } else if (msg.method === "ui/notifications/host-context-changed" && msg.params) {
+      applyTheme(msg.params);
+    }
+  });
+
+  sendRequest("ui/initialize", {
+    appInfo: { name: "Omnibus", version: "2.0.0" },
+    appCapabilities: {},
+    protocolVersion: "2025-11-21"
+  }).then(function (initRes) {
+    if (initRes && initRes.hostCapabilities) hostCaps = initRes.hostCapabilities;
+    if (initRes && initRes.hostContext) applyTheme(initRes.hostContext);
+    sendNotification("ui/notifications/initialized", {});
+    setStatus("Connected to MCP host");
+    // Auto-hydrate if the host opened the frame without pushing an initial tool-result.
+    window.setTimeout(function () {
+      if (!hydrated) {
+        callTool("omnibus_open_inspector", {}).then(applyInspectorData);
+      }
+    }, 250);
+  }).catch(function () {
+    setStatus("Standalone preview mode (no MCP host bridge)");
+  });
+})();
+</script>
+</body>
+</html>

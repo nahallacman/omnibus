@@ -1,0 +1,6 @@
+include README.md LICENSE NOTICE.md SECURITY.md CONTRIBUTING.md CHANGELOG.md requirements.txt pyproject.toml
+recursive-include src *.py *.html
+recursive-include config *.json
+recursive-include containers Dockerfile*
+recursive-include plugin *
+recursive-include example-repos *

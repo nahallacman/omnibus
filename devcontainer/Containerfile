@@ -1,0 +1,36 @@
+FROM docker.io/library/debian:trixie-slim
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        jq \
+        less \
+        procps \
+        python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN (getent group 1000 >/dev/null || groupadd -g 1000 dev) \
+    && (id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 -g 1000 -s /bin/bash dev) \
+    && mkdir -p /home/dev/.local/bin /tmp/herdr-runtime /workspace \
+    && chown -R 1000:1000 /home/dev /tmp/herdr-runtime /workspace \
+    && chmod 0700 /tmp/herdr-runtime
+
+ENV HOME=/home/dev \
+    USER=dev \
+    TERM=xterm-256color \
+    XDG_RUNTIME_DIR=/tmp/herdr-runtime \
+    PATH="/home/dev/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+RUN printf '\nexport XDG_RUNTIME_DIR=/tmp/herdr-runtime\nexport PATH="/home/dev/.local/bin:$PATH"\n' >> /home/dev/.bashrc \
+    && chown 1000:1000 /home/dev/.bashrc
+
+COPY --chown=1000:1000 --chmod=0755 hc /home/dev/.local/bin/hc
+COPY --chown=1000:1000 --chmod=0755 bootstrap-herdr-ecosystem.sh /home/dev/.local/bin/bootstrap-herdr-ecosystem.sh
+
+USER dev
+WORKDIR /workspace
+
+RUN curl -fsSL https://herdr.dev/install.sh | sh
+
+CMD ["sleep", "infinity"]

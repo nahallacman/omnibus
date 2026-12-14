@@ -1,0 +1,54 @@
+# Python runtime caches and packaging artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.egg-info/
+.ci-wheelhouse/*
+!.ci-wheelhouse/.gitkeep
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# SQLite WAL / runtime databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Runtime and ephemeral logs
+*.log
+scratch/
+.cache/
+.ai/local/
+
+# Data files (runtime-generated and external KG tiers)
+data/.*.lock
+data/*.json
+data/staged_mrs/
+data/skill_watch_state.json
+data/skill_watch_alerts.json
+data/knowledge-graph.json
+data/personal-overlay.json
+*company*graph*.json
+*enterprise*graph*.json
+external-tiers/
+example-repos/*/live-watch-canary/
+
+# Local process state
+*.pid
+herdr_server.log
+opscryer.log
+
+# Editor/IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store

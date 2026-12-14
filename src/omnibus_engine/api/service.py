@@ -1,0 +1,385 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Framework-agnostic, multi-replica Omnibus API service backed by OmnibusStateStore.
+
+Eliminates pod-local RAM state: dynamic events, KG mutations, cached telemetry
+snapshots, single-flight refresh locks, workspace scopes, and sliding-window
+rate limits all live inside ``OmnibusStateStore`` so Kubernetes deployments scale
+cleanly across ``replicas >= 2``.
+"""
+
+from __future__ import annotations
+
+import os
+
+from datetime import datetime, timezone
+import secrets
+from typing import Any
+
+from omnibus_engine.api.auth import is_truthy_env
+from omnibus_engine.api.central_sync import CentralOmnibusService, CentralPolicy
+from omnibus_engine.harvesters.ask_engine import answer_graph_question
+from omnibus_engine.harvesters.live_loader import collect_live_cluster_graph, has_live_harvester_config
+from omnibus_engine.harvesters.registry import HarvestContext, HarvesterRegistry, load_harvester_pipeline
+from omnibus_engine.integrations.scope_manager import ScopeManager
+from omnibus_engine.integrations.telemetry import MetricPluginRegistry
+from omnibus_engine.kg.backstage_export import dump_backstage_yaml, export_backstage_entities
+from omnibus_engine.kg.curator import VALID_TIERS, load_tier_graph
+from omnibus_engine.kg.external_graphs import ExternalGraphRegistry
+from omnibus_engine.kg.graph import compute_graph_revision
+from omnibus_engine.kg.opscryer_view import (
+    build_spatial_graph_catalog,
+    export_spatial_graph,
+    filter_spatial_catalog_by_clearance,
+)
+from omnibus_engine.security.mls_lattice import HostRating, SecurityLabel, apply_visibility_filter
+from omnibus_engine.store.protocol import OmnibusStateStore
+
+
+class OmnibusAPIService:
+    """Hexagonal application service serving all Brain Live API & Central Sync routes."""
+
+    def __init__(
+        self,
+        store: OmnibusStateStore,
+        *,
+        replica_id: str | None = None,
+        signing_key: bytes | None = None,
+        harvesters: HarvesterRegistry | None = None,
+        external_graphs: ExternalGraphRegistry | None = None,
+        metric_registry: MetricPluginRegistry | None = None,
+        central_policy: CentralPolicy | None = None,
+        include_local_tiers: bool | None = None,
+    ) -> None:
+        self.store = store
+        self.replica_id = replica_id or f"replica-{secrets.token_hex(4)}"
+        self._signing_key = signing_key or secrets.token_bytes(32)
+        self.harvesters = harvesters or load_harvester_pipeline()
+        self.external_graphs = external_graphs or ExternalGraphRegistry()
+        self.metrics = metric_registry or MetricPluginRegistry()
+        self.include_local_tiers = (
+            bool(include_local_tiers)
+            if include_local_tiers is not None
+            else is_truthy_env(os.environ.get("OMNIBUS_INCLUDE_LOCAL_TIERS"))
+        )
+        self.scopes = ScopeManager(store)
+        self.central = CentralOmnibusService(
+            store,
+            signing_key=self._signing_key,
+            policy=central_policy,
+        )
+
+    # -- Health & Status ---------------------------------------------------
+    def healthz(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "service": "omnibus-engine",
+            "version": "2.0.0",
+            "replica_id": self.replica_id,
+            "backend": self.store.backend_name,
+        }
+        git_sha = str(os.environ.get("OMNIBUS_GIT_SHA") or os.environ.get("GIT_SHA") or "").strip()
+        if git_sha:
+            payload["git_sha"] = git_sha
+        return payload
+
+    def readyz(self) -> dict[str, Any]:
+        seq = self.store.current_sequence()
+        return {
+            "status": "ready",
+            "replica_id": self.replica_id,
+            "backend": self.store.backend_name,
+            "sequence": seq,
+        }
+
+    def status(self) -> dict[str, Any]:
+        nodes = self.store.get_kg_nodes()
+        edges = self.store.list_kg_edges()
+        return {
+            "status": "ok",
+            "version": "2.0.0",
+            "replica_id": self.replica_id,
+            "backend": self.store.backend_name,
+            "counts": {
+                "tasks": len(self.store.list_tasks()),
+                "mrs": len(self.store.list_mrs()),
+                "projects": len(self.store.list_projects()),
+                "kg_nodes": len(nodes),
+                "kg_edges": len(edges),
+                "scopes": len(self.scopes.list_scopes()),
+            },
+            "graph_revision": compute_graph_revision(nodes, edges),
+            "sequence": self.store.current_sequence(),
+            "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+    # -- Store-Backed Sliding-Window Rate Limiting -------------------------
+    def check_delegated_rate_limit(
+        self,
+        bucket_key: str,
+        *,
+        limit: int = 60,
+        window_sec: float = 60.0,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        allowed, remaining, retry_after = self.store.check_rate_limit(
+            bucket_key,
+            limit,
+            window_sec,
+            now_epoch=now_epoch,
+        )
+        return {
+            "allowed": allowed,
+            "remaining": remaining,
+            "retry_after_seconds": round(retry_after, 3),
+            "bucket_key": bucket_key,
+        }
+
+    # -- Scopes, Graph Sources & Harvesters --------------------------------
+    def list_scopes(self) -> dict[str, Any]:
+        scopes = self.scopes.list_scopes()
+        return {"count": len(scopes), "scopes": scopes}
+
+    def upsert_scope(self, scope: dict[str, Any]) -> dict[str, Any]:
+        saved = self.scopes.upsert_scope(scope)
+        self.store.append_dynamic_event({"event_type": "scope_upserted", "scope_id": saved["id"]})
+        return saved
+
+    def _load_live_cluster_graph(self, *, force_refresh: bool = False) -> dict[str, Any] | None:
+        if not has_live_harvester_config():
+            return None
+        cache_key = "live_cluster:graph"
+        if not force_refresh:
+            cached = self.store.get_cached_snapshot(cache_key)
+            if isinstance(cached, dict) and isinstance(cached.get("nodes"), list):
+                return cached
+        harvested = collect_live_cluster_graph()
+        if isinstance(harvested, dict) and harvested.get("nodes"):
+            self.store.set_cached_snapshot(cache_key, harvested, ttl_seconds=60.0)
+            return harvested
+        return None
+
+    def list_graph_sources(self) -> dict[str, Any]:
+        sources = [
+            {
+                "source_id": "omnibus-kg",
+                "title": "Omnibus Knowledge Graph",
+                "kind": "store",
+                "backend": self.store.backend_name,
+            },
+        ]
+        if has_live_harvester_config():
+            sources.append(
+                {
+                    "source_id": "live-cluster",
+                    "title": "Live Cluster & Curated Knowledge Graph",
+                    "kind": "harvester",
+                    "backend": "live_loader",
+                }
+            )
+        sources.extend(self.external_graphs.list_sources())
+        return {"count": len(sources), "sources": sources}
+
+    def refresh_graph_sources(self, *, force: bool = False) -> dict[str, Any]:
+        refreshed: list[dict[str, Any]] = []
+        live_doc = self._load_live_cluster_graph(force_refresh=True)
+        if isinstance(live_doc, dict):
+            refreshed.append({"source_id": "live-cluster", "nodes": len(live_doc.get("nodes", []))})
+        for src in self.external_graphs.list_sources():
+            sid = src["source_id"]
+            doc = self.external_graphs.load_source(sid, force_refresh=force)
+            self.store.set_cached_snapshot(f"external_graph:{sid}", doc, ttl_seconds=600.0)
+            refreshed.append({"source_id": sid, "nodes": len(doc.get("nodes", []))})
+        event = self.store.append_dynamic_event({
+            "event_type": "graph_sources_refreshed",
+            "replica_id": self.replica_id,
+            "refreshed": refreshed,
+        })
+        return {"status": "refreshed", "refreshed": refreshed, "sequence": event["sequence"]}
+
+    def list_harvesters(self) -> dict[str, Any]:
+        plugins = self.harvesters.list_plugins()
+        return {"count": len(plugins), "harvesters": plugins}
+
+    def run_harvesters(self, ctx: HarvestContext | None = None) -> dict[str, Any]:
+        return self.harvesters.run_all(ctx or HarvestContext())
+
+    # -- Graph Views, Zero-AI Ask & Backstage Export -----------------------
+    def _store_graph_payload(self, *, clearance: SecurityLabel | None = None) -> dict[str, Any]:
+        nodes = self.store.get_kg_nodes()
+        edges = self.store.list_kg_edges()
+        if clearance is not None:
+            nodes = apply_visibility_filter(nodes, clearance)
+            visible_ids = {str(n["id"]) for n in nodes if isinstance(n, dict) and n.get("id")}
+            edges = [
+                e for e in edges
+                if str(e.get("source") or e.get("from") or "") in visible_ids
+                and str(e.get("target") or e.get("to") or "") in visible_ids
+            ]
+        return {
+            "schema_version": "2.0.0",
+            "title": "Omnibus Knowledge Graph",
+            "nodes": nodes,
+            "edges": edges,
+        }
+
+    def opscryer_graph(self, *, clearance: SecurityLabel | None = None) -> dict[str, Any]:
+        live_doc = self._load_live_cluster_graph()
+        if live_doc is not None:
+            spatial = self.graph_catalog(clearance=clearance)
+        else:
+            spatial = export_spatial_graph(self._store_graph_payload(), source_id="omnibus-kg")
+            if clearance is not None:
+                spatial = filter_spatial_catalog_by_clearance(spatial, clearance)
+        snapshot = self.store.get_cached_snapshot("telemetry:latest")
+        if snapshot is not None:
+            spatial["telemetry"] = snapshot
+        spatial["sequence"] = self.store.current_sequence()
+        return spatial
+
+    def export_opscryer_graph(self, *, clearance: SecurityLabel | None = None) -> dict[str, Any]:
+        """Export the store KG as a validated OpsCryer SpatialGraphContract v1 payload."""
+        return self.opscryer_graph(clearance=clearance)
+
+    def graph_catalog(self, *, clearance: SecurityLabel | None = None) -> dict[str, Any]:
+        sources: dict[str, dict[str, Any]] = {"omnibus-kg": self._store_graph_payload()}
+        live_doc = self._load_live_cluster_graph()
+        truth_mode = is_truthy_env(os.environ.get("OMNIBUS_TRUTH_MODE"))
+        if live_doc is not None:
+            sources["live-cluster"] = live_doc
+        if self.include_local_tiers:
+            for tier in VALID_TIERS:
+                tdoc = load_tier_graph(tier)
+                if tdoc.get("nodes"):
+                    sources[f"tier-{tier}"] = {
+                        "title": f"Omnibus {tier.title()} Tier",
+                        "nodes": tdoc.get("nodes", []),
+                        "edges": tdoc.get("edges", []),
+                    }
+        for src in self.external_graphs.list_sources():
+            sid = src["source_id"]
+            # Omit built-in synthetic demo concepts in truth mode once real live/curated/tier nodes are loaded.
+            if truth_mode and (live_doc is not None or self.include_local_tiers) and sid == "ai-foundations":
+                continue
+            cached = self.store.get_cached_snapshot(f"external_graph:{sid}")
+            sources[sid] = cached if cached is not None else self.external_graphs.load_source(sid)
+        return build_spatial_graph_catalog(sources, clearance=clearance)
+
+    def ask(
+        self,
+        question: str,
+        *,
+        limit: int = 8,
+        clearance: SecurityLabel | None = None,
+    ) -> dict[str, Any]:
+        return answer_graph_question(question, self._store_graph_payload(clearance=clearance), limit=limit)
+
+    def backstage_entities(
+        self,
+        *,
+        fmt: str = "json",
+        namespace: str = "default",
+        clearance: SecurityLabel | None = None,
+    ) -> dict[str, Any]:
+        graph = self._store_graph_payload(clearance=clearance)
+        if fmt.strip().lower() == "yaml":
+            yaml_text = dump_backstage_yaml(graph, namespace=namespace)
+            return {"format": "yaml", "ai_invoked": False, "content": yaml_text}
+        entities = export_backstage_entities(graph, namespace=namespace)
+        return {"format": "json", "ai_invoked": False, "count": len(entities), "entities": entities}
+
+    # -- Shared Dynamic Events & Single-Flight Telemetry Refresh -----------
+    def record_dynamic_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        payload = dict(event)
+        payload.setdefault("replica_id", self.replica_id)
+        return self.store.append_dynamic_event(payload)
+
+    def list_dynamic_events(self, *, since_sequence: int = 0, limit: int = 200) -> dict[str, Any]:
+        events = self.store.list_dynamic_events(since_sequence=since_sequence, limit=limit)
+        return {
+            "replica_id": self.replica_id,
+            "current_sequence": self.store.current_sequence(),
+            "count": len(events),
+            "events": events,
+        }
+
+    def refresh_telemetry(
+        self,
+        *,
+        ttl_seconds: float = 300.0,
+        force: bool = False,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Collect telemetry using store-backed single-flight locking across replicas."""
+        cache_key = "telemetry:latest"
+        if not force:
+            cached = self.store.get_cached_snapshot(cache_key, now_epoch=now_epoch)
+            if cached is not None:
+                return {"status": "cache_hit", "replica_id": self.replica_id, "snapshot": cached}
+
+        lock_key = "refresh:telemetry"
+        acquired = self.store.try_acquire_refresh_lock(
+            lock_key,
+            owner_id=self.replica_id,
+            ttl_seconds=30.0,
+            now_epoch=now_epoch,
+        )
+        if not acquired:
+            cached = self.store.get_cached_snapshot(cache_key, now_epoch=now_epoch)
+            return {
+                "status": "refresh_in_progress",
+                "replica_id": self.replica_id,
+                "snapshot": cached,
+            }
+
+        try:
+            nodes = self.store.get_kg_nodes()
+            snapshot = self.metrics.collect_snapshot(nodes)
+            snapshot["collected_by_replica"] = self.replica_id
+            self.store.set_cached_snapshot(cache_key, snapshot, ttl_seconds=ttl_seconds, now_epoch=now_epoch)
+            self.store.append_dynamic_event({
+                "event_type": "telemetry_refreshed",
+                "replica_id": self.replica_id,
+                "node_count": len(nodes),
+            })
+            return {"status": "refreshed", "replica_id": self.replica_id, "snapshot": snapshot}
+        finally:
+            self.store.release_refresh_lock(lock_key, owner_id=self.replica_id)
+
+    # -- Central Sync Facade -----------------------------------------------
+    def central_config(self) -> dict[str, Any]:
+        return self.central.get_config()
+
+    def central_issue_lease(
+        self,
+        *,
+        subject: str,
+        user_rank: int = 0,
+        user_compartments: list[str] | None = None,
+        host_id: str = "workstation",
+        host_max_rank: int = 100,
+    ) -> dict[str, Any]:
+        lease = self.central.issue_lease(
+            subject=subject,
+            user_clearance=SecurityLabel(user_rank, frozenset(user_compartments or ())),
+            host_rating=HostRating(host_id=host_id, max_label=SecurityLabel(host_max_rank, frozenset(user_compartments or ()))),
+        )
+        return lease.to_dict()
+
+    def central_get_slice(
+        self,
+        *,
+        rank: int = 0,
+        compartments: list[str] | None = None,
+        tier: str | None = None,
+    ) -> dict[str, Any]:
+        clearance = SecurityLabel(rank, frozenset(compartments or ()))
+        return self.central.get_slice(clearance, tier=tier)
+
+    def central_upsert_node(self, node: dict[str, Any], *, tier: str = "personal") -> dict[str, Any]:
+        return self.central.upsert_node(node, tier=tier)
+
+    def central_add_edge(self, edge: dict[str, Any], *, tier: str = "personal") -> dict[str, Any]:
+        return self.central.add_edge(edge, tier=tier)
+
+    def central_delete_node(self, node_id: str) -> dict[str, Any]:
+        return {"deleted": self.central.delete_node(node_id), "node_id": node_id}

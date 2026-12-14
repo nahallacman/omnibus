@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# Core + ASGI server + Postgres runtime requirements for Omnibus v2 container & CI builds.
+# Air-gapped builds override via: pip install --no-index --find-links=/wheelhouse ".[server,postgres]"
+meshworks>=2.0,<3.0
+cryptography>=42
+PyJWT[crypto]>=2.13.0,<3
+pyyaml>=6.0
+fastapi>=0.115,<1
+uvicorn>=0.32,<1
+pydantic>=2.9,<3
+psycopg[binary]>=3.2,<4

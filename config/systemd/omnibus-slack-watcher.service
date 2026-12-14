@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# Omnibus — Pure-Harness Slack Blocked-State Watcher (systemd --user unit)
+#
+# Configure webhook & optional overrides in ~/.config/omnibus/slack-watcher.env (mode 0600):
+#   SLACK_WEBHOOK_URL=...
+#   SLACK_WATCH_ENDPOINTS=https://gitlab.example.com
+
+[Unit]
+Description=Omnibus Pure-Harness Slack Blocker Watcher
+Documentation=https://github.com/nahallacman/omnibus
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/dev/omnibus
+Environment="PYTHONUNBUFFERED=1"
+Environment="OMNIBUS_HOME=%h/dev/omnibus"
+Environment="PATH=%h/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=-%h/.config/omnibus/slack-watcher.env
+ExecStart=%h/dev/omnibus/omnibus slack watch --grace-sec 300 --followup-sec 3600 --interval 20
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=omnibus-slack-watcher
+
+[Install]
+WantedBy=default.target

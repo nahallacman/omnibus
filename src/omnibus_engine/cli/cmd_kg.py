@@ -1,0 +1,281 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Knowledge Graph CLI commands: status, query, add-node, add-edge, observe, validate, backstage, harvest-obsidian."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+from omnibus_engine.harvesters.obsidian import DEFAULT_OBSIDIAN_EXCLUDE_DIRS, harvest_obsidian_vault
+from omnibus_engine.harvesters.vault_browser import discover_obsidian_vaults, remember_obsidian_vault
+from omnibus_engine.kg.backstage_export import dump_backstage_yaml, export_backstage_entities
+from omnibus_engine.kg.curator import (
+    add_curated_edge,
+    curator_status,
+    merge_obsidian_harvest,
+    query_unified_knowledge,
+    record_jev_observation,
+    remove_curated_node,
+    traverse_relations,
+    upsert_curated_node,
+    validate_all_tiers,
+)
+from omnibus_engine.kg.opscryer_view import VALID_OPSCRYER_VIEWS, build_opscryer_deep_link
+from omnibus_engine.mcp.metrics import MetricsLedger
+from omnibus_engine.store.factory import write_json_atomic
+
+
+def _emit(payload: Any) -> int:
+    print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+    return 0
+
+
+def register_kg_commands(subparsers: Any) -> None:
+    p_kg = subparsers.add_parser("kg", help="Query, curate, validate, and export the Knowledge Graph.")
+    kg_sub = p_kg.add_subparsers(dest="kg_action", required=True)
+
+    p_st = kg_sub.add_parser("status", help="Show KG tier counts and graph revisions.")
+    p_st.set_defaults(handler=_cmd_kg_status)
+
+    p_q = kg_sub.add_parser("query", help="Query unified company/group/personal KG.")
+    p_q.add_argument("query", nargs="?", default="")
+    p_q.add_argument("--limit", type=int, default=25)
+    p_q.add_argument("--opscryer-url", default=None, help="Optional OpsCryer base URL for deep links.")
+    p_q.set_defaults(handler=_cmd_kg_query)
+
+    p_rel = kg_sub.add_parser(
+        "relations",
+        help="Traverse N-hop relations around a node and emit clickable OpsCryer deep links.",
+    )
+    p_rel.add_argument("node", help="Node ID or search label to delve into.")
+    p_rel.add_argument("--depth", type=int, default=2, help="Neighborhood hop depth (1-4, default 2).")
+    p_rel.add_argument("--direction", choices=("both", "inbound", "outbound"), default="both")
+    p_rel.add_argument("--relation", default="", help="Optional edge relation filter (e.g. references, contains).")
+    p_rel.add_argument("--limit", type=int, default=40)
+    p_rel.add_argument("--opscryer-url", default=None, help="Optional OpsCryer base URL override.")
+    p_rel.add_argument("--open", action="store_true", help="Open the focused node in OpsCryer in your browser.")
+    p_rel.set_defaults(handler=_cmd_kg_relations)
+
+    p_lnk = kg_sub.add_parser(
+        "link",
+        help="Build (and optionally open) an OpsCryer deep link focused on a node or path.",
+    )
+    p_lnk.add_argument("node", nargs="?", default="", help="Node ID or search label to focus in OpsCryer.")
+    p_lnk.add_argument("--view", choices=sorted(VALID_OPSCRYER_VIEWS), default="local_links")
+    p_lnk.add_argument("--depth", type=int, default=2)
+    p_lnk.add_argument("--relation", default="")
+    p_lnk.add_argument("--path-to", default="", help="Optional target node ID to trace shortest path to.")
+    p_lnk.add_argument("--opscryer-url", default=None)
+    p_lnk.add_argument("--open", action="store_true", help="Launch the OpsCryer deep link in your browser.")
+    p_lnk.set_defaults(handler=_cmd_kg_link)
+
+    p_add = kg_sub.add_parser("add-node", help="Upsert a node into a KG tier.")
+    p_add.add_argument("--id", required=True)
+    p_add.add_argument("--label", default="")
+    p_add.add_argument("--kind", default="service")
+    p_add.add_argument("--tier", default="personal")
+    p_add.add_argument("--summary", default="")
+    p_add.add_argument("--file", default=None)
+    p_add.set_defaults(handler=_cmd_kg_add_node)
+
+    p_edge = kg_sub.add_parser("add-edge", help="Add a directed edge to a KG tier.")
+    p_edge.add_argument("--source", required=True)
+    p_edge.add_argument("--target", required=True)
+    p_edge.add_argument("--relation", default="depends_on")
+    p_edge.add_argument("--tier", default="personal")
+    p_edge.add_argument("--file", default=None)
+    p_edge.set_defaults(handler=_cmd_kg_add_edge)
+
+    p_rm = kg_sub.add_parser("remove-node", help="Remove a node from a KG tier.")
+    p_rm.add_argument("--id", required=True)
+    p_rm.add_argument("--tier", default="personal")
+    p_rm.add_argument("--file", default=None)
+    p_rm.set_defaults(handler=_cmd_kg_remove_node)
+
+    p_obs = kg_sub.add_parser("observe", help="Record a structured Jev operational observation.")
+    p_obs.add_argument("--subject", required=True)
+    p_obs.add_argument("--symptom", required=True)
+    p_obs.add_argument("--resolution", required=True)
+    p_obs.add_argument("--tier", default="personal")
+    p_obs.add_argument("--file", default=None)
+    p_obs.set_defaults(handler=_cmd_kg_observe)
+
+    p_val = kg_sub.add_parser("validate", help="Run boundary linter validation across all tiers.")
+    p_val.set_defaults(handler=_cmd_kg_validate)
+
+    p_bs = kg_sub.add_parser("backstage", help="Export Zero-AI Backstage v1alpha1 entities.")
+    p_bs.add_argument("--format", choices=("json", "yaml"), default="json")
+    p_bs.add_argument("--namespace", default="default")
+    p_bs.set_defaults(handler=_cmd_kg_backstage)
+
+    p_obs_vault = kg_sub.add_parser(
+        "harvest-obsidian",
+        help="Harvest a local Obsidian vault into a personal-tier Knowledge Graph.",
+    )
+    p_obs_vault.add_argument("--vault", required=True, help="Path to local Obsidian vault directory.")
+    p_obs_vault.add_argument("--output", default=None, help="Optional standalone JSON file path instead of personal KG.")
+    p_obs_vault.add_argument(
+        "--no-persist",
+        action="store_true",
+        help="Preview harvest counts without merging into the personal-tier Knowledge Graph.",
+    )
+    p_obs_vault.add_argument(
+        "--exclude",
+        default=None,
+        help="Comma-separated directory names to exclude in addition to default exclusions.",
+    )
+    p_obs_vault.set_defaults(handler=_cmd_kg_harvest_obsidian)
+
+    p_vaults = kg_sub.add_parser("vaults", help="Auto-discover local Obsidian vaults and remembered vault paths.")
+    p_vaults.set_defaults(handler=_cmd_kg_vaults)
+
+
+def _cmd_kg_status(_args: argparse.Namespace) -> int:
+    return _emit(curator_status())
+
+
+def _cmd_kg_query(args: argparse.Namespace) -> int:
+    return _emit(query_unified_knowledge(args.query, limit=args.limit, opscryer_base_url=args.opscryer_url))
+
+
+def _cmd_kg_relations(args: argparse.Namespace) -> int:
+    import webbrowser
+
+    payload = traverse_relations(
+        args.node,
+        depth=args.depth,
+        direction=args.direction,
+        relation=args.relation,
+        limit=args.limit,
+        opscryer_base_url=args.opscryer_url,
+    )
+    if args.open and payload.get("opscryer_url"):
+        webbrowser.open(str(payload["opscryer_url"]))
+        payload["opened_in_browser"] = True
+    _emit(payload)
+    return 0 if payload.get("found") else 2
+
+
+def _cmd_kg_link(args: argparse.Namespace) -> int:
+    import webbrowser
+
+    node_id = str(args.node or "").strip()
+    resolved_label = ""
+    if node_id:
+        rel = traverse_relations(node_id, depth=1, opscryer_base_url=args.opscryer_url)
+        if rel.get("found") and isinstance(rel.get("focus"), dict):
+            node_id = str(rel["focus"]["id"])
+            resolved_label = str(rel["focus"].get("label") or node_id)
+    url = build_opscryer_deep_link(
+        node_id,
+        base_url=args.opscryer_url,
+        view=args.view,
+        depth=args.depth,
+        relation=args.relation,
+        path_to=args.path_to,
+    )
+    if args.open:
+        webbrowser.open(url)
+    return _emit({"node_id": node_id, "label": resolved_label, "view": args.view, "depth": args.depth, "opscryer_url": url})
+
+
+def _cmd_kg_add_node(args: argparse.Namespace) -> int:
+    explicit = Path(args.file) if args.file else None
+    node = {"id": args.id, "label": args.label or args.id, "kind": args.kind, "summary": args.summary}
+    return _emit(upsert_curated_node(node, tier=args.tier, explicit_path=explicit))
+
+
+def _cmd_kg_add_edge(args: argparse.Namespace) -> int:
+    explicit = Path(args.file) if args.file else None
+    return _emit(add_curated_edge(args.source, args.target, args.relation, tier=args.tier, explicit_path=explicit))
+
+
+def _cmd_kg_remove_node(args: argparse.Namespace) -> int:
+    explicit = Path(args.file) if args.file else None
+    return _emit(remove_curated_node(args.id, tier=args.tier, explicit_path=explicit))
+
+
+def _cmd_kg_observe(args: argparse.Namespace) -> int:
+    explicit = Path(args.file) if args.file else None
+    return _emit(
+        record_jev_observation(
+            subject_id=args.subject,
+            symptom=args.symptom,
+            resolution=args.resolution,
+            tier=args.tier,
+            explicit_path=explicit,
+        )
+    )
+
+
+def _cmd_kg_validate(_args: argparse.Namespace) -> int:
+    report = validate_all_tiers()
+    _emit(report)
+    return 0 if report["ok"] else 1
+
+
+def _cmd_kg_backstage(args: argparse.Namespace) -> int:
+    unified = query_unified_knowledge("", limit=1000)
+    graph = {"nodes": unified["matched_nodes"], "edges": unified["matched_edges"]}
+    if args.format == "yaml":
+        print(dump_backstage_yaml(graph, namespace=args.namespace), end="")
+        return 0
+    return _emit({"entities": export_backstage_entities(graph, namespace=args.namespace)})
+
+
+def _cmd_kg_harvest_obsidian(args: argparse.Namespace) -> int:
+    import hashlib
+    import time
+
+    exclude_dirs: frozenset[str] = DEFAULT_OBSIDIAN_EXCLUDE_DIRS
+    if args.exclude:
+        extra = {part.strip() for part in str(args.exclude).split(",") if part.strip()}
+        exclude_dirs = exclude_dirs | extra
+    started = time.perf_counter()
+    try:
+        payload = harvest_obsidian_vault(Path(args.vault), exclude_dirs=exclude_dirs)
+    except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2, sort_keys=True, ensure_ascii=False))
+        return 2
+
+    all_nodes = payload.get("nodes", [])
+    note_nodes = [n for n in all_nodes if str(n.get("id") or "").startswith("obsidian-note:")]
+    redacted = sum(1 for n in note_nodes if "[REDACTED" in str(n.get("summary") or ""))
+    receipt: dict[str, Any] = {
+        "ok": True,
+        "vault": payload["vault"],
+        "tier": "personal",
+        "notes_indexed": len(note_nodes),
+        "node_count": payload["node_count"],
+        "edge_count": payload["edge_count"],
+        "secrets_redacted": redacted,
+        "graph_revision": payload["graph_revision"],
+    }
+    if payload["warnings"]:
+        receipt["warnings"] = payload["warnings"]
+    if args.output:
+        out_path = Path(args.output)
+        write_json_atomic(out_path, payload)
+        receipt["output_path"] = str(out_path)
+    elif not bool(getattr(args, "no_persist", False)):
+        saved = merge_obsidian_harvest(payload)
+        remember_obsidian_vault(args.vault)
+        receipt["persisted_to"] = saved["path"]
+        receipt["personal_graph_revision"] = saved["graph_revision"]
+        vault_hash = hashlib.sha256(str(Path(args.vault).resolve()).encode("utf-8")).hexdigest()[:12]
+        MetricsLedger().record(
+            "obsidian_harvest",
+            vault_hash=vault_hash,
+            notes_indexed=len(note_nodes),
+            edges_indexed=len(payload.get("edges", [])),
+            secrets_redacted=redacted,
+            latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        )
+    return _emit(receipt)
+
+
+def _cmd_kg_vaults(_args: argparse.Namespace) -> int:
+    vaults = discover_obsidian_vaults()
+    return _emit({"count": len(vaults), "vaults": vaults})

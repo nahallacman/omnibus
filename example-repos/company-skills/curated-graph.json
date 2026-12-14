@@ -1,0 +1,1054 @@
+{
+  "schema_version": "brain-curated-kg/v1",
+  "tier": "company",
+  "updated_at": "2026-11-18T00:00:00Z",
+  "nodes": {
+    "agent:omnibus-curator": {
+      "label": "Omnibus Unified Local KG Curator",
+      "kind": "ai_agent_unit",
+      "domain": "processes_workflows",
+      "summary": "Dedicated local unified Knowledge Graph curator subagent owned by Omnibus (personal > group > company tiers + isolated MR staging + Jev adapter).",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-14T22:30:00Z"
+    },
+    "agent:k8s-ops-responder": {
+      "label": "Kubernetes & Container Ops Responder",
+      "kind": "ai_agent_unit",
+      "domain": "processes_workflows",
+      "summary": "Small-context runtime operations agent for Kubernetes rollouts, CrashLoopBackOff, ingress networking, Compose healthchecks, and storage pressure.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "agent_profile",
+      "default_model_tier": "hydrogen",
+      "allowed_tools": ["kubectl", "docker", "podman"],
+      "persona_directive": "Act strictly from observed cluster or container output; run read-only diagnostics first and never guess missing names."
+    },
+    "agent:ci-release-engineer": {
+      "label": "CI & Release Verification Engineer",
+      "kind": "ai_agent_unit",
+      "domain": "processes_workflows",
+      "summary": "Agent specializing in failing CI jobs, CRLF line-ending gates, commitlint checks, test assertions, and missing build dependencies.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "agent_profile",
+      "default_model_tier": "moderate_local",
+      "allowed_tools": ["python", "git"],
+      "persona_directive": "Reproduce failing CI checks locally using exact runner steps, preserve LF line endings, and verify full pass before pushing."
+    },
+    "agent:git-mr-auditor": {
+      "label": "Git & Merge Request Readiness Auditor",
+      "kind": "ai_agent_unit",
+      "domain": "processes_workflows",
+      "summary": "Agent specializing in branch diff hygiene, Conventional Commits, merge-conflict isolation, and human review handoff.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "agent_profile",
+      "default_model_tier": "hydrogen",
+      "allowed_tools": ["git", "python"],
+      "persona_directive": "Push clean tested branches only; never create or auto-merge Merge Requests via API."
+    },
+    "agent:security-mls-steward": {
+      "label": "Security, TLS/OIDC & MLS Steward",
+      "kind": "ai_agent_unit",
+      "domain": "processes_workflows",
+      "summary": "Agent specializing in secret leak containment, TLS/OIDC token troubleshooting, and Bell-LaPadula (rank, compartments) lease/enclave triage.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "agent_profile",
+      "default_model_tier": "moderate_local",
+      "allowed_tools": ["openssl", "python", "git"],
+      "persona_directive": "Fail closed on unknown trust or leaked credentials; never echo raw secrets or bridge higher-rank data downward."
+    },
+    "agent:repo-code-maintainer": {
+      "label": "Repository Python Code & Test Maintainer",
+      "kind": "ai_agent_unit",
+      "domain": "processes_workflows",
+      "summary": "Agent specializing in test-driven Python bug isolation, traceback diagnosis, and clean regression test coverage.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "agent_profile",
+      "default_model_tier": "moderate_local",
+      "allowed_tools": ["python", "git"],
+      "persona_directive": "Reproduce failures with targeted tests before editing, fix the root cause cleanly, and verify with full suite runs."
+    },
+    "dtree:root": {
+      "label": "Deterministic Agent Context Root Router",
+      "kind": "operational_process",
+      "domain": "processes_workflows",
+      "summary": "Top-level deterministic decision tree dispatching tasks to security/MLS, CI/Git, Kubernetes/container, or code/storage context subtrees.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "decision_node",
+      "predicates": [
+        {
+          "id": "root-sig-security",
+          "context_equals": {"domain": "security"},
+          "next_node": "dtree:domain-security-mls"
+        },
+        {
+          "id": "root-sig-alpha",
+          "context_equals": {"compartment": "alpha"},
+          "next_node": "dtree:domain-security-mls"
+        },
+        {
+          "id": "root-tok-security",
+          "match_any_tokens": [
+            "secret", "trufflehog", "opsec", "credential", "tls", "cert", "certificate",
+            "x509", "oidc", "jwt", "jwks", "401", "403", "mls", "compartment", "clearance",
+            "lease", "y-fork", "yfork", "capsule", "enclave", "spillage", "spill", "tamper"
+          ],
+          "next_node": "dtree:domain-security-mls"
+        },
+        {
+          "id": "root-sig-ci-git",
+          "context_equals": {"domain": "ci_git"},
+          "next_node": "dtree:domain-ci-git"
+        },
+        {
+          "id": "root-prefix-ci-git",
+          "target_prefixes": ["mr/", "pr/", "branch:"],
+          "next_node": "dtree:domain-ci-git"
+        },
+        {
+          "id": "root-tok-ci-git",
+          "match_any_tokens": [
+            "ci", "pipeline", "job", "commitlint", "crlf", "lf", "mr", "merge",
+            "compare", "rebase", "conflict", "conflicts", "unmerged", "worktree", "git"
+          ],
+          "next_node": "dtree:domain-ci-git"
+        },
+        {
+          "id": "root-sig-k8s",
+          "context_equals": {"domain": "k8s"},
+          "next_node": "dtree:domain-k8s"
+        },
+        {
+          "id": "root-prefix-k8s",
+          "target_prefixes": ["deploy/", "deployment/", "pod/", "svc/", "ing/", "ingress/", "container/"],
+          "next_node": "dtree:domain-k8s"
+        },
+        {
+          "id": "root-tok-k8s",
+          "match_any_tokens": [
+            "k8s", "kubectl", "pod", "pods", "deploy", "deployment", "rollout",
+            "crashloop", "crashloopbackoff", "oom", "oomkilled", "137", "ingress",
+            "service", "svc", "endpoints", "endpointslice", "networkpolicy",
+            "502", "503", "504", "compose", "container", "containerfile",
+            "dockerfile", "podman", "docker"
+          ],
+          "next_node": "dtree:domain-k8s"
+        }
+      ],
+      "default_next": "dtree:domain-code-ops"
+    },
+    "dtree:domain-k8s": {
+      "label": "Kubernetes & Container Subtree",
+      "kind": "operational_process",
+      "domain": "deployments_k8s",
+      "summary": "Routes Kubernetes and container operational tasks into CrashLoop/OOM, ingress/network, Compose debug, or rollout verification.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "decision_node",
+      "predicates": [
+        {
+          "id": "k8s-container-compose",
+          "match_any_tokens": [
+            "compose", "container", "containerfile", "dockerfile", "podman",
+            "docker", "healthcheck", "uid", "gid"
+          ],
+          "next_node": "ctxpack:container-compose-debug"
+        },
+        {
+          "id": "k8s-crashloop-oom",
+          "match_any_tokens": [
+            "crashloop", "crashloopbackoff", "oom", "oomkilled", "137", "restart",
+            "restarts", "createcontainerconfigerror", "configmap", "imagepullbackoff",
+            "liveness", "readiness", "startup", "exit"
+          ],
+          "next_node": "ctxpack:k8s-crashloop-oom"
+        },
+        {
+          "id": "k8s-network-ingress",
+          "match_any_tokens": [
+            "ingress", "service", "endpoints", "endpointslice", "networkpolicy",
+            "dns", "coredns", "502", "503", "504", "unreachable", "timeout", "port", "routing"
+          ],
+          "next_node": "ctxpack:k8s-network-ingress"
+        }
+      ],
+      "default_next": "ctxpack:k8s-rollout-verify"
+    },
+    "dtree:domain-ci-git": {
+      "label": "CI & Git Subtree",
+      "kind": "operational_process",
+      "domain": "processes_workflows",
+      "summary": "Routes CI/CD and Git tasks into conflict rebase, MR readiness audit, or CI pipeline failure diagnosis.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "decision_node",
+      "predicates": [
+        {
+          "id": "ci-git-conflict",
+          "match_any_tokens": ["conflict", "conflicts", "rebase", "unmerged", "diverged", "cherry-pick"],
+          "next_node": "ctxpack:git-conflict-rebase"
+        },
+        {
+          "id": "ci-git-mr-prefix",
+          "target_prefixes": ["mr/", "pr/"],
+          "next_node": "ctxpack:git-mr-readiness"
+        },
+        {
+          "id": "ci-git-mr-readiness",
+          "match_any_tokens": ["mr", "merge", "compare", "pr", "review", "readiness", "disjoint", "conventional"],
+          "next_node": "ctxpack:git-mr-readiness"
+        }
+      ],
+      "default_next": "ctxpack:ci-pipeline-failure"
+    },
+    "dtree:domain-security-mls": {
+      "label": "Security, TLS/OIDC & MLS Subtree",
+      "kind": "operational_process",
+      "domain": "processes_workflows",
+      "summary": "Routes security tasks into enclave incidents (MLS-gated), secret leak containment, TLS/OIDC auth, or MLS compartment triage.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "decision_node",
+      "predicates": [
+        {
+          "id": "sec-alpha-enclave-sig",
+          "context_equals": {"compartment": "alpha"},
+          "next_node": "ctxpack:alpha-enclave-incident"
+        },
+        {
+          "id": "sec-alpha-enclave-tok",
+          "match_all_tokens": ["alpha"],
+          "match_any_tokens": ["enclave", "incident", "spill", "spillage", "crown", "breach"],
+          "next_node": "ctxpack:alpha-enclave-incident"
+        },
+        {
+          "id": "sec-secret-leak",
+          "match_any_tokens": ["secret", "trufflehog", "opsec", "password", "apikey", "leak", "exposed", "rotate", "revoked", "token"],
+          "next_node": "ctxpack:security-secret-leak"
+        },
+        {
+          "id": "sec-tls-oidc",
+          "match_any_tokens": ["tls", "cert", "certificate", "x509", "oidc", "jwt", "jwks", "kid", "401", "expire", "expired", "handshake", "san", "refresh"],
+          "next_node": "ctxpack:security-tls-oidc"
+        }
+      ],
+      "default_next": "ctxpack:mls-compartment-triage"
+    },
+    "dtree:domain-code-ops": {
+      "label": "Code Maintenance & Storage Operations Subtree",
+      "kind": "operational_process",
+      "domain": "processes_workflows",
+      "summary": "Routes storage/database pressure and general Python test-driven bugfix tasks.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "decision_node",
+      "predicates": [
+        {
+          "id": "code-storage-db",
+          "match_any_tokens": ["disk", "full", "storage", "pvc", "sqlite", "postgres", "wal", "lock", "locked", "vacuum", "retention", "quota", "aead", "cache", "space"],
+          "next_node": "ctxpack:storage-db-pressure"
+        }
+      ],
+      "default_next": "ctxpack:python-bugfix-tdd"
+    },
+    "ctxpack:k8s-rollout-verify": {
+      "label": "Kubernetes Deployment Rollout Verification",
+      "kind": "knowledge_article",
+      "domain": "deployments_k8s",
+      "summary": "Verify rollout progression, Ready replica count, image digest convergence, and rollout rollback options.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "k8s_rollout",
+      "recommended_agent": "agent:k8s-ops-responder",
+      "classification": {"rank": 10, "compartments": []},
+      "system_directive": "Verify {target} in namespace {namespace} using exact rollout probes.",
+      "parameter_defaults": {"target": "deploy/app", "namespace": "default", "branch": "main", "test_target": "tests"},
+      "decision_facts": [
+        "Available replicas must equal spec replicas before declaring rollout healthy.",
+        "Pending pods beyond 60s indicate quota, scheduling, or pull backoffs.",
+        "Rollout undo restores previous ReplicaSet without image rebuilding."
+      ],
+      "parameterized_commands": [
+        "kubectl -n {namespace} rollout status {target} --timeout=60s",
+        "kubectl -n {namespace} get pods -l app={target} -o wide",
+        "kubectl -n {namespace} describe {target}"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "rollout_healthy_converged",
+          "when": "successfully rolled out or 100% Ready replicas match spec",
+          "trigger_keywords": ["ready", "available", "rolled", "converged", "healthy", "rollout"],
+          "action_command": "kubectl -n {namespace} rollout status {target} --timeout=60s",
+          "remediation": "Record observed replica counts and image revision as verified."
+        },
+        {
+          "option_id": "progress_deadline_exceeded",
+          "when": "ProgressDeadlineExceeded or pods remain Pending",
+          "trigger_keywords": ["pending", "deadline", "quota", "insufficient", "unschedulable"],
+          "action_command": "kubectl -n {namespace} describe {target}",
+          "remediation": "Inspect scheduler events for node taints or resource quota limits."
+        },
+        {
+          "option_id": "image_pull_backoff_bad_tag",
+          "when": "ImagePullBackOff or ErrImagePull in pod waiting reason",
+          "trigger_keywords": ["imagepullbackoff", "errimagepull", "manifest", "registry"],
+          "action_command": "kubectl -n {namespace} get events --sort-by=.lastTimestamp",
+          "remediation": "Verify image tag exists in registry and imagePullSecrets match namespace."
+        },
+        {
+          "option_id": "bad_revision_rollback",
+          "when": "new ReplicaSet fails readiness and prior revision was healthy",
+          "trigger_keywords": ["rollback", "undo", "regression", "revision", "degraded"],
+          "action_command": "kubectl -n {namespace} rollout undo {target}",
+          "remediation": "Trigger controlled rollback after logging failing pod events."
+        }
+      ],
+      "verification_gates": [
+        "All replicas report Ready=True and rollout status exits 0.",
+        "Zero warning events recorded after last pod transition."
+      ],
+      "stop_and_escalate": [
+        "Do not force-delete StatefulSet pods without operator consent.",
+        "Escalate if ImagePullBackOff persists with valid tag and secret."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    },
+    "ctxpack:k8s-crashloop-oom": {
+      "label": "Kubernetes CrashLoopBackOff & OOM Triage",
+      "kind": "knowledge_article",
+      "domain": "deployments_k8s",
+      "summary": "Diagnose exiting pods by branching deterministically on OOMKilled 137, missing ConfigMap/Secret, probe failures, or entrypoint exit.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "k8s_crashloop",
+      "recommended_agent": "agent:k8s-ops-responder",
+      "classification": {"rank": 10, "compartments": []},
+      "system_directive": "Isolate exit reason for {target} in {namespace}; pick exact matching remediation.",
+      "parameter_defaults": {"target": "pod/app", "namespace": "default", "branch": "main", "test_target": "tests"},
+      "decision_facts": [
+        "ExitCode 137 with reason OOMKilled means cgroup memory limit was exceeded.",
+        "CreateContainerConfigError points to a missing ConfigMap, Secret, or key.",
+        "Liveness probes killed before warmup cause exit 143/137 restart loops."
+      ],
+      "parameterized_commands": [
+        "kubectl -n {namespace} describe {target}",
+        "kubectl -n {namespace} logs {target} --previous --tail=80",
+        "kubectl -n {namespace} get {target} -o jsonpath='{.status.containerStatuses[0].lastState}'"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "oom_killed_137",
+          "when": "lastState terminated shows OOMKilled or ExitCode 137",
+          "trigger_keywords": ["oom", "oomkilled", "137", "memory", "cgroup"],
+          "action_command": "kubectl -n {namespace} describe {target}",
+          "remediation": "Raise container resources.limits.memory or reduce worker heap/cache."
+        },
+        {
+          "option_id": "config_mount_missing",
+          "when": "CreateContainerConfigError or missing configmap/secret key",
+          "trigger_keywords": ["createcontainerconfigerror", "configmap", "secret", "mount", "envfrom", "missing"],
+          "action_command": "kubectl -n {namespace} describe {target}",
+          "remediation": "Create or patch the missing ConfigMap/Secret key in namespace manifest."
+        },
+        {
+          "option_id": "probe_startup_timeout",
+          "when": "liveness/startup probe timeout with HTTP error kills healthy boot",
+          "trigger_keywords": ["liveness", "startup", "probe", "killed", "143", "timeout"],
+          "action_command": "kubectl -n {namespace} get events --field-selector involvedObject.name={target}",
+          "remediation": "Move slow boot window to startupProbe with higher failureThreshold."
+        },
+        {
+          "option_id": "entrypoint_command_error",
+          "when": "non-zero app exit code (1 or 2) with panic or bad CLI flag in previous logs",
+          "trigger_keywords": ["panic", "exit", "traceback", "flag", "permission", "exec"],
+          "action_command": "kubectl -n {namespace} logs {target} --previous --tail=80",
+          "remediation": "Fix invalid command/args or missing file path in container spec."
+        }
+      ],
+      "verification_gates": [
+        "Pod reaches Running Ready=True and restarts stabilize for >=60s.",
+        "Previous logs match the selected root cause without speculative claims."
+      ],
+      "stop_and_escalate": [
+        "Never blindly double memory limits past node capacity without leak check.",
+        "Escalate if kernel panic or host-level OOM affects sibling nodes."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    },
+    "ctxpack:k8s-network-ingress": {
+      "label": "Kubernetes Service, DNS & Ingress Diagnostics",
+      "kind": "knowledge_article",
+      "domain": "deployments_k8s",
+      "summary": "Diagnose 502/503/504 and unreachable services across EndpointSlices, port mapping, NetworkPolicy, and Ingress TLS backends.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "k8s_network",
+      "recommended_agent": "agent:k8s-ops-responder",
+      "classification": {"rank": 10, "compartments": []},
+      "system_directive": "Trace Service->EndpointSlice->Pod->NetworkPolicy path for {target} in {namespace}.",
+      "parameter_defaults": {"target": "svc/app", "namespace": "default", "branch": "main", "test_target": "tests"},
+      "decision_facts": [
+        "Empty EndpointSlice addresses almost always indicate selector mismatch or unready pods.",
+        "Service targetPort must match the containerPort actually bound by the process.",
+        "Default-deny NetworkPolicy drops cross-namespace ingress until explicit allow rule exists."
+      ],
+      "parameterized_commands": [
+        "kubectl -n {namespace} get endpointslices -l kubernetes.io/service-name={target}",
+        "kubectl -n {namespace} describe {target}",
+        "kubectl -n {namespace} get networkpolicy -o yaml"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "empty_endpointslices",
+          "when": "EndpointSlice endpoints list is empty or shows 0 ready addresses",
+          "trigger_keywords": ["endpoint", "endpoints", "endpointslice", "empty", "selector", "503"],
+          "action_command": "kubectl -n {namespace} get endpointslices -l kubernetes.io/service-name={target}",
+          "remediation": "Align Service selector labels with Pod template labels and verify Ready=True."
+        },
+        {
+          "option_id": "port_targetport_mismatch",
+          "when": "Endpoints exist but connections refuse due to wrong targetPort or protocol",
+          "trigger_keywords": ["targetport", "port", "refused", "mismatch", "bind"],
+          "action_command": "kubectl -n {namespace} describe {target}",
+          "remediation": "Update Service targetPort to match container listening port."
+        },
+        {
+          "option_id": "networkpolicy_drop",
+          "when": "traffic times out from ingress/client namespace with restrictive NetworkPolicy",
+          "trigger_keywords": ["networkpolicy", "timeout", "dropped", "blocked", "policy", "deny"],
+          "action_command": "kubectl -n {namespace} get networkpolicy -o yaml",
+          "remediation": "Add explicit ingress/egress NetworkPolicy rule for caller namespace/port."
+        },
+        {
+          "option_id": "ingress_upstream_502_504",
+          "when": "Ingress controller logs upstream 502/504 or CoreDNS lookup failure",
+          "trigger_keywords": ["502", "504", "ingress", "upstream", "dns", "coredns"],
+          "action_command": "kubectl -n {namespace} get ingress -o wide",
+          "remediation": "Check backend TLS annotations, proxy-read-timeout, and CoreDNS health."
+        }
+      ],
+      "verification_gates": [
+        "EndpointSlice lists >=1 ready pod address on expected targetPort.",
+        "In-cluster curl or HTTP probe returns expected 2xx/3xx status."
+      ],
+      "stop_and_escalate": [
+        "Never disable cluster-wide NetworkPolicies; scope allow rules to least privilege.",
+        "Escalate if CNI / BGP node routes are failing across multiple namespaces."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    },
+    "ctxpack:container-compose-debug": {
+      "label": "Docker & Podman Compose Container Debug",
+      "kind": "knowledge_article",
+      "domain": "deployments_k8s",
+      "summary": "Resolve multi-container healthcheck waits, UID/volume permissions, host port collisions, and missing packages in Containerfiles.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "container_compose",
+      "recommended_agent": "agent:k8s-ops-responder",
+      "classification": {"rank": 10, "compartments": []},
+      "system_directive": "Inspect container state, healthchecks, and logs for {target}.",
+      "parameter_defaults": {"target": "omnibus", "namespace": "compose", "branch": "main", "test_target": "scripts/run_container_tests.py"},
+      "decision_facts": [
+        "depends_on service_healthy blocks startup if healthcheck hits wrong host or port.",
+        "Non-root container UIDs (1000) need writable /tmp or chowned mount directories.",
+        "Copy requirements.txt and run pip install before copying source for layer caching."
+      ],
+      "parameterized_commands": [
+        "docker compose -f containers/docker-compose.test.yml ps -a",
+        "docker compose -f containers/docker-compose.test.yml logs --tail=80 {target}",
+        "python scripts/run_container_tests.py --check-only"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "healthcheck_dependency_timeout",
+          "when": "container stays unhealthy or dependency service never passes /healthz",
+          "trigger_keywords": ["healthz", "unhealthy", "healthcheck", "depends_on", "dependency", "timeout"],
+          "action_command": "docker compose -f containers/docker-compose.test.yml logs --tail=80 {target}",
+          "remediation": "Fix healthcheck URL/port inside container (use 127.0.0.1) and service bind host."
+        },
+        {
+          "option_id": "uid_volume_permission",
+          "when": "PermissionError writing cache, socket, or data inside non-root container",
+          "trigger_keywords": ["permission", "eacces", "uid", "chown", "readonly", "writable", "chmod"],
+          "action_command": "docker compose -f containers/docker-compose.test.yml ps -a",
+          "remediation": "Write runtime state under /tmp or chown target path to UID 1000 in Containerfile."
+        },
+        {
+          "option_id": "host_port_conflict",
+          "when": "address already in use when binding container port",
+          "trigger_keywords": ["address", "already", "bind", "port", "conflict", "9000", "8443"],
+          "action_command": "docker compose -f containers/docker-compose.test.yml down -v",
+          "remediation": "Remove stale compose stack or remap host port binding."
+        },
+        {
+          "option_id": "build_missing_dependency",
+          "when": "ModuleNotFoundError or stale layer in built container image",
+          "trigger_keywords": ["modulenotfounderror", "build", "pip", "requirements", "import", "image"],
+          "action_command": "docker compose -f containers/docker-compose.test.yml build --no-cache {target}",
+          "remediation": "Declare runtime package in requirements.txt and rebuild image cleanly."
+        }
+      ],
+      "verification_gates": [
+        "Dependent containers report healthy status cleanly.",
+        "python scripts/run_container_tests.py --check-only exits 0."
+      ],
+      "stop_and_escalate": [
+        "Never run production containers as UID 0 root as a permission workaround.",
+        "Always run compose down -v in cleanup so ephemeral test state does not linger."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    },
+    "ctxpack:ci-pipeline-failure": {
+      "label": "CI Pipeline Gate & Verification Failure",
+      "kind": "knowledge_article",
+      "domain": "processes_workflows",
+      "summary": "Resolve CI test stage failures: CRLF endings, unittest failures, commitlint case errors, and missing runtime dependencies.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "ci_pipeline",
+      "recommended_agent": "agent:ci-release-engineer",
+      "classification": {"rank": 10, "compartments": []},
+      "system_directive": "Diagnose failing CI gate for {target} on branch {branch}; fix with LF compliance.",
+      "parameter_defaults": {"target": "ci_verify.py", "namespace": "ci", "branch": "main", "test_target": "scripts/ci_verify.py"},
+      "decision_facts": [
+        "ci_verify.py rejects any tracked file containing Windows CRLF (\\r\\n) bytes.",
+        "utility-run CI installs requirements.txt when present before running scripts/ci_verify.py.",
+        "commitlint requires lowercase Conventional Commit subjects (feat:, fix:, chore:)."
+      ],
+      "parameterized_commands": [
+        "python scripts/ci_verify.py",
+        "git log -n 3 --oneline {branch}",
+        "git diff --check"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "crlf_line_ending_violation",
+          "when": "Found CRLF line endings in repository files",
+          "trigger_keywords": ["crlf", "line", "ending", "endings", "lf", "r\\n"],
+          "action_command": "python scripts/ci_verify.py",
+          "remediation": "Rewrite file with newline='\\n' LF endings and run git diff --check."
+        },
+        {
+          "option_id": "unit_test_assertion_failure",
+          "when": "FAILED (failures=... or errors=...) in unittest runner output",
+          "trigger_keywords": ["assertionerror", "fail", "failed", "unittest", "traceback", "error"],
+          "action_command": "python -m unittest {test_target} -v",
+          "remediation": "Fix the underlying code or stale test expectation and re-run full ci_verify.py."
+        },
+        {
+          "option_id": "commitlint_subject_case",
+          "when": "commitlint rejects uppercase letters or missing conventional type prefix",
+          "trigger_keywords": ["commitlint", "subject", "uppercase", "conventional", "prefix"],
+          "action_command": "git log -n 5 --oneline",
+          "remediation": "Amend unpushed commit subject to strict lowercase conventional commit format."
+        },
+        {
+          "option_id": "dependency_import_missing",
+          "when": "ModuleNotFoundError in CI container due to missing requirements.txt entry",
+          "trigger_keywords": ["modulenotfounderror", "requirements", "pip", "dependency", "import"],
+          "action_command": "git diff HEAD -- requirements.txt pyproject.toml",
+          "remediation": "Add the verified package requirement to requirements.txt and pyproject.toml."
+        }
+      ],
+      "verification_gates": [
+        "python scripts/ci_verify.py prints Zero CRLF and exits 0 with zero failures.",
+        "No ad-hoc debug scripts left behind in repository root."
+      ],
+      "stop_and_escalate": [
+        "Never replace failing assertions with skips to force green CI.",
+        "Escalate if external registry proxy outage causes transient network install failure."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    },
+    "ctxpack:git-mr-readiness": {
+      "label": "Git Branch & Merge Request Readiness Audit",
+      "kind": "knowledge_article",
+      "domain": "processes_workflows",
+      "summary": "Validate branch cleanliness, Conventional Commits, LF endings, disjoint scope, and generate a human Compare Link without auto-merging.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "git_mr",
+      "recommended_agent": "agent:git-mr-auditor",
+      "classification": {"rank": 10, "compartments": []},
+      "system_directive": "Audit branch {branch} readiness for human review; never open or merge MRs via API.",
+      "parameter_defaults": {"target": "HEAD", "namespace": "git", "branch": "main", "test_target": "scripts/ci_verify.py"},
+      "decision_facts": [
+        "AI agents push branches and share Compare Links; humans open and merge MRs.",
+        "Every commit subject must be lowercase Conventional Commits.",
+        "Branches must merge cleanly with origin/main with zero conflicts."
+      ],
+      "parameterized_commands": [
+        "git status --short --branch",
+        "git diff --stat origin/main..HEAD",
+        "python scripts/ci_verify.py"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "verify_clean_diff_and_lf",
+          "when": "ready to inspect diff scope, untracked files, and CRLF status",
+          "trigger_keywords": ["diff", "clean", "lf", "audit", "readiness", "ready", "check"],
+          "action_command": "git diff --stat origin/main..HEAD",
+          "remediation": "Confirm only intended files changed and all tests pass locally."
+        },
+        {
+          "option_id": "amend_conventional_commit",
+          "when": "commit message has uppercase letters or wrong prefix",
+          "trigger_keywords": ["commit", "message", "conventional", "uppercase", "amend"],
+          "action_command": "git log -n 5 --oneline origin/main..HEAD",
+          "remediation": "Reword local branch commits to lowercase '<type>: <summary>' before push."
+        },
+        {
+          "option_id": "disjoint_scope_audit",
+          "when": "unrelated local WIP or concurrent branch changes leaked into staged diff",
+          "trigger_keywords": ["disjoint", "scope", "wip", "unrelated", "staged", "leak"],
+          "action_command": "git status --short --branch",
+          "remediation": "Unstage unrelated files or isolate work in a clean git worktree."
+        },
+        {
+          "option_id": "generate_compare_link_only",
+          "when": "branch is pushed and ready for human MR creation",
+          "trigger_keywords": ["compare", "link", "open", "mr", "push", "review"],
+          "action_command": "git log -n 1 --oneline HEAD",
+          "remediation": "Push branch to remote and return the GitLab Compare URL to the user."
+        }
+      ],
+      "verification_gates": [
+        "Full test suite and LF line-ending check pass on final HEAD commit.",
+        "Zero secrets, embedded tokens, or unrelated WIP files in diff."
+      ],
+      "stop_and_escalate": [
+        "NEVER call API to open an MR or set merge_when_pipeline_succeeds.",
+        "Escalate if force-pushing a shared protected branch would be required."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    },
+    "ctxpack:git-conflict-rebase": {
+      "label": "Git Merge Conflict & Worktree Rebase Recovery",
+      "kind": "knowledge_article",
+      "domain": "processes_workflows",
+      "summary": "Resolve merge conflicts safely in an isolated worktree without disturbing dirty local checkouts.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "git_rebase",
+      "recommended_agent": "agent:git-mr-auditor",
+      "classification": {"rank": 10, "compartments": []},
+      "system_directive": "Resolve conflicts on {branch} cleanly in an isolated worktree.",
+      "parameter_defaults": {"target": "HEAD", "namespace": "git", "branch": "main", "test_target": "scripts/ci_verify.py"},
+      "decision_facts": [
+        "Worktrees prevent clobbering uncommitted work in the main checkout.",
+        "Always check git diff --name-only --diff-filter=U to list unmerged paths.",
+        "Re-run full CI verification after resolving any rebase conflict."
+      ],
+      "parameterized_commands": [
+        "git fetch origin main",
+        "git diff --name-only --diff-filter=U",
+        "git rebase --show-current-patch"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "isolated_worktree_rebase",
+          "when": "branch conflicts with updated main while primary checkout has dirty edits",
+          "trigger_keywords": ["worktree", "dirty", "rebase", "conflict", "main"],
+          "action_command": "git fetch origin main",
+          "remediation": "Rebase branch inside a temporary git worktree, test, push, then prune worktree."
+        },
+        {
+          "option_id": "inspect_unmerged_paths",
+          "when": "rebase stopped mid-flight with conflict markers in specific files",
+          "trigger_keywords": ["unmerged", "markers", "both", "modified", "mid-flight"],
+          "action_command": "git diff --name-only --diff-filter=U",
+          "remediation": "Inspect conflict hunks, preserve both sides' invariants, stage, and rebase --continue."
+        },
+        {
+          "option_id": "abort_unsafe_rebase",
+          "when": "wrong base branch or unexpected binary/large conflict occurred",
+          "trigger_keywords": ["abort", "wrong", "binary", "unsafe", "revert"],
+          "action_command": "git rebase --abort",
+          "remediation": "Abort rebase cleanly and verify git status before choosing new base."
+        }
+      ],
+      "verification_gates": [
+        "Zero conflict markers (<<<<<<< / >>>>>>>) remain in tracked files.",
+        "Re-running test suite passes after final rebase commit."
+      ],
+      "stop_and_escalate": [
+        "Never discard existing local dirty changes outside the branch without permission.",
+        "Escalate if conflicts require semantic API redesign across sibling repos."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    },
+    "ctxpack:security-secret-leak": {
+      "label": "Secret Leak & OPSEC Exposure Containment",
+      "kind": "knowledge_article",
+      "domain": "processes_workflows",
+      "summary": "Contain TruffleHog findings, embedded URL tokens, or hardcoded PII/path leaks without echoing raw secrets.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "security_secret",
+      "recommended_agent": "agent:security-mls-steward",
+      "classification": {"rank": 20, "compartments": []},
+      "system_directive": "Contain secret/OPSEC exposure for {target}; never echo raw secrets in output.",
+      "parameter_defaults": {"target": "repo", "namespace": "security", "branch": "main", "test_target": "tests"},
+      "decision_facts": [
+        "Committed or log-printed tokens are compromised and must be rotated immediately.",
+        "Public repos must never contain internal host suffixes, workstation paths, or API key literals.",
+        "Test fixtures must generate ephemeral secrets at runtime rather than hardcoding static high-entropy strings."
+      ],
+      "parameterized_commands": [
+        "git log --stat -n 3",
+        "python -m omnibus_engine.cli logout",
+        "python scripts/ci_verify.py"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "revoke_and_rotate_token",
+          "when": "embedded oauth2/PAT/API token printed in remote URL or commit history",
+          "trigger_keywords": ["oauth2", "pat", "printed", "remote", "url", "rotate", "revoked", "exposed"],
+          "action_command": "git log --stat -n 3",
+          "remediation": "Alert user to revoke and rotate credential immediately and switch remote to credential helper."
+        },
+        {
+          "option_id": "replace_literal_with_env_ref",
+          "when": "TruffleHog flags static token literal or fixture in config/tests",
+          "trigger_keywords": ["trufflehog", "literal", "fixture", "high-entropy", "hardcoded", "secret"],
+          "action_command": "python scripts/ci_verify.py",
+          "remediation": "Replace static secret with runtime env ref or ephemeral generator in test/compose."
+        },
+        {
+          "option_id": "purge_local_cache_and_session",
+          "when": "workstation compromise suspected or local credential cache needs immediate wipe",
+          "trigger_keywords": ["wipe", "purge", "session", "workstation", "local", "cache"],
+          "action_command": "python -m omnibus_engine.cli logout",
+          "remediation": "Run brain logout to remove session.json and encrypted slice cache, then rotate IdP refresh token."
+        }
+      ],
+      "verification_gates": [
+        "TruffleHog secret scan exits 0 on pushed branch.",
+        "Response contains zero raw credential characters."
+      ],
+      "stop_and_escalate": [
+        "Do NOT assume history rewrite alone renders an already-pushed secret safe.",
+        "Escalate immediately to human credential owner whenever an external token leaked."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    },
+    "ctxpack:security-tls-oidc": {
+      "label": "TLS Certificate & OIDC Auth Diagnostics",
+      "kind": "knowledge_article",
+      "domain": "processes_workflows",
+      "summary": "Diagnose 401 unauthorized, RS256 JWKS key-id/audience mismatches, X.509 SAN/expiry errors, and token refresh failures.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "security_auth",
+      "recommended_agent": "agent:security-mls-steward",
+      "classification": {"rank": 10, "compartments": []},
+      "system_directive": "Diagnose TLS/OIDC failure on {target}; preserve fail-closed verification.",
+      "parameter_defaults": {"target": "omnibus:8443", "namespace": "auth", "branch": "main", "test_target": "tests/test_central_sync.py"},
+      "decision_facts": [
+        "Central server accepts only RS256 OIDC tokens signed with >=2048-bit RSA keys.",
+        "Issuer URL trailing slashes and audience string must match central policy.",
+        "Non-loopback central servers require valid TLS cert/key or explicit container opt-in."
+      ],
+      "parameterized_commands": [
+        "python -m omnibus_engine.cli central cache-status",
+        "python -m unittest tests.test_central_sync -v",
+        "openssl s_client -connect {target} -servername {target}"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "oidc_jwks_kid_or_aud_mismatch",
+          "when": "401 due to unknown kid, wrong aud/iss, unsupported alg, or <2048-bit key",
+          "trigger_keywords": ["401", "jwks", "kid", "aud", "audience", "issuer", "rs256", "oidc"],
+          "action_command": "python -m unittest tests.test_central_sync -v",
+          "remediation": "Align policy oidc.issuer/audience and ensure IdP advertises RS256 signing key in JWKS."
+        },
+        {
+          "option_id": "tls_cert_expired_or_san_mismatch",
+          "when": "SSLCertVerificationError, SAN hostname mismatch, or expired X.509 cert",
+          "trigger_keywords": ["tls", "ssl", "x509", "certificate", "san", "expired", "ca", "handshake"],
+          "action_command": "openssl s_client -connect {target} -servername {target}",
+          "remediation": "Pass --ca-file CA bundle to client or renew server certificate with matching SAN."
+        },
+        {
+          "option_id": "silent_refresh_or_relogin",
+          "when": "cached ID token expired or server revoked stale session",
+          "trigger_keywords": ["refresh", "refresh_token", "session", "expire", "relogin", "login"],
+          "action_command": "python -m omnibus_engine.cli login --no-browser",
+          "remediation": "Re-authenticate via brain login so session.json and encrypted cache refresh cleanly."
+        }
+      ],
+      "verification_gates": [
+        "Next brain central sync returns HTTP 200 and updates manifest timestamp.",
+        "Non-loopback TLS verification stays enabled without insecure bypasses."
+      ],
+      "stop_and_escalate": [
+        "NEVER accept alg=none, HS256, or unverified JWT signatures.",
+        "Escalate if company IdP JWKS endpoint returns persistent 5xx errors."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    },
+    "ctxpack:mls-compartment-triage": {
+      "label": "Bell-LaPadula MLS Rank & Compartment Triage",
+      "kind": "knowledge_article",
+      "domain": "processes_workflows",
+      "summary": "Diagnose 403 forbidden slice/write denials, cross-group Y-fork blocks, lease attenuation, and M-of-N declassification quorums.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "mls_lattice",
+      "recommended_agent": "agent:security-mls-steward",
+      "classification": {"rank": 20, "compartments": []},
+      "system_directive": "Evaluate (rank, compartments) dominance cleanly for {target}; never bypass MLS.",
+      "parameter_defaults": {"target": "slice", "namespace": "mls", "branch": "main", "test_target": "tests/test_project_layer_and_mls.py"},
+      "decision_facts": [
+        "Dominance requires caller_rank >= item_rank AND item_compartments subset of caller_compartments.",
+        "Cross-group Y-fork promotions are blocked to prevent lateral scraping.",
+        "Lowering classification rank or stripping compartments requires M-of-N DeclassificationCapsule quorum."
+      ],
+      "parameterized_commands": [
+        "python -m omnibus_engine.cli central cache-status",
+        "python -m unittest tests.test_project_layer_and_mls tests.test_central_mode_integration -v",
+        "python -m omnibus_engine.cli mls benchmark --iterations 50"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "insufficient_lease_clearance",
+          "when": "403 or missing node because caller rank/compartments or writer_groups do not cover label",
+          "trigger_keywords": ["403", "clearance", "dominate", "lease", "missing", "writer_groups", "compartment"],
+          "action_command": "python -m omnibus_engine.cli central cache-status",
+          "remediation": "Verify IdP group claim mapping in central policy or request appropriate team group assignment."
+        },
+        {
+          "option_id": "cross_group_yfork_blocked",
+          "when": "CROSS_GROUP_ISOLATION_BLOCKED or WIDENING_BLOCKED on Y-fork skill promotion",
+          "trigger_keywords": ["y-fork", "yfork", "cross_group", "widening", "promote", "scrape"],
+          "action_command": "python -m unittest tests.test_project_layer_and_mls -v",
+          "remediation": "Keep promotion within same compartment diode or obtain security steward approval."
+        },
+        {
+          "option_id": "m_of_n_capsule_quorum_needed",
+          "when": "write rejected as label downgrade or declassification without quorum capsule",
+          "trigger_keywords": ["downgrade", "declassify", "declassification", "capsule", "quorum", "monotonic", "taint"],
+          "action_command": "python -m unittest tests.test_phase3_security_hardening -v",
+          "remediation": "Create DLP-checked DeclassificationCapsule signed by M-of-N distinct stewards."
+        }
+      ],
+      "verification_gates": [
+        "Access denial behaves fail-closed with zero leaked node IDs or summaries.",
+        "Authorized group members receive only their exact dominated slice."
+      ],
+      "stop_and_escalate": [
+        "NEVER downgrade node labels or disable compartment checks to unblock a caller.",
+        "Escalate downgrade requests to designated security quorum signers."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    },
+    "ctxpack:python-bugfix-tdd": {
+      "label": "Python Bug Isolation & Test-Driven Fix",
+      "kind": "knowledge_article",
+      "domain": "processes_workflows",
+      "summary": "Reproduce failing Python behavior with a minimal test, isolate exception root cause, patch cleanly, and verify with full CI.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "python_bugfix",
+      "recommended_agent": "agent:repo-code-maintainer",
+      "classification": {"rank": 10, "compartments": []},
+      "system_directive": "Reproduce {target} failure cleanly in {test_target} before editing source.",
+      "parameter_defaults": {"target": "omnibus_engine", "namespace": "repo", "branch": "main", "test_target": "tests"},
+      "decision_facts": [
+        "Write or run a failing regression test before modifying implementation.",
+        "Keep fixes local without duplicating shared helpers or loosening assertions.",
+        "Open modified Python files with newline='\\n' on Windows to keep LF endings."
+      ],
+      "parameterized_commands": [
+        "python -m unittest {test_target} -v",
+        "python -m py_compile {target}",
+        "python scripts/ci_verify.py"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "reproduce_failing_unittest",
+          "when": "bug report describes wrong return value or failing behavior without stack trace yet",
+          "trigger_keywords": ["reproduce", "wrong", "mismatch", "bug", "regression", "unexpected"],
+          "action_command": "python -m unittest {test_target} -v",
+          "remediation": "Run targeted unittest module first, isolate failing assertion, then inspect callee."
+        },
+        {
+          "option_id": "isolate_boundary_exception",
+          "when": "traceback raises TypeError, ValueError, KeyError, or AttributeError on edge input",
+          "trigger_keywords": ["traceback", "typeerror", "valueerror", "keyerror", "attributeerror", "none", "exception"],
+          "action_command": "python -m py_compile {target}",
+          "remediation": "Add explicit boundary guard at offending frame and cover null/empty input in tests."
+        },
+        {
+          "option_id": "verify_full_suite_and_lf",
+          "when": "patch is applied and needs regression and line-ending sign-off",
+          "trigger_keywords": ["verify", "patch", "pass", "full", "suite", "cleanup"],
+          "action_command": "python scripts/ci_verify.py",
+          "remediation": "Confirm all tests pass and zero CRLF files remain after final edit."
+        }
+      ],
+      "verification_gates": [
+        "Targeted test passes consistently across repeat runs.",
+        "python scripts/ci_verify.py exits 0 cleanly."
+      ],
+      "stop_and_escalate": [
+        "Never wrap core logic in bare except: pass or relax existing test assertions.",
+        "Escalate if fix breaks public CLI contract or cross-repo schema compatibility."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    },
+    "ctxpack:storage-db-pressure": {
+      "label": "PVC Disk, SQLite WAL & Cache Pressure Recovery",
+      "kind": "knowledge_article",
+      "domain": "hardware_topology",
+      "summary": "Resolve PVC/disk full warnings, SQLite WAL contention locks, and stale AEAD cache accumulation cleanly.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "company",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "storage_pressure",
+      "recommended_agent": "agent:k8s-ops-responder",
+      "classification": {"rank": 10, "compartments": []},
+      "system_directive": "Measure disk usage and lock holders for {target} before pruning artifacts.",
+      "parameter_defaults": {"target": "data", "namespace": "default", "branch": "main", "test_target": "tests"},
+      "decision_facts": [
+        "Deleting open log files without signaling the writer fails to reclaim inode blocks.",
+        "SQLite busy/locked errors in WAL mode require single-writer serialization or checkpointing.",
+        "Expired AEAD caches can be evicted safely without losing authoritative central state."
+      ],
+      "parameterized_commands": [
+        "df -h {target}",
+        "python -m omnibus_engine.cli central cache-status",
+        "python -m omnibus_engine.cli mls benchmark --iterations 20"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "pvc_disk_capacity_trim",
+          "when": "No space left on device or filesystem usage >=85%",
+          "trigger_keywords": ["disk", "space", "full", "pvc", "quota", "enospc", "df", "usage"],
+          "action_command": "df -h {target}",
+          "remediation": "Rotate old audit/archive files or expand PVC quota cleanly."
+        },
+        {
+          "option_id": "sqlite_wal_lock_checkpoint",
+          "when": "database is locked or oversized -wal file blocks reads/writes",
+          "trigger_keywords": ["sqlite", "wal", "lock", "locked", "busy", "database", "checkpoint"],
+          "action_command": "python -m omnibus_engine.cli mls benchmark --iterations 20",
+          "remediation": "Serialize writers, run PRAGMA wal_checkpoint(TRUNCATE), and verify timeout setting."
+        },
+        {
+          "option_id": "evict_expired_aead_cache",
+          "when": "stale encrypted local cache or orphaned temporary files consume workspace disk",
+          "trigger_keywords": ["aead", "cache", "stale", "expired", "evict", "temp"],
+          "action_command": "python -m omnibus_engine.cli central cache-status",
+          "remediation": "Re-sync or purge expired cache envelopes cleanly with brain logout / central sync."
+        }
+      ],
+      "verification_gates": [
+        "Filesystem free space recovered below threshold and lock wait returns 0.",
+        "Authoritative store integrity verifies clean after trim."
+      ],
+      "stop_and_escalate": [
+        "Never rm live database -wal/-shm sidecar files while writers hold open file descriptors.",
+        "Escalate if underlying hardware volume reports I/O or SMART errors."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    }
+  },
+  "edges": [
+    {"source": "agent:omnibus-curator", "target": "skill:prior-art-tool-evaluation", "relation": "enforces_skill"},
+    {"source": "dtree:root", "target": "dtree:domain-security-mls", "relation": "branches_to"},
+    {"source": "dtree:root", "target": "dtree:domain-ci-git", "relation": "branches_to"},
+    {"source": "dtree:root", "target": "dtree:domain-k8s", "relation": "branches_to"},
+    {"source": "dtree:root", "target": "dtree:domain-code-ops", "relation": "branches_to"},
+    {"source": "dtree:domain-k8s", "target": "ctxpack:k8s-crashloop-oom", "relation": "resolves_to"},
+    {"source": "dtree:domain-k8s", "target": "ctxpack:k8s-network-ingress", "relation": "resolves_to"},
+    {"source": "dtree:domain-k8s", "target": "ctxpack:container-compose-debug", "relation": "resolves_to"},
+    {"source": "dtree:domain-k8s", "target": "ctxpack:k8s-rollout-verify", "relation": "resolves_to"},
+    {"source": "dtree:domain-ci-git", "target": "ctxpack:git-conflict-rebase", "relation": "resolves_to"},
+    {"source": "dtree:domain-ci-git", "target": "ctxpack:git-mr-readiness", "relation": "resolves_to"},
+    {"source": "dtree:domain-ci-git", "target": "ctxpack:ci-pipeline-failure", "relation": "resolves_to"},
+    {"source": "dtree:domain-security-mls", "target": "ctxpack:security-secret-leak", "relation": "resolves_to"},
+    {"source": "dtree:domain-security-mls", "target": "ctxpack:security-tls-oidc", "relation": "resolves_to"},
+    {"source": "dtree:domain-security-mls", "target": "ctxpack:mls-compartment-triage", "relation": "resolves_to"},
+    {"source": "dtree:domain-code-ops", "target": "ctxpack:storage-db-pressure", "relation": "resolves_to"},
+    {"source": "dtree:domain-code-ops", "target": "ctxpack:python-bugfix-tdd", "relation": "resolves_to"},
+    {"source": "agent:k8s-ops-responder", "target": "ctxpack:k8s-rollout-verify", "relation": "executes_context"},
+    {"source": "agent:k8s-ops-responder", "target": "ctxpack:k8s-crashloop-oom", "relation": "executes_context"},
+    {"source": "agent:k8s-ops-responder", "target": "ctxpack:k8s-network-ingress", "relation": "executes_context"},
+    {"source": "agent:k8s-ops-responder", "target": "ctxpack:container-compose-debug", "relation": "executes_context"},
+    {"source": "agent:k8s-ops-responder", "target": "ctxpack:storage-db-pressure", "relation": "executes_context"},
+    {"source": "agent:ci-release-engineer", "target": "ctxpack:ci-pipeline-failure", "relation": "executes_context"},
+    {"source": "agent:git-mr-auditor", "target": "ctxpack:git-mr-readiness", "relation": "executes_context"},
+    {"source": "agent:git-mr-auditor", "target": "ctxpack:git-conflict-rebase", "relation": "executes_context"},
+    {"source": "agent:security-mls-steward", "target": "ctxpack:security-secret-leak", "relation": "executes_context"},
+    {"source": "agent:security-mls-steward", "target": "ctxpack:security-tls-oidc", "relation": "executes_context"},
+    {"source": "agent:security-mls-steward", "target": "ctxpack:mls-compartment-triage", "relation": "executes_context"},
+    {"source": "agent:repo-code-maintainer", "target": "ctxpack:python-bugfix-tdd", "relation": "executes_context"},
+    {"source": "ctxpack:k8s-rollout-verify", "target": "skill:deploy-k8s", "relation": "uses_skill"},
+    {"source": "ctxpack:k8s-crashloop-oom", "target": "skill:deploy-k8s", "relation": "uses_skill"},
+    {"source": "ctxpack:git-mr-readiness", "target": "skill:review-mr", "relation": "uses_skill"},
+    {"source": "ctxpack:ci-pipeline-failure", "target": "skill:review-mr", "relation": "uses_skill"}
+  ]
+}

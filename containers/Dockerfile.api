@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+# Multi-replica Omnibus v2 Live API container (FastAPI + Uvicorn + Postgres/SQLite).
+# Supports offline/air-gapped wheelhouses via:
+#   --build-arg PIP_FIND_LINKS=/wheels --build-arg PIP_NO_INDEX=1
+ARG PYTHON_BASE_IMAGE=python:3.11-slim
+FROM ${PYTHON_BASE_IMAGE}
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    OMNIBUS_HOME=/tmp/omnibus-home/.omnibus \
+    OMNIBUS_BIND_HOST=0.0.0.0 \
+    PORT=8091 \
+    WORKERS=2
+
+ARG PIP_FIND_LINKS=""
+ARG PIP_NO_INDEX=""
+ARG GIT_SHA=""
+ENV OMNIBUS_GIT_SHA="${GIT_SHA}"
+
+RUN umask 022 \
+    && groupadd --gid 1000 omnibus \
+    && useradd --uid 1000 --gid omnibus --home-dir /var/lib/omnibus --create-home --shell /usr/sbin/nologin omnibus \
+    && mkdir -p /app /var/lib/omnibus/data /tmp/wheelhouse \
+    && chown -R omnibus:omnibus /app /var/lib/omnibus
+
+WORKDIR /app
+
+COPY pyproject.toml README.md requirements.txt /app/
+COPY config/ /app/config/
+COPY src/ /app/src/
+
+RUN umask 022 \
+    && mkdir -p /tmp/wheelhouse \
+    && FIND_LINKS="${PIP_FIND_LINKS:-/tmp/wheelhouse}" \
+    && if [ -n "${PIP_NO_INDEX}" ]; then \
+         PIP_FIND_LINKS="${FIND_LINKS}" pip install --no-cache-dir --no-index --find-links "${FIND_LINKS}" -r requirements.txt \
+         && PIP_FIND_LINKS="${FIND_LINKS}" pip install --no-cache-dir --no-index --find-links "${FIND_LINKS}" --no-deps .; \
+       else \
+         PIP_FIND_LINKS="${FIND_LINKS}" pip install --no-cache-dir --find-links "${FIND_LINKS}" -r requirements.txt \
+         && PIP_FIND_LINKS="${FIND_LINKS}" pip install --no-cache-dir --find-links "${FIND_LINKS}" --no-deps .; \
+       fi \
+    && chmod -R a+rX /usr/local/lib/python3.11/site-packages /usr/local/bin \
+    && rm -rf /tmp/wheelhouse /app/build \
+    && chown -R omnibus:omnibus /app /var/lib/omnibus
+
+USER 1000:1000
+# Fail the container build immediately if site-packages permissions or imports are broken for UID 1000.
+RUN python -c "import meshworks, omnibus_engine, omnibus_engine.api.app, fastapi, uvicorn; assert omnibus_engine.api.app.create_app is not None"
+
+EXPOSE 8091
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/healthz', timeout=3)" || exit 1
+
+ENTRYPOINT ["uvicorn", "omnibus_engine.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8091", "--workers", "2"]

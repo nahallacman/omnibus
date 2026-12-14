@@ -1,0 +1,166 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# Omnibus (`omnibus-engine`)
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
+[![Security](https://img.shields.io/badge/Security-Bell--LaPadula_MLS-7C3AED.svg)](SECURITY.md)
+[![Air-Gapped](https://img.shields.io/badge/Verification-Air--Gapped_CI-15803D.svg)](scripts/ci_verify.py)
+[![MCP](https://img.shields.io/badge/Protocol-Open_MCP_%2B_SEP--1865-0F766E.svg)](README.md#3-connect-any-ai-client-zero-vendor-lock-in)
+
+**Omnibus** (`omnibus-engine`) is a **governed, clearance-enforced Knowledge, Skill & State Plane** for engineering teams and AI agents. It unifies broad company directives with local group, personal, project `.ai/`, and **Obsidian vault** overrides in a single deterministic engine—while keeping pinned `non_overridable` security baselines and Bell-LaPadula `(rank, compartments)` isolation intact.
+
+Omnibus serves as the **Knowledge & State Pillar** alongside **[Meshworks](https://github.com/nahallacman/meshworks)** (Execution & Air-Gap Plane) and **[OpsCryer](https://github.com/nahallacman/opscryer)** (Spatial Knowledge Graph & Live-Ops Cockpit).
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Tiers["Layered Precedence (company < group < personal < project .ai/)"]
+    CO["Company Directives<br/>(+ non_overridable security floors)"]
+    GR["Group / Team Overrides"]
+    PE["Personal Layer +<br/>Obsidian Vault Harvester"]
+    PR["Repository .ai/ &amp; .ai/local/"]
+  end
+
+  subgraph Engine["Omnibus Core Engine (omnibus-engine)"]
+    MLS["Bell-LaPadula MLS Lattice<br/>(rank 0-50, compartments)<br/>AEAD Envelopes • M-of-N Capsules"]
+    KG["Unified Knowledge Graph &amp;<br/>Zero-AI Harvesters (K8s, Prom, GitLab, Obsidian)"]
+    STORE["Multi-Replica State Store<br/>SQLite WAL / PostgreSQL Advisory Locks"]
+    API["Live API &amp; Central Sync<br/>OIDC JWKS • K8s TokenReview • FastAPI"]
+  end
+
+  subgraph Consumers["Vendor-Neutral Consumers & Open Adapters"]
+    HOSTS["Any MCP / Hook Host<br/>VS Code • Cursor • Claude Code • Codex • Antigravity"]
+    OC["OpsCryer<br/>Spatial Cockpit (:8088)"]
+    MW["Meshworks (&gt;=2.0)<br/>Air-Gap &amp; Model Casting"]
+  end
+
+  CO --> MLS
+  GR --> MLS
+  PE --> KG
+  PR --> MLS
+  MLS --> KG --> STORE --> API
+  API --> HOSTS
+  API --> OC
+  KG --> MW
+```
+
+---
+
+## Why Omnibus Is Different from Generic Chatbot Memory
+
+| Capability | Details |
+| :--- | :--- |
+| **Hierarchical Override Precedence** | Compiles `company` (`1`) < `group` (`2`) < `personal` (`3`) < `project .ai/` (`4`) < `project_local .ai/local/` (`5`) deterministically—teams and individuals can override company defaults for their specific area while `non_overridable` security baselines stay pinned. |
+| **Bell-LaPadula MLS Lattice & Storage Isolation** | Enforces `(rank 0-50, compartments)` dominance across nodes and skills (`src/omnibus_engine/security/mls_lattice.py`). Central sync filters slices server-side, stores ranks `< 40` in AES-256-GCM HKDF envelopes (`cryptography`), and streams ranks `>= 40` in memory only. |
+| **Zero-AI Obsidian Vault Harvester** | Deterministically indexes local Obsidian Markdown vaults into your `personal` tier (`omnibus kg harvest-obsidian`)—parsing YAML frontmatter (`mls_rank`, `compartments`, `domain`, `kind`), `[[Wikilinks]]`, tags, and automatically redacting embedded secrets while excluding `.obsidian`/`.trash`/`Private`. |
+| **Zero-Lock-In Multi-Host Integration** | Core capabilities run over **open stdio MCP**, **SEP-1865 MCP App UI**, and **auto-detecting stdlib hooks** (`omnibus-hook --format auto\|generic\|claude-code\|cursor\|antigravity`). Thin adapters wire **VS Code, Cursor, Claude Code, Codex CLI, Antigravity (CLI & GUI), or standalone shells** in one command (`omnibus integrate <host>`). |
+| **Multi-Replica Ready & Air-Gap Verified** | Pluggable `SQLiteStore` (WAL) and `PostgresStore` (advisory locks), pluggable `K8s TokenReview` + `OIDC JWKS` + constant-time bearer auth, Backstage `v1alpha1` YAML export, and sub-second air-gapped unit tests (`meshworks.airgap.enforce_airgap_socket_trap()`). |
+| **Tool-Repo Data Separation** | Fails closed (`TOOL_REPO_KG_WRITE_BLOCKED`) if any mutation targets a code repository—keeping real organizational knowledge outside source repos under `OMNIBUS_HOME` (`~/.omnibus`). |
+
+---
+
+## Quickstart
+
+### 1. Local Standalone Mode (Python `>= 3.11`)
+
+```bash
+# Install Omnibus (plus optional FastAPI/Uvicorn server extra)
+pip install -e ".[server]"
+
+# Bootstrap isolated local workstation storage under ~/.omnibus
+omnibus init --mode local
+
+# Query and validate all Knowledge Graph tiers
+omnibus kg status
+omnibus kg query "deployment" --limit 8
+omnibus kg validate
+
+# Upsert a personal override note and link it to a service
+omnibus kg add-node --tier personal --id note:staging-override --kind runbook \
+  --label "Staging Override" --summary "Use regional mirror in staging."
+omnibus kg add-edge --tier personal --source note:staging-override --target svc:api --relation documents
+```
+
+### 2. Harvest a Local Obsidian Vault (Personal Tier)
+
+```bash
+# Zero-AI deterministic harvest (wikilinks -> edges, YAML frontmatter -> MLS/domain metadata)
+omnibus kg harvest-obsidian --vault "/path/to/MyObsidianVault"
+
+# Optionally persist to a dedicated output file with extra folder exclusions
+omnibus kg harvest-obsidian \
+  --vault "/path/to/MyObsidianVault" \
+  --output "$HOME/.omnibus/data/obsidian-personal-graph.json" \
+  --exclude "Journal,Scratch"
+```
+
+### 3. Connect Any AI Client (Zero Vendor Lock-In)
+
+All Omnibus capabilities live in the **vendor-neutral core** (`omnibus` CLI, `omnibus-mcp` open stdio MCP server, `omnibus-hook` multi-host policy engine, and `ui://omnibus/app.html` SEP-1865 UI). Generate or install a thin adapter for whichever client you use:
+
+```bash
+pip install -e .
+omnibus init --mode local
+
+# Pick your host (zero vendor lock-in — all share the exact same core):
+omnibus integrate vscode        # Writes .vscode/mcp.json
+omnibus integrate cursor        # Writes .cursor/mcp.json
+omnibus integrate claude-code   # Writes .mcp.json + .claude/settings.local.json (MCP + hooks)
+omnibus integrate codex         # Emits Codex CLI [mcp_servers.omnibus] TOML
+omnibus integrate mcp-json      # Writes generic mcp.json (Claude Desktop, Windsurf, Zed, etc.)
+omnibus integrate antigravity   # Installs thin plugin/ bundle for agy CLI + GUI
+```
+
+Inspect real measured latency, context tokens saved, overrides resolved, and blocked violations anytime with `omnibus metrics` or `python scripts/benchmark_mcp_and_hooks.py`. See [plugin/README.md](plugin/README.md) for optional Antigravity plugin packaging details.
+
+### 4. Run the Live API Server or Container
+
+```bash
+# Start the local FastAPI / Uvicorn server on 127.0.0.1:8091
+uvicorn omnibus_engine.api.app:create_app --factory --host 127.0.0.1 --port 8091
+
+# Or build the hardened non-root UID 1000 container image
+docker build -f containers/Dockerfile.api -t omnibus-engine:2.0.0 .
+```
+
+### 5. Central Mode with OIDC Clearance Filtering
+
+```bash
+# Authenticate via OIDC device flow and pull your clearance-filtered encrypted slice
+omnibus init --url https://omnibus.example.org:8443
+omnibus central sync
+omnibus kg query "runbook"
+```
+
+---
+
+## Verification & Quality Gates
+
+```bash
+python scripts/ci_verify.py
+```
+
+The offline verification gate enforces:
+- **Air-gapped unit execution:** All unit tests run inside `meshworks.airgap.enforce_airgap_socket_trap()` (blocking outbound DNS/sockets).
+- **Plugin & Public Clean-Room Hygiene:** Validates [`plugin/plugin.json`](plugin/plugin.json) schema, logo asset, agents, skills, rules, and zero private/internal metadata leaks.
+- **Architectural invariants:** `<= 700` LOC per production module, 100% `SPDX-License-Identifier: Apache-2.0` headers, strict `LF` line endings, and a single OS-branching boundary (`src/omnibus_engine/platform/adapter.py`).
+
+---
+
+## Ecosystem & Documentation
+
+- **[Meshworks](https://github.com/nahallacman/meshworks)** — Execution, model casting, and air-gap enforcement plane (`meshworks>=2.0`)
+- **[OpsCryer](https://github.com/nahallacman/opscryer)** — Zero-build spatial knowledge graph and live-ops cockpit
+- [plugin/README.md](plugin/README.md) — Antigravity plugin installation and Obsidian pairing
+- [SECURITY.md](SECURITY.md) — Threat model, MLS isolation, and vulnerability reporting
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Local workflow, invariants, and commit conventions
+- [CHANGELOG.md](CHANGELOG.md) — Release history (`v2.0.0` initial public release)
+- [docs/HARVESTER_PLUGINS_AND_ASK_API.md](docs/HARVESTER_PLUGINS_AND_ASK_API.md) — Harvester plugin architecture and `/api/v1/ask`
+- [docs/OPERATOR_GUIDE.md](docs/OPERATOR_GUIDE.md) — Operational deployment and central sync guide
+
+## License
+
+Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+FROM python:3.11-slim
+
+RUN useradd -m -u 1000 -s /bin/bash omnibus \
+    && mkdir -p /home/omnibus/.omnibus /workspace \
+    && chown -R 1000:1000 /home/omnibus /workspace \
+    && chmod 0700 /home/omnibus/.omnibus
+
+WORKDIR /workspace
+
+COPY requirements.txt /workspace/requirements.txt
+RUN pip install --no-cache-dir -r /workspace/requirements.txt
+
+COPY --chown=1000:1000 pyproject.toml README.md LICENSE NOTICE.md /workspace/
+COPY --chown=1000:1000 src /workspace/src
+COPY --chown=1000:1000 .ai /workspace/.ai
+COPY --chown=1000:1000 .agents /workspace/.agents
+COPY --chown=1000:1000 config /workspace/config
+COPY --chown=1000:1000 example-repos /workspace/example-repos
+COPY --chown=1000:1000 scripts /workspace/scripts
+COPY --chown=1000:1000 tests /workspace/tests
+COPY --chown=1000:1000 containers /workspace/containers
+
+RUN pip install --no-cache-dir --no-deps -e /workspace
+
+ENV HOME=/home/omnibus \
+    OMNIBUS_HOME=/home/omnibus/.omnibus \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+USER omnibus
+
+CMD ["python", "scripts/ci_verify.py"]

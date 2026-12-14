@@ -1,0 +1,68 @@
+{
+  "schema_version": "brain-curated-kg/v1",
+  "tier": "group",
+  "updated_at": "2026-11-18T00:00:00Z",
+  "nodes": {
+    "ctxpack:alpha-enclave-incident": {
+      "label": "Alpha Enclave Incident & Lease Revocation",
+      "kind": "knowledge_article",
+      "domain": "processes_workflows",
+      "summary": "Compartment-alpha enclave incident containment: RAM buffer zeroization, lease revocation, and central JSONL audit verification.",
+      "primary_url": "http://127.0.0.1:8089/api/knowledge-graph",
+      "tier": "group",
+      "curated": true,
+      "updated_at": "2026-11-18T00:00:00Z",
+      "node_role": "context_pack",
+      "task_family": "alpha_enclave_incident",
+      "recommended_agent": "agent:security-mls-steward",
+      "classification": {"rank": 30, "compartments": ["alpha"]},
+      "system_directive": "Contain alpha enclave incident on {target} without persisting enclave payload to disk.",
+      "parameter_defaults": {"target": "alpha-enclave", "namespace": "alpha", "branch": "main", "test_target": "tests/test_central_sync.py"},
+      "decision_facts": [
+        "Enclave (rank >=40) buffers must remain RAM-only and zeroize on lease expiry or revocation.",
+        "Revoking a compromised caller lease blocks live /api/v1/slice streaming immediately.",
+        "Every central mutation records timestamped subject provenance in knowledge-graph.json.audit.jsonl."
+      ],
+      "parameterized_commands": [
+        "python -m omnibus_engine.cli logout",
+        "python -m omnibus_engine.cli central cache-status",
+        "python -m unittest tests.test_phase3_security_hardening -v"
+      ],
+      "diagnostic_options": [
+        {
+          "option_id": "zeroize_enclave_ram_buffers",
+          "when": "active in-RAM buffer or suspected disk write from enclave session",
+          "trigger_keywords": ["zeroize", "ram", "buffer", "disk", "spillage", "enclave", "alpha"],
+          "action_command": "python -m unittest tests.test_phase3_security_hardening -v",
+          "remediation": "Invoke AEADEnvelopeStore.revoke_lease() and confirm zero disk persistence."
+        },
+        {
+          "option_id": "revoke_compromised_lease",
+          "when": "suspected unauthorized lease reuse or group removal not yet synced",
+          "trigger_keywords": ["revoke", "compromised", "lease", "unauthorized", "logout", "session"],
+          "action_command": "python -m omnibus_engine.cli logout",
+          "remediation": "Remove caller group in IdP, revoke session, and re-verify 403/cache purge."
+        },
+        {
+          "option_id": "audit_central_jsonl_trail",
+          "when": "post-incident audit required to verify exact write history in alpha compartment",
+          "trigger_keywords": ["audit", "jsonl", "trail", "history", "provenance", "writes"],
+          "action_command": "python -m omnibus_engine.cli central cache-status",
+          "remediation": "Inspect server knowledge-graph.json.audit.jsonl entries for alpha node writes."
+        }
+      ],
+      "verification_gates": [
+        "Zero enclave bytes present in on-disk cache files.",
+        "Unauthorized subject receives 403 and cached slice is purged."
+      ],
+      "stop_and_escalate": [
+        "Never copy alpha enclave content to lower-rank group/company nodes.",
+        "Escalate immediately to security lead if external disk exposure is confirmed."
+      ],
+      "output_contract": ["status", "selected_option", "commands_run", "verified", "next_action"]
+    }
+  },
+  "edges": [
+    {"source": "dtree:domain-security-mls", "target": "ctxpack:alpha-enclave-incident", "relation": "resolves_to"}
+  ]
+}

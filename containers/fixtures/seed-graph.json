@@ -1,0 +1,72 @@
+{
+  "nodes": {
+    "public:handbook": {
+      "label": "Company Handbook",
+      "kind": "knowledge_article",
+      "domain": "company_org",
+      "summary": "handbookpublicphrase shared with everyone",
+      "tier": "company",
+      "classification": {
+        "rank": 0,
+        "compartments": []
+      }
+    },
+    "internal:onboarding": {
+      "label": "Internal Onboarding",
+      "kind": "knowledge_article",
+      "domain": "company_org",
+      "summary": "onboardinginternalphrase unlabeled defaults to rank 10",
+      "tier": "company"
+    },
+    "alpha:architecture": {
+      "label": "Alpha Architecture",
+      "kind": "knowledge_article",
+      "domain": "processes_workflows",
+      "summary": "alphahermeticsecret architecture notes",
+      "tier": "group",
+      "classification": {
+        "rank": 30,
+        "compartments": ["alpha"]
+      }
+    },
+    "alpha:crown-jewel": {
+      "label": "Alpha Crown Jewel",
+      "kind": "knowledge_article",
+      "domain": "processes_workflows",
+      "summary": "crownjewelsecretphrase enclave only stream-only node",
+      "tier": "group",
+      "classification": {
+        "rank": 40,
+        "compartments": ["alpha"]
+      }
+    },
+    "beta:roadmap": {
+      "label": "Beta Roadmap",
+      "kind": "knowledge_article",
+      "domain": "processes_workflows",
+      "summary": "betahermeticsecret commercial pricing roadmap",
+      "tier": "group",
+      "classification": {
+        "rank": 20,
+        "compartments": ["beta"]
+      }
+    }
+  },
+  "edges": [
+    {
+      "source": "public:handbook",
+      "target": "internal:onboarding",
+      "relation": "references"
+    },
+    {
+      "source": "alpha:architecture",
+      "target": "alpha:crown-jewel",
+      "relation": "guards"
+    },
+    {
+      "source": "alpha:architecture",
+      "target": "beta:roadmap",
+      "relation": "depends_on"
+    }
+  ]
+}
