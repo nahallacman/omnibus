@@ -46,6 +46,7 @@ def create_app(
     k8s_reviewer: Callable[[str], dict[str, Any] | None] | None = None,
     authz_policy: AuthzPolicy | None = None,
     allowed_hosts: set[str] | None = None,
+    allowed_origins: set[str] | None = None,
     allow_anonymous: bool | None = None,
     rate_limit_per_min: int = 120,
 ) -> Any:
@@ -80,6 +81,11 @@ def create_app(
         effective_k8s_reviewer = build_k8s_token_reviewer()
     effective_allowed_hosts = (
         set(allowed_hosts) if allowed_hosts is not None else parse_allowed_hosts_env()
+    )
+    effective_allowed_origins = (
+        set(allowed_origins)
+        if allowed_origins is not None
+        else {o.strip() for o in os.environ.get("OMNIBUS_ALLOWED_ORIGINS", "").split(",") if o.strip()}
     )
 
     has_any_auth = bool(tokens) or effective_oidc is not None or effective_k8s_reviewer is not None
@@ -127,8 +133,8 @@ def create_app(
 
     class LeaseIssueRequest(BaseModel):
         subject: str = Field(default="")
-        user_rank: int = Field(default=0, ge=0, le=100)
-        user_compartments: list[str] = Field(default_factory=list)
+        user_rank: int | None = Field(default=None, ge=0, le=100)
+        user_compartments: list[str] | None = Field(default=None)
         host_id: str = "workstation"
         host_max_rank: int = Field(default=100, ge=0, le=100)
 
@@ -183,7 +189,7 @@ def create_app(
 
         # Enforce CSRF Origin check and 64 KiB body limit on mutating HTTP methods.
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-            if not is_allowed_origin(request.headers.get("origin")):
+            if not is_allowed_origin(request.headers.get("origin"), effective_allowed_origins or None):
                 return _apply_security_headers(JSONResponse(status_code=403, content={"detail": "Forbidden Origin header."}))
             content_len = request.headers.get("content-length")
             if content_len and content_len.isdigit() and int(content_len) > MAX_POST_BODY_BYTES:
@@ -327,9 +333,14 @@ def create_app(
     def post_central_lease(request: Request, body: LeaseIssueRequest) -> dict[str, Any]:
         ident = _get_identity(request)
         verified: SecurityLabel = ident["clearance"]
-        req_lbl = SecurityLabel(body.user_rank, frozenset(body.user_compartments)) if (body.user_rank or body.user_compartments) else verified
-        clamped = policy.clamp_clearance(verified, req_lbl)
-        # Always bind lease subject and clearance to the server-verified caller identity.
+        req_rank = verified.rank if body.user_rank is None else int(body.user_rank)
+        req_comps = (
+            verified.compartments
+            if body.user_compartments is None
+            else frozenset(str(c).strip().lower() for c in body.user_compartments if str(c).strip())
+        )
+        # Always bind lease subject and downward-clamped clearance to the server-verified caller identity.
+        clamped = policy.clamp_clearance(verified, SecurityLabel(req_rank, req_comps))
         return svc.central_issue_lease(
             subject=str(ident["subject"]),
             user_rank=clamped.rank,
@@ -346,7 +357,7 @@ def create_app(
         tier: str | None = Query(default=None),
     ) -> dict[str, Any]:
         eff = _effective_clearance(request, rank, compartments)
-        return svc.central_get_slice(rank=eff.rank, tier=tier)
+        return svc.central_get_slice(rank=eff.rank, compartments=sorted(eff.compartments), tier=tier)
 
     @app.post("/api/v1/nodes")
     def post_central_node(request: Request, body: NodeUpsertRequest) -> dict[str, Any]:
@@ -390,6 +401,8 @@ def serve_api(
     if dsn_or_dir:
         os.environ["OMNIBUS_STORE_DSN"] = dsn_or_dir
     if workers > 1:
+        # Propagate host into factory workers so non-loopback auth guards cannot be bypassed.
+        os.environ["OMNIBUS_BIND_HOST"] = host
         uvicorn.run(
             "omnibus_engine.api.app:create_app",
             factory=True,

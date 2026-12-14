@@ -22,10 +22,12 @@ import jwt
 from jwt import PyJWK, PyJWKClient, PyJWTError
 
 from omnibus_engine.platform.crypto import MIN_RSA_KEY_BITS, rsa, serialization
+from omnibus_engine.security.mls_lattice import is_forbidden_ssrf_ip
 
 MAX_POST_BODY_BYTES = 65536
 ALLOWED_ASYMMETRIC_ALGS: tuple[str, ...] = ("RS256", "PS256", "ES256", "EdDSA")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+_FORBIDDEN_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "metadata", "instance-data"})
 _DELEGATED_HEADER_MAP: dict[str, str] = {
     "x-gitlab-token": "gitlab",
     "x-k8s-token": "kubernetes",
@@ -56,6 +58,8 @@ def _validate_https_url(url: str, *, allow_http_loopback: bool = False) -> str:
     host = (parsed.hostname or "").strip().lower()
     if not host or parsed.username is not None or parsed.password is not None:
         raise ValueError(f"Invalid OIDC endpoint URL: {cleaned!r}")
+    if is_forbidden_ssrf_ip(host) or host in _FORBIDDEN_METADATA_HOSTS:
+        raise ValueError(f"OIDC endpoint host is blocked by SSRF policy: {cleaned!r}")
     # Permit plain http:// only on loopback when explicitly enabled for local test IdPs.
     if scheme == "https":
         return cleaned
@@ -71,13 +75,13 @@ def _extract_idp_groups(claims: Mapping[str, Any]) -> list[str]:
         val = claims.get(key)
         if isinstance(val, list):
             for item in val:
-                if str(item).strip():
-                    groups.add(str(item).strip())
+                if isinstance(item, str) and item.strip():
+                    groups.add(item.strip())
     realm_access = claims.get("realm_access")
     if isinstance(realm_access, Mapping) and isinstance(realm_access.get("roles"), list):
         for item in realm_access["roles"]:
-            if str(item).strip():
-                groups.add(str(item).strip())
+            if isinstance(item, str) and item.strip():
+                groups.add(item.strip())
     return sorted(groups)
 
 
@@ -237,8 +241,12 @@ class OIDCTokenVerifier:
                 leeway=self.clock_skew_seconds,
                 options=decode_options,
             )
-        except PyJWTError as exc:
+        except (PyJWTError, TypeError) as exc:
             raise PermissionError(f"OIDC_TOKEN_INVALID: {exc}") from exc
+
+        subject = str(claims.get("sub") or "").strip() if isinstance(claims.get("sub"), str) else ""
+        if not subject:
+            raise PermissionError("OIDC_TOKEN_INVALID: Token 'sub' claim must be a non-empty string.")
 
         if now_epoch is not None:
             now = float(now_epoch)
@@ -251,7 +259,7 @@ class OIDCTokenVerifier:
         return {
             "authenticated": True,
             "mode": "oidc_jwks",
-            "subject": str(claims.get("sub") or "anonymous"),
+            "subject": subject,
             "groups": _extract_idp_groups(claims),
             "claims": claims,
         }
@@ -348,6 +356,8 @@ def build_k8s_token_reviewer(
     if not api_server and k8s_host:
         host_fmt = f"[{k8s_host}]" if ":" in k8s_host and not k8s_host.startswith("[") else k8s_host
         api_server = f"https://{host_fmt}:{k8s_port}"
+    if api_server and opener is None:
+        api_server = _validate_https_url(api_server, allow_http_loopback=True).rstrip("/")
     review_url = f"{api_server}/apis/authentication.k8s.io/v1/tokenreviews" if api_server else ""
 
     reviewer_token_file = Path(

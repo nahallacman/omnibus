@@ -31,6 +31,17 @@ class AuthzPolicy:
     def resolve_identity(self, auth_result: Mapping[str, Any]) -> dict[str, Any]:
         """Compute authoritative subject, groups, MLS clearance, and writer flag."""
         mode = str(auth_result.get("mode") or "anonymous")
+        # Fail closed unconditionally whenever authentication did not succeed.
+        if not auth_result.get("authenticated"):
+            return {
+                "authenticated": False,
+                "mode": mode,
+                "subject": "anonymous",
+                "groups": [],
+                "clearance": SecurityLabel(0, frozenset()),
+                "is_writer": False,
+            }
+
         subject = str(auth_result.get("subject") or "anonymous")
         raw_groups = auth_result.get("groups") or []
         groups = sorted({str(g).strip() for g in raw_groups if str(g).strip()})
@@ -38,7 +49,7 @@ class AuthzPolicy:
 
         if mode == "anonymous":
             return {
-                "authenticated": bool(auth_result.get("authenticated")),
+                "authenticated": True,
                 "mode": mode,
                 "subject": subject,
                 "groups": groups,
@@ -106,10 +117,22 @@ class AuthzPolicy:
             if isinstance(raw.get("default_clearance"), Mapping)
             else SecurityLabel(0, frozenset())
         )
+        static_lbl = (
+            SecurityLabel.from_dict(dict(raw["static_token_clearance"]))
+            if isinstance(raw.get("static_token_clearance"), Mapping)
+            else SecurityLabel(30, frozenset())
+        )
+        static_writer = (
+            bool(raw["static_token_writer"])
+            if isinstance(raw.get("static_token_writer"), bool)
+            else True
+        )
         return cls(
             group_clearances=group_clearances,
             writer_groups=writers,
             default_clearance=default_lbl,
+            static_token_clearance=static_lbl,
+            static_token_writer=static_writer,
         )
 
 
