@@ -53,6 +53,7 @@ def register_kg_commands(subparsers: Any) -> None:
     p_q.add_argument("query", nargs="?", default="")
     p_q.add_argument("--limit", type=int, default=25)
     p_q.add_argument("--opscryer-url", default=None, help="Optional OpsCryer base URL for deep links.")
+    p_q.add_argument("--no-jev", action="store_true", help="Omit legacy Jev hints when querying.")
     p_q.set_defaults(handler=_cmd_kg_query)
 
     p_ask = kg_sub.add_parser(
@@ -102,6 +103,8 @@ def register_kg_commands(subparsers: Any) -> None:
         p_add.add_argument("--url", default="", help="Primary HTTPS/HTTP URL (Backstage, Grafana, GitLab, runbook).")
         p_add.add_argument("--link", action="append", default=[], help="Repeatable control-plane deep link ('Label=https://...').")
         p_add.add_argument("--tags", default="", help="Comma-separated tags.")
+        p_add.add_argument("--rank", type=int, default=None, help="Optional MLS classification rank (0-40).")
+        p_add.add_argument("--compartments", default="", help="Optional comma-separated MLS compartments.")
         p_add.add_argument("--file", default=None)
         add_write_governance_flags(p_add)
         p_add.set_defaults(handler=_cmd_kg_add_node)
@@ -287,6 +290,23 @@ def _cmd_kg_add_node(args: argparse.Namespace) -> int:
             "add-node", {**node, "tier": args.tier},
             rationale=args.rationale, proposed_by=args.proposed_by, queue_path=qfile,
         ))
+    if explicit is None and str(args.tier).strip().lower() in ("company", "group"):
+        from omnibus_engine.api.central_sync import CentralSyncError
+        from omnibus_engine.kg.central_mode import central_upsert_node, load_central_mode_settings
+        from omnibus_engine.security.mls_lattice import SecurityLabel
+
+        central_cfg = load_central_mode_settings()
+        if central_cfg is not None:
+            comps = frozenset(c.strip().lower() for c in str(getattr(args, "compartments", "") or "").split(",") if c.strip())
+            cls_label = SecurityLabel(int(args.rank), comps) if getattr(args, "rank", None) is not None else None
+            attrs = {k: v for k, v in node.items() if k != "id"}
+            try:
+                return _emit(central_upsert_node(central_cfg, node_id=args.id, tier=args.tier, attrs=attrs, classification=cls_label))
+            except (CentralSyncError, ValueError, PermissionError) as exc:
+                import sys
+
+                print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+                return 2
     return _emit(upsert_curated_node(node, tier=args.tier, explicit_path=explicit, **extract_mr_kwargs(args)))
 
 
@@ -300,6 +320,19 @@ def _cmd_kg_add_edge(args: argparse.Namespace) -> int:
             rationale=args.rationale, proposed_by=args.proposed_by, queue_path=qfile,
         ))
     explicit = Path(args.file) if args.file else None
+    if explicit is None and str(args.tier).strip().lower() in ("company", "group"):
+        from omnibus_engine.api.central_sync import CentralSyncError
+        from omnibus_engine.kg.central_mode import central_add_edge, load_central_mode_settings
+
+        central_cfg = load_central_mode_settings()
+        if central_cfg is not None:
+            try:
+                return _emit(central_add_edge(central_cfg, source=args.source, target=args.target, relation=args.relation))
+            except (CentralSyncError, ValueError, PermissionError) as exc:
+                import sys
+
+                print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+                return 2
     return _emit(add_curated_edge(args.source, args.target, args.relation, tier=args.tier, explicit_path=explicit, **extract_mr_kwargs(args)))
 
 
@@ -313,6 +346,19 @@ def _cmd_kg_remove_node(args: argparse.Namespace) -> int:
             rationale=args.rationale, proposed_by=args.proposed_by, queue_path=qfile,
         ))
     explicit = Path(args.file) if args.file else None
+    if explicit is None and str(args.tier).strip().lower() in ("company", "group"):
+        from omnibus_engine.api.central_sync import CentralSyncError
+        from omnibus_engine.kg.central_mode import central_remove_node, load_central_mode_settings
+
+        central_cfg = load_central_mode_settings()
+        if central_cfg is not None:
+            try:
+                return _emit(central_remove_node(central_cfg, node_id=args.id))
+            except (CentralSyncError, ValueError, PermissionError) as exc:
+                import sys
+
+                print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+                return 2
     return _emit(remove_curated_node(args.id, tier=args.tier, explicit_path=explicit, **extract_mr_kwargs(args)))
 
 

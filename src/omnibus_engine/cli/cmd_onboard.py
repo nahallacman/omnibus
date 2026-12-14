@@ -22,14 +22,18 @@ def register_onboard_commands(subparsers: Any) -> None:
     p_init = subparsers.add_parser("init", help="Bootstrap private OMNIBUS_HOME, keystore, and external KG tiers.")
     p_init.add_argument(
         "--mode",
-        choices=("local", "central"),
-        default="local",
-        help="Workstation operating mode: local standalone (default) or central API sync.",
+        choices=("local", "central", "remote"),
+        default=None,
+        help="Workstation operating mode: local standalone (default) or remote/central API sync.",
     )
-    p_init.add_argument("--url", default=None, help="Optional central Omnibus API base URL (used with --mode central).")
+    p_init.add_argument("--url", default=None, help="Optional central Omnibus API base URL (triggers remote OIDC sync).")
     p_init.add_argument("--opscryer-url", default=None, help="Optional OpsCryer UI base URL for KG deep links.")
     p_init.add_argument("--home", default=None)
     p_init.add_argument("--tiers-dir", default=None)
+    p_init.add_argument("--ca-file", default="")
+    p_init.add_argument("--allow-insecure-http", action="store_true")
+    p_init.add_argument("--login-hint", default="")
+    p_init.add_argument("--no-browser", action="store_true")
     p_init.set_defaults(handler=_cmd_init)
 
     p_onboard = subparsers.add_parser("onboard", help="Scaffold .ai/project.json and register a project.")
@@ -49,6 +53,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
             mode=args.mode,
             central_url=args.url,
             opscryer_url=args.opscryer_url,
+            ca_file=args.ca_file,
+            allow_insecure_http=bool(args.allow_insecure_http),
+            login_hint=args.login_hint,
+            open_browser=not bool(args.no_browser),
         )
     )
 

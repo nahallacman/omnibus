@@ -8,6 +8,7 @@ import sys
 from typing import Sequence
 
 from omnibus_engine import __version__
+from omnibus_engine.cli.cmd_auth import register_auth_commands
 from omnibus_engine.cli.cmd_central import register_central_commands
 from omnibus_engine.cli.cmd_core import register_core_commands
 from omnibus_engine.cli.cmd_integrations import register_integration_commands
@@ -42,6 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_integration_commands(subparsers)
     register_sources_commands(subparsers)
     register_workflow_commands(subparsers)
+    register_auth_commands(subparsers)
     return parser
 
 

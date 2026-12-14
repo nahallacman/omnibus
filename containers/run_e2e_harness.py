@@ -31,12 +31,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from omnibus_engine.platform.keystore import load_local_key  # noqa: E402
-from omnibus_engine.store.factory import read_json_safe  # noqa: E402
-
-
-def load_session(home: Path) -> Optional[Dict[str, Any]]:
-    data = read_json_safe(Path(home) / "oidc-session.json", None)
-    return data if isinstance(data, dict) else None
+from omnibus_engine.workflows.oidc_login import load_device_session as load_session  # noqa: E402
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 _STRIPPED_ENV_KEYS = (
@@ -78,6 +73,8 @@ def _clean_env(home_dir: Path, extra: Optional[Dict[str, str]] = None) -> Dict[s
         env.pop(key, None)
     env["OMNIBUS_HOME"] = str(home_dir)
     env["PYTHONIOENCODING"] = "utf-8"
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{SRC_DIR}{os.pathsep}{existing_pp}" if existing_pp else str(SRC_DIR)
     if extra:
         env.update(extra)
     return env
@@ -317,6 +314,8 @@ def run_with_local_servers(test_refresh: bool = False, id_token_ttl: Optional[in
         srv_env = dict(os.environ)
         srv_env["OMNIBUS_CENTRAL_LEASE_SECRET"] = secrets.token_hex(32)
         srv_env["PYTHONUNBUFFERED"] = "1"
+        existing_pp = srv_env.get("PYTHONPATH", "")
+        srv_env["PYTHONPATH"] = f"{SRC_DIR}{os.pathsep}{existing_pp}" if existing_pp else str(SRC_DIR)
 
         with ExitStack() as stack:
             idp_log = stack.enter_context(open(sdir / "idp.log", "w", encoding="utf-8"))

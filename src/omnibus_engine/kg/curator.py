@@ -310,21 +310,35 @@ def record_jev_observation(
     return {"observation_id": entry["id"], **receipt}
 
 
-def _load_merged_tiers(
+def _load_merged_tiers_with_meta(
     *,
     tiers: tuple[str, ...] = VALID_TIERS,
     tier_paths: dict[str, Path] | None = None,
     home: Path | None = None,
     graphify_workspace: Path | str | None = None,
     include_preview: bool = True,
-) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load and merge nodes, edges, observations, staged previews, and opt-in .ai/graphify data."""
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Load and merge tiers (or Central AEAD+live slice + personal), staged previews, and .ai/graphify."""
+    from omnibus_engine.kg.central_mode import load_central_graph_view, load_central_mode_settings
+
     merged_nodes: dict[str, dict[str, Any]] = {}
     all_edges: list[dict[str, Any]] = []
     all_observations: list[dict[str, Any]] = []
     paths_map = tier_paths or {}
+    meta: dict[str, Any] = {"shared_source": "local", "stream_only_included": False}
 
-    for tier in tiers:
+    central_cfg = load_central_mode_settings(home=home) if tier_paths is None else None
+    effective_tiers = tiers
+    if central_cfg is not None:
+        cview = load_central_graph_view(central_cfg, include_live=True)
+        for nid, node in cview["nodes"].items():
+            merged_nodes[str(nid)] = dict(node)
+        all_edges.extend(cview["edges"])
+        meta["shared_source"] = cview["shared_source"]
+        meta["stream_only_included"] = bool(cview["stream_only_included"])
+        effective_tiers = tuple(t for t in tiers if t == "personal")
+
+    for tier in effective_tiers:
         doc = load_tier_graph(tier, explicit_path=paths_map.get(tier), home=home)
         for node in doc.get("nodes", []):
             if isinstance(node, dict) and node.get("id"):
@@ -340,7 +354,22 @@ def _load_merged_tiers(
         all_observations.extend(gdata["observations"])
         for pb in gdata["playbooks"]:
             merged_nodes.setdefault(str(pb["id"]), pb)
-    return merged_nodes, all_edges, all_observations
+    return merged_nodes, all_edges, all_observations, meta
+
+
+def _load_merged_tiers(
+    *,
+    tiers: tuple[str, ...] = VALID_TIERS,
+    tier_paths: dict[str, Path] | None = None,
+    home: Path | None = None,
+    graphify_workspace: Path | str | None = None,
+    include_preview: bool = True,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    nodes, edges, obs, _ = _load_merged_tiers_with_meta(
+        tiers=tiers, tier_paths=tier_paths, home=home,
+        graphify_workspace=graphify_workspace, include_preview=include_preview,
+    )
+    return nodes, edges, obs
 
 
 def ask_unified_knowledge(
@@ -387,7 +416,9 @@ def query_unified_knowledge(
     opscryer_base_url: str | None = None,
 ) -> dict[str, Any]:
     """Query merged nodes, edges, and observations with System-1 NL ranking and exact-match priority."""
-    merged_nodes, all_edges, all_observations = _load_merged_tiers(tiers=tiers, tier_paths=tier_paths, home=home)
+    merged_nodes, all_edges, all_observations, meta = _load_merged_tiers_with_meta(
+        tiers=tiers, tier_paths=tier_paths, home=home
+    )
     clean_q = str(query or "").strip()
 
     if not clean_q:
@@ -411,7 +442,10 @@ def query_unified_knowledge(
             "query": query,
             "graph_revision": compute_graph_revision(merged_nodes.values(), all_edges),
             "total_nodes": len(merged_nodes),
+            "shared_source": meta["shared_source"],
+            "stream_only_included": meta["stream_only_included"],
             "matched_nodes": top_nodes,
+            "brain_matches": top_nodes,
             "matched_edges": all_edges[: limit * 2],
             "matched_observations": all_observations[:limit],
         }
@@ -427,7 +461,10 @@ def query_unified_knowledge(
         "query": query,
         "graph_revision": compute_graph_revision(merged_nodes.values(), all_edges),
         "total_nodes": len(merged_nodes),
+        "shared_source": meta["shared_source"],
+        "stream_only_included": meta["stream_only_included"],
         "matched_nodes": interpreted["matched_nodes"],
+        "brain_matches": interpreted["matched_nodes"],
         "matched_edges": interpreted["matched_edges"][: limit * 2],
         "matched_observations": interpreted["matched_observations"][:limit],
         "interpretation": {
@@ -557,7 +594,8 @@ def merge_obsidian_harvest(
 
 
 def curator_status(*, tier_paths: dict[str, Path] | None = None, home: Path | None = None) -> dict[str, Any]:
-    """Summarize node, edge, observation, staged MR, and queued write counts per tier."""
+    """Summarize node, edge, observation, staged MR, queued write, and central sync status."""
+    from omnibus_engine.kg.central_mode import load_central_mode_settings
     from omnibus_engine.kg.write_queue import count_pending_queued_writes
 
     paths_map = tier_paths or {}
@@ -572,9 +610,11 @@ def curator_status(*, tier_paths: dict[str, Path] | None = None, home: Path | No
             "graph_revision": compute_graph_revision(doc.get("nodes", []), doc.get("edges", [])),
         }
     staged = list_staged_proposals(home=home)
+    central_cfg = load_central_mode_settings(home=home)
     return {
         "schema_version": "2.0.0",
         "tiers": summary,
+        "central": {"enabled": central_cfg is not None, "url": central_cfg.url if central_cfg else ""},
         "staged_count": staged["staged_count"],
         "preview_active": resolve_preview_file(home=home).is_file(),
         "queued_write_count": count_pending_queued_writes(home=home),
