@@ -22,6 +22,7 @@ from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 
 _MAX_COUNT_SCAN = 500
 _MAX_PREVIEW_CHARS = 1500
+_MAX_WIKILINK_SCAN = 5000
 _EXCLUDED_LOWER = frozenset(d.lower() for d in DEFAULT_OBSIDIAN_EXCLUDE_DIRS)
 
 
@@ -243,6 +244,84 @@ def browse_vault_directory(
     }
 
 
+def _resolve_vault_wikilinks(
+    eff_vault: Path | None,
+    note_rel_posix: str,
+    wikilinks: list[dict[str, str]],
+) -> list[dict[str, Any]]:
+    """Resolve parsed wikilinks to existing safe .md files inside ``eff_vault``."""
+    targets: list[str] = []
+    seen_targets: set[str] = set()
+    for wl in wikilinks:
+        target = str(wl.get("target") or "").strip()
+        key = target.lower()
+        # Keep first occurrence of each distinct wikilink target in document order.
+        if target and key not in seen_targets:
+            seen_targets.add(key)
+            targets.append(target)
+    if not targets:
+        return []
+    if eff_vault is None:
+        return [{"target": t, "path": "", "exists": False} for t in targets]
+
+    by_rel: dict[str, str] = {}
+    by_stem: dict[str, str] = {}
+    stack: list[Path] = [eff_vault]
+    scanned = 0
+    while stack and scanned < _MAX_WIKILINK_SCAN:
+        cur = stack.pop()
+        try:
+            entries = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        subdirs: list[Path] = []
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            try:
+                resolved_entry = entry.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved_entry.is_relative_to(eff_vault):
+                continue
+            if entry.is_dir():
+                # Skip dot-directories and excluded folders such as Private/ or .trash/.
+                if entry.name.startswith(".") or entry.name.lower() in _EXCLUDED_LOWER:
+                    continue
+                subdirs.append(resolved_entry)
+            elif entry.is_file() and entry.suffix.lower() == ".md":
+                rel_lower = resolved_entry.relative_to(eff_vault).as_posix().lower()
+                rel_no_ext = rel_lower[:-3] if rel_lower.endswith(".md") else rel_lower
+                abs_str = str(resolved_entry)
+                by_rel[rel_lower] = abs_str
+                by_rel[rel_no_ext] = abs_str
+                by_stem.setdefault(resolved_entry.stem.lower(), abs_str)
+                by_stem.setdefault(resolved_entry.name.lower(), abs_str)
+                scanned += 1
+                if scanned >= _MAX_WIKILINK_SCAN:
+                    break
+        for sub in reversed(subdirs):
+            stack.append(sub)
+
+    parent_rel = Path(note_rel_posix).parent.as_posix()
+    resolved_links: list[dict[str, Any]] = []
+    for target in targets:
+        norm = target.replace("\\", "/").strip()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.lstrip("/")
+        norm_lower = norm.lower()
+        same_dir = f"{parent_rel.lower()}/{norm_lower}" if parent_rel not in {"", "."} else norm_lower
+        # Match same-directory relative path first, then vault-relative path, then case-insensitive stem.
+        matched = by_rel.get(same_dir) or by_rel.get(norm_lower) or by_stem.get(norm_lower) or ""
+        resolved_links.append({
+            "target": target,
+            "path": matched,
+            "exists": bool(matched),
+        })
+    return resolved_links
+
+
 def preview_vault_markdown(
     file_path: str | Path,
     *,
@@ -268,7 +347,8 @@ def preview_vault_markdown(
     eff_vault: Path | None = None
     if vault_root is not None and str(vault_root).strip():
         cand = Path(str(vault_root).strip()).resolve(strict=True)
-        if resolved.is_relative_to(cand):
+        # Ensure explicit vault_root stays inside the permitted root and encloses the note.
+        if cand.is_relative_to(matched_root) and resolved.is_relative_to(cand):
             eff_vault = cand
     if eff_vault is None:
         for v in discover_obsidian_vaults(home=home, user_home=u_home):
@@ -276,9 +356,19 @@ def preview_vault_markdown(
             if resolved.is_relative_to(vp):
                 eff_vault = vp
                 break
+    if eff_vault is None:
+        cur = resolved.parent
+        while cur.is_relative_to(matched_root):
+            if (cur / ".obsidian").is_dir():
+                eff_vault = cur
+                break
+            if cur == matched_root or cur == cur.parent:
+                break
+            cur = cur.parent
 
     rel_posix = (resolved.relative_to(eff_vault) if eff_vault else rel_from_root).as_posix()
     parsed = _parse_markdown_note(resolved, rel_posix)
+    resolved_wikilinks = _resolve_vault_wikilinks(eff_vault, rel_posix, parsed["wikilinks"])
     raw_text = resolved.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
     excerpt = _redact_secrets(raw_text)[:_MAX_PREVIEW_CHARS]
 
@@ -303,6 +393,7 @@ def preview_vault_markdown(
         "security_label": parsed["security_label"],
         "tags": parsed["tags"],
         "wikilinks": parsed["wikilinks"],
+        "resolved_wikilinks": resolved_wikilinks,
         "summary": parsed["summary"],
         "excerpt": excerpt,
         "truncated": len(raw_text) > _MAX_PREVIEW_CHARS,

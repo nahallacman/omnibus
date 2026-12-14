@@ -41,6 +41,7 @@
     border-bottom: 1px solid var(--border);
   }
   .brand { font-weight: 700; font-size: 14px; display: flex; align-items: baseline; gap: 8px; }
+  .header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   .subtitle { color: var(--fg2); font-size: 11px; font-weight: 400; }
   .tabs { display: flex; gap: 4px; margin-bottom: 10px; border-bottom: 1px solid var(--border); padding-bottom: 8px; flex-wrap: wrap; }
   .tab {
@@ -130,6 +131,18 @@
   .badge.project, .badge.project_local { color: #7ee787; border-color: #2ea043; }
   .badge.lock { color: #f2cc60; border-color: #d29922; }
   .badge.override { color: #56d364; border-color: #2ea043; }
+  .badge.conn-connecting { color: var(--fg2); border-color: var(--border); }
+  .badge.conn-connected { color: var(--green); border-color: #2ea043; }
+  .badge.conn-preview { color: var(--amber); border-color: #d29922; }
+  .badge.wikilink-missing {
+    color: var(--fg2);
+    border-color: var(--border);
+    border-style: dashed;
+    font-family: var(--mono);
+    text-transform: none;
+    font-weight: 500;
+    opacity: 0.75;
+  }
   .card-actions, .vault-chips, .crumb-bar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .card-actions { margin-top: 7px; }
   .vault-chips, .crumb-bar { margin-bottom: 8px; }
@@ -161,6 +174,32 @@
     padding: 9px 11px;
     margin-bottom: 10px;
   }
+  .browser-filter-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+  }
+  input[type="text"].browser-filter-input {
+    flex: 0 1 240px;
+    max-width: 240px;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+  .wikilink-bar { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; margin-top: 7px; }
+  button.wikilink-pill {
+    background: rgba(45, 212, 191, 0.1);
+    color: var(--accent);
+    border: 1px solid rgba(45, 212, 191, 0.45);
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-family: var(--mono);
+    cursor: pointer;
+  }
+  button.wikilink-pill:hover { border-color: var(--accent); background: rgba(45, 212, 191, 0.2); }
   .browser-entries { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 5px; margin-top: 8px; }
   .entry-btn {
     text-align: left;
@@ -198,7 +237,10 @@
 <body>
   <div class="header">
     <div class="brand">Omnibus <span class="subtitle">Precedence • Knowledge Graph • Vault Browser • Proof</span></div>
-    <button class="secondary" id="refreshBtn" type="button">Refresh</button>
+    <div class="header-actions">
+      <span class="badge conn-connecting" id="connBadge" title="MCP host bridge connection status">Connecting...</span>
+      <button class="secondary" id="refreshBtn" type="button">Refresh</button>
+    </div>
   </div>
 
   <div class="error-banner" id="errorBanner" role="alert"></div>
@@ -253,6 +295,8 @@
   "use strict";
   let nextId = 1;
   let hydrated = false;
+  let mcpConnected = false;
+  let currentVaultRoot = "";
   let hostCaps = {};
   const pending = new Map();
 
@@ -269,6 +313,45 @@
 
   function setStatus(msg) {
     document.getElementById("statusBar").textContent = msg;
+  }
+
+  function setConnectionState(state) {
+    const badge = document.getElementById("connBadge");
+    if (!badge) return;
+    badge.classList.remove("conn-connecting", "conn-connected", "conn-preview");
+    if (state === "connected") {
+      badge.classList.add("conn-connected");
+      badge.textContent = "MCP Connected";
+    } else if (state === "preview") {
+      badge.classList.add("conn-preview");
+      badge.textContent = "Preview Mode";
+    } else {
+      badge.classList.add("conn-connecting");
+      badge.textContent = "Connecting...";
+    }
+  }
+
+  function normalizePathKey(p) {
+    return String(p || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  }
+
+  function resolveCurrentVaultRoot(data) {
+    const curPath = (data && data.current_path) ? String(data.current_path) : "";
+    if (!curPath) return currentVaultRoot;
+    const curKey = normalizePathKey(curPath);
+    const vaults = (data && data.vaults) || [];
+    let best = "";
+    let bestLen = -1;
+    vaults.forEach(function (v) {
+      const vp = v && v.path ? String(v.path) : "";
+      const vk = normalizePathKey(vp);
+      // Match the deepest detected vault enclosing the currently browsed folder.
+      if (vk && (curKey === vk || curKey.indexOf(vk + "/") === 0) && vk.length > bestLen) {
+        best = vp;
+        bestLen = vk.length;
+      }
+    });
+    return best || curPath;
   }
 
   function showError(msg) {
@@ -562,6 +645,31 @@
     const obsBtn = makeExternalOpenBtn(note.obsidian_uri, "Copy Obsidian URI");
     if (obsBtn) actions.appendChild(obsBtn);
     box.appendChild(actions);
+
+    const links = Array.isArray(note.resolved_wikilinks) ? note.resolved_wikilinks : [];
+    if (links.length) {
+      const wlBar = el("div", "wikilink-bar");
+      wlBar.appendChild(el("span", "subtitle", "Wikilinks:"));
+      links.forEach(function (link) {
+        if (!link || !link.target) return;
+        const label = "[[" + link.target + "]]";
+        if (link.exists && link.path) {
+          const pill = el("button", "wikilink-pill", label);
+          pill.type = "button";
+          pill.title = link.path;
+          pill.addEventListener("click", function () {
+            previewNote(link.path, currentVaultRoot);
+          });
+          wlBar.appendChild(pill);
+        } else {
+          const muted = el("span", "badge wikilink-missing", label);
+          muted.title = "Target note not found in current vault";
+          wlBar.appendChild(muted);
+        }
+      });
+      box.appendChild(wlBar);
+    }
+
     box.appendChild(el("pre", "preview-excerpt", note.excerpt || ""));
   }
 
@@ -576,6 +684,7 @@
   }
 
   function previewNote(filePath, vaultRoot) {
+    if (vaultRoot) currentVaultRoot = vaultRoot;
     const args = { action: "preview", path: filePath };
     if (vaultRoot) args.vault_root = vaultRoot;
     callTool("omnibus_browse_vault", args).then(renderNotePreview);
@@ -592,6 +701,7 @@
       return;
     }
     if (data.current_path) input.value = data.current_path;
+    currentVaultRoot = resolveCurrentVaultRoot(data);
     const vaults = data.vaults || [];
     if (vaults.length) {
       chips.appendChild(el("span", "subtitle", "Detected vaults:"));
@@ -629,26 +739,66 @@
     crumbs.appendChild(useBtn);
     box.appendChild(crumbs);
 
-    box.appendChild(el("div", "subtitle", (data.total_directories || 0) + " folders, " + (data.total_markdown_files || 0) + " Markdown notes (.md only; binaries hidden)"));
+    const totalDirs = data.total_directories || 0;
+    const totalFiles = data.total_markdown_files || 0;
+    const filterRow = el("div", "browser-filter-row");
+    const metaLine = el("div", "subtitle", totalDirs + " folders, " + totalFiles + " Markdown notes (.md only; binaries hidden)");
+    const filterInput = el("input", "browser-filter-input");
+    filterInput.type = "text";
+    filterInput.id = "vaultFilterInput";
+    filterInput.placeholder = "Filter current folder...";
+    filterInput.setAttribute("aria-label", "Filter current folder");
+    filterRow.appendChild(metaLine);
+    filterRow.appendChild(filterInput);
+    box.appendChild(filterRow);
+
     const grid = el("div", "browser-entries");
     (data.directories || []).forEach(function (d) {
       const cls = "entry-btn " + (d.has_obsidian_dir ? "vault" : "dir") + (d.excluded ? " excluded" : "");
       const label = (d.has_obsidian_dir ? "[Vault] " : "[Dir] ") + d.name + (d.excluded ? " (excluded)" : "");
       const btn = el("button", cls, label);
       btn.type = "button";
+      btn.setAttribute("data-entry-type", "dir");
+      btn.setAttribute("data-filter-name", String(d.name || "").toLowerCase());
       btn.addEventListener("click", function () { browseDir(d.path); });
       grid.appendChild(btn);
     });
     (data.markdown_files || []).forEach(function (f) {
       const btn = el("button", "entry-btn", f.name);
       btn.type = "button";
-      btn.addEventListener("click", function () { previewNote(f.path, data.current_path); });
+      btn.setAttribute("data-entry-type", "file");
+      btn.setAttribute("data-filter-name", String(f.name || "").toLowerCase());
+      btn.addEventListener("click", function () { previewNote(f.path, currentVaultRoot); });
       grid.appendChild(btn);
+    });
+    const filterEmpty = el("div", "empty", "No matching folders or Markdown notes in this folder.");
+    filterEmpty.style.display = "none";
+    filterInput.addEventListener("input", function () {
+      const needle = filterInput.value.trim().toLowerCase();
+      let visibleDirs = 0;
+      let visibleFiles = 0;
+      grid.querySelectorAll(".entry-btn").forEach(function (btn) {
+        const name = btn.getAttribute("data-filter-name") || "";
+        const match = !needle || name.indexOf(needle) >= 0;
+        btn.style.display = match ? "" : "none";
+        if (match) {
+          if (btn.getAttribute("data-entry-type") === "dir") visibleDirs += 1;
+          else visibleFiles += 1;
+        }
+      });
+      if (needle) {
+        metaLine.textContent = "Showing " + visibleDirs + " of " + totalDirs + " folders, " + visibleFiles + " of " + totalFiles + " Markdown notes";
+        filterEmpty.style.display = (visibleDirs + visibleFiles === 0) ? "" : "none";
+      } else {
+        metaLine.textContent = totalDirs + " folders, " + totalFiles + " Markdown notes (.md only; binaries hidden)";
+        filterEmpty.style.display = "none";
+      }
     });
     if (!grid.childNodes.length) {
       box.appendChild(el("div", "empty", "No subdirectories or .md notes in this folder."));
     } else {
       box.appendChild(grid);
+      box.appendChild(filterEmpty);
     }
   }
 
@@ -713,6 +863,33 @@
     setStatus("Omnibus live • " + ((data.metrics && data.metrics.events_recorded) || 0) + " telemetry events");
   }
 
+  function triggerResolve() {
+    const ws = document.getElementById("workspaceInput").value.trim();
+    callTool("omnibus_resolve_overrides", ws ? { workspace: ws } : {}).then(renderOverrides);
+  }
+
+  function triggerSearch() {
+    const q = document.getElementById("queryInput").value.trim();
+    callTool("omnibus_query", { query: q, limit: 20 }).then(function (r) {
+      if (r && r.ok !== false) renderGraph(r.matched_nodes || r.matches || []);
+    });
+  }
+
+  function triggerBrowse() {
+    browseDir(document.getElementById("vaultInput").value.trim());
+  }
+
+  function bindEnterKey(inputId, handler) {
+    const inp = document.getElementById(inputId);
+    if (!inp) return;
+    inp.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        handler();
+      }
+    });
+  }
+
   document.querySelectorAll(".tab").forEach(function (btn) {
     btn.addEventListener("click", function () {
       const t = btn.getAttribute("data-tab");
@@ -722,19 +899,12 @@
       }
     });
   });
-  document.getElementById("resolveBtn").addEventListener("click", function () {
-    const ws = document.getElementById("workspaceInput").value.trim();
-    callTool("omnibus_resolve_overrides", ws ? { workspace: ws } : {}).then(renderOverrides);
-  });
-  document.getElementById("searchBtn").addEventListener("click", function () {
-    const q = document.getElementById("queryInput").value.trim();
-    callTool("omnibus_query", { query: q, limit: 20 }).then(function (r) {
-      if (r && r.ok !== false) renderGraph(r.matched_nodes || r.matches || []);
-    });
-  });
-  document.getElementById("browseBtn").addEventListener("click", function () {
-    browseDir(document.getElementById("vaultInput").value.trim());
-  });
+  document.getElementById("resolveBtn").addEventListener("click", triggerResolve);
+  document.getElementById("searchBtn").addEventListener("click", triggerSearch);
+  document.getElementById("browseBtn").addEventListener("click", triggerBrowse);
+  bindEnterKey("workspaceInput", triggerResolve);
+  bindEnterKey("queryInput", triggerSearch);
+  bindEnterKey("vaultInput", triggerBrowse);
   document.getElementById("harvestBtn").addEventListener("click", function () {
     const v = document.getElementById("vaultInput").value.trim();
     if (!v) { showError("Select a detected vault or click Browse to pick a folder first."); return; }
@@ -742,6 +912,14 @@
   });
   document.getElementById("refreshBtn").addEventListener("click", function () {
     callTool("omnibus_open_inspector", {}).then(applyInspectorData);
+  });
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape") {
+      const relDrawer = document.getElementById("relDrawer");
+      const notePreview = document.getElementById("notePreview");
+      if (relDrawer) relDrawer.classList.remove("active");
+      if (notePreview) notePreview.classList.remove("active");
+    }
   });
 
   window.addEventListener("message", function (event) {
@@ -766,14 +944,24 @@
     }
   });
 
+  const initFallbackTimer = window.setTimeout(function () {
+    if (!mcpConnected) {
+      setConnectionState("preview");
+      setStatus("Standalone preview mode (no MCP host bridge)");
+    }
+  }, 1500);
+
   sendRequest("ui/initialize", {
     appInfo: { name: "Omnibus", version: "2.0.0" },
     appCapabilities: {},
     protocolVersion: "2025-11-21"
   }).then(function (initRes) {
+    mcpConnected = true;
+    window.clearTimeout(initFallbackTimer);
     if (initRes && initRes.hostCapabilities) hostCaps = initRes.hostCapabilities;
     if (initRes && initRes.hostContext) applyTheme(initRes.hostContext);
     sendNotification("ui/notifications/initialized", {});
+    setConnectionState("connected");
     setStatus("Connected to MCP host");
     // Auto-hydrate if the host opened the frame without pushing an initial tool-result.
     window.setTimeout(function () {
@@ -782,6 +970,8 @@
       }
     }, 250);
   }).catch(function () {
+    window.clearTimeout(initFallbackTimer);
+    setConnectionState("preview");
     setStatus("Standalone preview mode (no MCP host bridge)");
   });
 })();
