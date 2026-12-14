@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Allow ``python -m omnibus_engine.cli ...`` invocation."""
+"""Module entrypoint for ``python -m omnibus_engine.cli``."""
 
 from __future__ import annotations
 
