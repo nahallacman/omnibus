@@ -17,6 +17,7 @@ from omnibus_engine.cli.cmd_onboard import register_onboard_commands
 from omnibus_engine.cli.cmd_ops import register_ops_commands
 from omnibus_engine.cli.cmd_skills import register_skills_commands
 from omnibus_engine.cli.cmd_sources import register_sources_commands
+from omnibus_engine.cli.cmd_workflows import register_workflow_commands
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -40,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_onboard_commands(subparsers)
     register_integration_commands(subparsers)
     register_sources_commands(subparsers)
+    register_workflow_commands(subparsers)
     return parser
 
 

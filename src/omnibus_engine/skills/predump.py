@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pre-dumped skills bundle compiler using the ``meshworks.models`` v2 catalog."""
+"""Pre-dumped skills bundle compiler with MLS clearance filtering and optional Meshworks catalog."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from omnibus_engine.kg.context_tree import build_default_decision_tree
+from omnibus_engine.kg.graphify_bridge import load_graphify_observations_and_playbooks
+from omnibus_engine.security.mls_lattice import ClassificationPolicyRegistry, SecurityLabel
 from omnibus_engine.skills.sync import discover_all_sources, regenerate_manifest, resolve_precedence
 from omnibus_engine.store.factory import OMNIBUS_ROOT, write_json_atomic
 
@@ -25,8 +27,9 @@ def _load_mw_models() -> Any:
             'Install with `pip install "omnibus-engine[meshworks]"`.'
         ) from exc
 
+
 DEFAULT_CAST_MODELS_PATH = OMNIBUS_ROOT / "config" / "cast-models.json"
-PREDUMP_SCHEMA_VERSION = "brain.predump.v2"
+PREDUMP_SCHEMA_VERSION = "omnibus.predump.v2"
 
 
 def load_or_default_cast_models_config(config_path: Path | None = None) -> dict[str, Any]:
@@ -44,13 +47,43 @@ def compile_predumped_skills_bundle(
     output_dir: Path,
     cast_models_path: Path | None = None,
     decision_tree: dict[str, Any] | None = None,
+    clearance_rank: int | None = None,
+    clearance_compartments: Iterable[str] | None = None,
+    project_repo: Path | None = None,
+    graphify_workspace: Path | None = None,
+    skill_filter: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """Compile skills, Meshworks decision-tree.json, and v2 model catalog into an offline bundle."""
+    """Compile MLS-filtered skills, decision-tree.json, and v2 model catalog into an offline bundle."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    candidates = discover_all_sources(tier_dirs)
+    eff_tier_dirs = dict(tier_dirs)
+    if project_repo is not None:
+        proj_skills = Path(project_repo) / ".ai" / "skills"
+        if proj_skills.is_dir():
+            eff_tier_dirs["project"] = proj_skills
+
+    candidates = discover_all_sources(eff_tier_dirs)
     resolved = resolve_precedence(candidates)["resolved"]
+
+    allow_ids = {str(s).strip() for s in (skill_filter or ()) if str(s).strip()}
+    if allow_ids:
+        resolved = {sid: item for sid, item in resolved.items() if sid in allow_ids}
+
+    filtered_by_mls = 0
+    if clearance_rank is not None:
+        reg = ClassificationPolicyRegistry()
+        clearance = SecurityLabel(int(clearance_rank), frozenset(str(c).strip().lower() for c in (clearance_compartments or ()) if str(c).strip()))
+        kept: dict[str, dict[str, Any]] = {}
+        for sid, item in resolved.items():
+            raw_cls = item.get("classification") or item.get("security_label")
+            label = reg.resolve_label(raw_cls) if raw_cls is not None else SecurityLabel(0)
+            if clearance.dominates(label):
+                kept[sid] = item
+            else:
+                filtered_by_mls += 1
+        resolved = kept
+
     manifest = regenerate_manifest(resolved)
 
     cfg_path = Path(cast_models_path) if cast_models_path is not None else (
@@ -78,12 +111,20 @@ def compile_predumped_skills_bundle(
     )
     write_json_atomic(out / "decision-tree.json", tree_doc)
 
+    graphify_count = 0
+    if graphify_workspace is not None:
+        gdata = load_graphify_observations_and_playbooks(graphify_workspace)
+        graphify_count = len(gdata["observations"]) + len(gdata["playbooks"])
+        write_json_atomic(out / "graphify-context.json", gdata)
+
     bundle_index = {
         "schema_version": PREDUMP_SCHEMA_VERSION,
         "compiled_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "default_tier": default_tier,
         "default_model": default_profile.get("model_name", ""),
         "skill_count": len(resolved),
+        "filtered_by_mls": filtered_by_mls,
+        "graphify_items_included": graphify_count,
         "artifacts": {
             "manifest": "skills-manifest.json",
             "cast_models": "cast-models.json",

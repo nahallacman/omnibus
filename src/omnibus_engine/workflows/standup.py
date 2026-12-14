@@ -1,13 +1,109 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Operational standup dossier generator and v2 tier cost/billing breakdown."""
+"""Operational standup dossier, daily activity log, workspace git digest, and multi-agent token telemetry."""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import subprocess
+from typing import Any, Sequence
 
 from omnibus_engine.integrations import meshworks_client
+from omnibus_engine.mcp.metrics import MetricsLedger, resolve_metrics_path
+from omnibus_engine.platform.tier_storage import resolve_runtime_data_dir
+from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 from omnibus_engine.store.protocol import OmnibusStateStore
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def resolve_daily_log_path(explicit: Path | None = None, *, home: Path | None = None) -> Path:
+    return Path(explicit) if explicit is not None else (resolve_runtime_data_dir(home=home) / "daily_log.json")
+
+
+def append_daily_log_entry(
+    message: str,
+    *,
+    project: str = "",
+    tags: Sequence[str] = (),
+    log_path: Path | None = None,
+    home: Path | None = None,
+) -> dict[str, Any]:
+    """Append a timestamped daily engineering log entry to ``daily_log.json``."""
+    text = str(message or "").strip()
+    if not text:
+        raise ValueError("Log message must be non-empty.")
+    path = resolve_daily_log_path(log_path, home=home)
+    raw = read_json_safe(path, None)
+    entries = list(raw.get("entries") or []) if isinstance(raw, dict) and isinstance(raw.get("entries"), list) else []
+    entry = {
+        "timestamp": _now_iso(),
+        "project": project.strip(),
+        "tags": sorted({str(t).strip().lower() for t in tags if str(t).strip()}),
+        "message": text,
+    }
+    entries.append(entry)
+    write_json_atomic(path, {"schema_version": "2.0.0", "updated_at": _now_iso(), "entries": entries[-500:]})
+    return {"status": "logged", "entry": entry, "total_entries": len(entries), "log_path": str(path)}
+
+
+def read_daily_log_entries(*, days: int = 1, log_path: Path | None = None, home: Path | None = None) -> list[dict[str, Any]]:
+    path = resolve_daily_log_path(log_path, home=home)
+    raw = read_json_safe(path, None)
+    entries = list(raw.get("entries") or []) if isinstance(raw, dict) and isinstance(raw.get("entries"), list) else []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))
+    recent: list[dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        ts_raw = str(entry.get("timestamp") or "").replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(ts_raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if dt >= cutoff:
+                recent.append(entry)
+        except ValueError:
+            recent.append(entry)
+    return recent
+
+
+def harvest_git_standup_activity(repo_dirs: Sequence[Path], *, days: int = 1) -> list[dict[str, Any]]:
+    """Collect recent git commit subjects across workspace repositories for standup reporting."""
+    since_arg = f"--since={max(1, int(days))} days ago"
+    activity: list[dict[str, Any]] = []
+    for rdir in repo_dirs:
+        repo = Path(rdir)
+        if not (repo / ".git").exists():
+            continue
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "log", since_arg, "--pretty=format:%h|%s", "-n", "15"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if proc.returncode != 0:
+            continue
+        commits = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        if commits:
+            activity.append({"repo": repo.name, "path": str(repo), "commits": commits})
+    return activity
+
+
+def collect_agent_token_usage(*, data_dir: Path | None = None) -> dict[str, Any]:
+    """Summarize Omnibus MCP token savings and session telemetry from the local metrics ledger."""
+    ledger = MetricsLedger(resolve_metrics_path(data_dir))
+    summary = ledger.summarize()
+    ctx = summary.get("context_efficiency") or {}
+    return {
+        "schema_version": "2.0.0",
+        "events_recorded": summary.get("events_recorded", 0),
+        "mcp_calls": (summary.get("mcp") or {}).get("calls", 0),
+        "estimated_kg_tokens_saved": ctx.get("estimated_tokens_saved", 0),
+        "estimated_corpus_tokens_saved": ctx.get("estimated_corpus_tokens_saved", 0),
+        "context_reduction_pct": ctx.get("context_reduction_pct", 0.0),
+        "corpus_reduction_pct": ctx.get("corpus_reduction_pct", 0.0),
+    }
 
 
 def summarize_tier_billing(runs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -41,28 +137,59 @@ def summarize_tier_billing(runs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def generate_standup_report(store: OmnibusStateStore, *, recent_runs_limit: int = 50) -> dict[str, Any]:
-    """Compile a structured operational standup summary from ``OmnibusStateStore``."""
+def generate_standup_report(
+    store: OmnibusStateStore,
+    *,
+    recent_runs_limit: int = 50,
+    days: int = 1,
+    repo_dirs: Sequence[Path] = (),
+    short: bool = False,
+    home: Path | None = None,
+    write_md_path: Path | None = None,
+) -> dict[str, Any]:
+    """Compile a structured operational standup summary from store, daily log, git repos, and metrics."""
     tasks = store.list_tasks()
     open_tasks = [t for t in tasks if str(t.get("status", "open")).lower() != "done"]
     done_tasks = [t for t in tasks if str(t.get("status", "")).lower() == "done"]
     open_mrs = store.list_mrs(state="open")
     runs = store.list_runs(limit=recent_runs_limit)
     billing = summarize_tier_billing(runs)
+    daily_logs = read_daily_log_entries(days=days, home=home)
+    git_activity = harvest_git_standup_activity(repo_dirs, days=days) if repo_dirs else []
+    token_stats = collect_agent_token_usage(data_dir=resolve_runtime_data_dir(home=home))
 
     lines = [
         "# Omnibus Standup Briefing",
-        f"- Generated: `{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}`",
-        f"- Open tasks: `{len(open_tasks)}` | Completed tasks: `{len(done_tasks)}`",
-        f"- Open MRs awaiting human review: `{len(open_mrs)}`",
+        f"- Generated: `{_now_iso()}` (window: {days}d)",
+        f"- Open tasks: `{len(open_tasks)}` | Completed tasks: `{len(done_tasks)}` | Open MRs: `{len(open_mrs)}`",
         f"- Local zero-cost offload: `{billing['local_offload_percent']}%` ({billing['local_zero_cost_runs']}/{billing['total_runs']} runs)",
+        f"- Tokens saved (KG / Corpus): `{token_stats['estimated_kg_tokens_saved']}` / `{token_stats['estimated_corpus_tokens_saved']}`",
     ]
+    if not short and daily_logs:
+        lines.append("\n## Daily Activity Log")
+        for item in daily_logs[-10:]:
+            proj = f"[{item['project']}] " if item.get("project") else ""
+            lines.append(f"- {proj}{item['message']}")
+    if not short and git_activity:
+        lines.append("\n## Recent Repository Commits")
+        for repo_act in git_activity:
+            lines.append(f"- **{repo_act['repo']}**: {len(repo_act['commits'])} commit(s)")
+
+    markdown = "\n".join(lines) + "\n"
+    if write_md_path is not None:
+        out_md = Path(write_md_path)
+        out_md.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_md, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(markdown)
 
     return {
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_at": _now_iso(),
         "open_tasks": open_tasks,
         "completed_tasks": done_tasks,
         "open_mrs": open_mrs,
+        "daily_logs": daily_logs,
+        "git_activity": git_activity,
+        "token_usage": token_stats,
         "billing": billing,
-        "markdown": "\n".join(lines) + "\n",
+        "markdown": markdown,
     }

@@ -38,6 +38,7 @@ def discover_skills(root_dir: Path, *, tier: str) -> list[dict[str, Any]]:
             "tier": tier,
             "priority": TIER_PRIORITY.get(tier, 0),
             "non_overridable": bool(fm.get("non_overridable", False)),
+            "classification": fm.get("classification") or fm.get("security_label"),
             "version": str(fm.get("version") or "1.0.0"),
             "source_path": str(skill_file.resolve()),
             "sha256": _sha256_text(raw),

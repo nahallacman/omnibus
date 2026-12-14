@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from omnibus_engine.api.service import OmnibusAPIService
+from omnibus_engine.integrations.gitlab_client import GitLabClient
 from omnibus_engine.store.factory import create_store
 from omnibus_engine.store.markdown_export import export_all_markdown
-from omnibus_engine.workflows.reconciler import reconcile_store_state
+from omnibus_engine.workflows.reconciler import reconcile_store_state, reconcile_task_against_git
 from omnibus_engine.workflows.standup import generate_standup_report
 
 
@@ -36,11 +37,34 @@ def register_core_commands(subparsers: Any) -> None:
     p_ta.add_argument("--title", required=True)
     p_ta.add_argument("--project", default="")
     p_ta.add_argument("--priority", default="medium")
+    p_ta.add_argument("--status", default="open")
+    p_ta.add_argument("--description", default="")
+    p_ta.add_argument("--locked-scope", action="append", default=[])
+    p_ta.add_argument("--verification-cmd", default="")
     p_ta.set_defaults(handler=_cmd_task_add)
+
+    p_tu = task_sub.add_parser("update", help="Update fields on an existing task.")
+    p_tu.add_argument("task_id")
+    p_tu.add_argument("--title", default=None)
+    p_tu.add_argument("--status", default=None)
+    p_tu.add_argument("--priority", default=None)
+    p_tu.add_argument("--project", default=None)
+    p_tu.add_argument("--description", default=None)
+    p_tu.add_argument("--locked-scope", action="append", default=None)
+    p_tu.add_argument("--verification-cmd", default=None)
+    p_tu.set_defaults(handler=_cmd_task_update)
+
+    p_ts = task_sub.add_parser("start", help="Mark a task in_progress.")
+    p_ts.add_argument("task_id")
+    p_ts.set_defaults(handler=_cmd_task_start)
 
     p_td = task_sub.add_parser("done", help="Mark a task done.")
     p_td.add_argument("task_id")
     p_td.set_defaults(handler=_cmd_task_done)
+
+    p_tdel = task_sub.add_parser("delete", help="Delete a tracked task.")
+    p_tdel.add_argument("task_id")
+    p_tdel.set_defaults(handler=_cmd_task_delete)
 
     p_mr = subparsers.add_parser("mr", help="Manage tracked Merge Requests.")
     mr_sub = p_mr.add_subparsers(dest="mr_action", required=True)
@@ -53,12 +77,38 @@ def register_core_commands(subparsers: Any) -> None:
     p_ma.add_argument("--title", required=True)
     p_ma.add_argument("--branch", default="")
     p_ma.add_argument("--project", default="")
+    p_ma.add_argument("--url", default="")
+    p_ma.add_argument("--state", default="open")
     p_ma.set_defaults(handler=_cmd_mr_add)
 
-    p_standup = subparsers.add_parser("standup", help="Generate standup and tier billing briefing.")
+    p_mu = mr_sub.add_parser("update", help="Update a tracked MR record.")
+    p_mu.add_argument("mr_id")
+    p_mu.add_argument("--title", default=None)
+    p_mu.add_argument("--state", default=None)
+    p_mu.add_argument("--branch", default=None)
+    p_mu.add_argument("--project", default=None)
+    p_mu.add_argument("--url", default=None)
+    p_mu.set_defaults(handler=_cmd_mr_update)
+
+    p_ms = mr_sub.add_parser("sync", help="Sync open MRs from GitLab into OmnibusStateStore.")
+    p_ms.add_argument("--project-id", required=True)
+    p_ms.add_argument("--gitlab-url", default=None)
+    p_ms.add_argument("--state", default="opened")
+    p_ms.set_defaults(handler=_cmd_mr_sync)
+
+    p_standup = subparsers.add_parser("standup", help="Generate standup, daily log, git digest, and tier billing briefing.")
+    p_standup.add_argument("--days", type=int, default=1)
+    p_standup.add_argument("--short", action="store_true")
+    p_standup.add_argument("--repo-dir", action="append", default=[])
+    p_standup.add_argument("--write-md", default=None)
     p_standup.set_defaults(handler=_cmd_standup)
 
-    p_rec = subparsers.add_parser("reconcile", help="Reconcile tasks, projects, and MRs.")
+    p_rec = subparsers.add_parser("reconcile", help="Reconcile store state or verify a single task's git scope/tests/GPG.")
+    p_rec.add_argument("task_id", nargs="?", default=None)
+    p_rec.add_argument("--repo-path", default=None)
+    p_rec.add_argument("--base-ref", default="HEAD~1")
+    p_rec.add_argument("--run-verification", action="store_true")
+    p_rec.add_argument("--require-gpg", action="store_true")
     p_rec.set_defaults(handler=_cmd_reconcile)
 
     p_exp = subparsers.add_parser("export-md", help="Export TASKS.md, MRS.md, RUNS.md dossiers.")
@@ -91,9 +141,50 @@ def _cmd_task_add(args: argparse.Namespace) -> int:
             "title": args.title,
             "project_id": args.project,
             "priority": args.priority,
-            "status": "open",
+            "status": args.status,
+            "description": args.description,
+            "locked_scope": list(args.locked_scope or []),
+            "verification_cmd": args.verification_cmd,
         })
         return _emit(saved)
+    finally:
+        store.close()
+
+
+def _cmd_task_update(args: argparse.Namespace) -> int:
+    store = create_store(args.dsn)
+    try:
+        task = store.get_task(args.task_id)
+        if task is None:
+            _emit({"ok": False, "error": f"Task '{args.task_id}' not found."})
+            return 1
+        for field_name, attr in (
+            ("title", "title"),
+            ("status", "status"),
+            ("priority", "priority"),
+            ("project_id", "project"),
+            ("description", "description"),
+            ("verification_cmd", "verification_cmd"),
+        ):
+            val = getattr(args, attr, None)
+            if val is not None:
+                task[field_name] = val
+        if args.locked_scope is not None:
+            task["locked_scope"] = list(args.locked_scope)
+        return _emit(store.save_task(task))
+    finally:
+        store.close()
+
+
+def _cmd_task_start(args: argparse.Namespace) -> int:
+    store = create_store(args.dsn)
+    try:
+        task = store.get_task(args.task_id)
+        if task is None:
+            _emit({"ok": False, "error": f"Task '{args.task_id}' not found."})
+            return 1
+        task["status"] = "in_progress"
+        return _emit(store.save_task(task))
     finally:
         store.close()
 
@@ -103,9 +194,20 @@ def _cmd_task_done(args: argparse.Namespace) -> int:
     try:
         task = store.get_task(args.task_id)
         if task is None:
-            return _emit({"ok": False, "error": f"Task '{args.task_id}' not found."})
+            _emit({"ok": False, "error": f"Task '{args.task_id}' not found."})
+            return 1
         task["status"] = "done"
         return _emit(store.save_task(task))
+    finally:
+        store.close()
+
+
+def _cmd_task_delete(args: argparse.Namespace) -> int:
+    store = create_store(args.dsn)
+    try:
+        deleted = store.delete_task(args.task_id)
+        _emit({"deleted": deleted, "task_id": args.task_id})
+        return 0 if deleted else 1
     finally:
         store.close()
 
@@ -127,9 +229,55 @@ def _cmd_mr_add(args: argparse.Namespace) -> int:
             "title": args.title,
             "source_branch": args.branch,
             "project_id": args.project,
-            "state": "open",
+            "web_url": args.url,
+            "state": args.state,
         })
         return _emit(saved)
+    finally:
+        store.close()
+
+
+def _cmd_mr_update(args: argparse.Namespace) -> int:
+    store = create_store(args.dsn)
+    try:
+        mr = store.get_mr(args.mr_id)
+        if mr is None:
+            _emit({"ok": False, "error": f"MR '{args.mr_id}' not found."})
+            return 1
+        for field_name, attr in (
+            ("title", "title"),
+            ("state", "state"),
+            ("source_branch", "branch"),
+            ("project_id", "project"),
+            ("web_url", "url"),
+        ):
+            val = getattr(args, attr, None)
+            if val is not None:
+                mr[field_name] = val
+        return _emit(store.save_mr(mr))
+    finally:
+        store.close()
+
+
+def _cmd_mr_sync(args: argparse.Namespace) -> int:
+    store = create_store(args.dsn)
+    try:
+        client = GitLabClient(base_url=args.gitlab_url)
+        remote_mrs = client.list_open_mrs(args.project_id) if args.state == "opened" else []
+        synced: list[dict[str, Any]] = []
+        for item in remote_mrs:
+            if not isinstance(item, dict):
+                continue
+            saved = store.save_mr({
+                "id": f"gl-{args.project_id}-{item.get('iid')}",
+                "title": str(item.get("title") or ""),
+                "source_branch": str(item.get("source_branch") or ""),
+                "project_id": str(args.project_id),
+                "web_url": str(item.get("web_url") or ""),
+                "state": "open" if str(item.get("state") or "") == "opened" else str(item.get("state") or "open"),
+            })
+            synced.append(saved)
+        return _emit({"project_id": args.project_id, "synced_count": len(synced), "mrs": synced})
     finally:
         store.close()
 
@@ -137,7 +285,15 @@ def _cmd_mr_add(args: argparse.Namespace) -> int:
 def _cmd_standup(args: argparse.Namespace) -> int:
     store = create_store(args.dsn)
     try:
-        return _emit(generate_standup_report(store))
+        return _emit(
+            generate_standup_report(
+                store,
+                days=args.days,
+                repo_dirs=[Path(p) for p in (args.repo_dir or [])],
+                short=bool(args.short),
+                write_md_path=Path(args.write_md) if args.write_md else None,
+            )
+        )
     finally:
         store.close()
 
@@ -145,6 +301,17 @@ def _cmd_standup(args: argparse.Namespace) -> int:
 def _cmd_reconcile(args: argparse.Namespace) -> int:
     store = create_store(args.dsn)
     try:
+        if args.task_id:
+            res = reconcile_task_against_git(
+                store,
+                args.task_id,
+                repo_path=Path(args.repo_path) if args.repo_path else None,
+                base_ref=args.base_ref,
+                run_verification=bool(args.run_verification),
+                require_gpg=bool(args.require_gpg),
+            )
+            _emit(res)
+            return 0 if res.get("ok") else 1
         return _emit(reconcile_store_state(store))
     finally:
         store.close()
