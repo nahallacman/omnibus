@@ -156,6 +156,13 @@ def build_host_config(host: str, *, pin_python: bool | None = None) -> dict[str,
                         "timeout": 10,
                     },
                 ],
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": _resolve_hook_command("pre-invocation", host_format="antigravity", pin_python=pin_python),
+                        "timeout": 5,
+                    },
+                ],
                 "PreToolUse": [
                     {
                         "matcher": "read_file|view_file|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
@@ -170,7 +177,7 @@ def build_host_config(host: str, *, pin_python: bool | None = None) -> dict[str,
                 ],
                 "PostToolUse": [
                     {
-                        "matcher": "omnibus_.*",
+                        "matcher": "omnibus_.*|invoke_subagent|run_workflow|ask_question|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
                         "hooks": [
                             {
                                 "type": "command",
@@ -178,6 +185,13 @@ def build_host_config(host: str, *, pin_python: bool | None = None) -> dict[str,
                                 "timeout": 5,
                             },
                         ],
+                    },
+                ],
+                "Stop": [
+                    {
+                        "type": "command",
+                        "command": _resolve_hook_command("stop", host_format="antigravity", pin_python=pin_python),
+                        "timeout": 5,
                     },
                 ],
             },
@@ -237,7 +251,7 @@ def register_integration_commands(subparsers: Any) -> None:
     p_mcp.set_defaults(handler=_cmd_mcp)
 
     p_hook = subparsers.add_parser("hook", help="Run a vendor-neutral lifecycle hook handler (auto-detects host format).")
-    p_hook.add_argument("event", choices=("session-start", "pre-tool-use", "post-tool-use"))
+    p_hook.add_argument("event", choices=("session-start", "pre-invocation", "pre-tool-use", "post-tool-use", "stop"))
     p_hook.add_argument("--data-dir", default=None, help="Persistent data/metrics directory.")
     p_hook.add_argument("--format", choices=("auto", "generic", "claude-code", "cursor", "antigravity"), default="auto")
     p_hook.set_defaults(handler=_cmd_hook)
