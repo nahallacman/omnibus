@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse
+from urllib.request import Request
 
+from omnibus_engine.harvesters._http import guarded_urlopen
 from omnibus_engine.harvesters.registry import (
     HarvestContext,
     HarvesterPlugin,
@@ -15,6 +18,8 @@ from omnibus_engine.harvesters.registry import (
     build_harvester_ssl_context,
 )
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
+
+_RFC1123_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
 
 class KubernetesLiveHarvester(HarvesterPlugin):
@@ -38,10 +43,28 @@ class KubernetesLiveHarvester(HarvesterPlugin):
     def harvest(self, ctx: HarvestContext) -> HarvestResult:
         api_server = str(ctx.options.get("k8s_api_server") or self.api_server).rstrip("/")
         token = str(ctx.delegated_tokens.get("kubernetes") or ctx.options.get("k8s_token") or "").strip()
-        namespace = str(ctx.options.get("k8s_namespace") or "default").strip()
+        raw_ns = ctx.options.get("k8s_namespace")
+        namespace = "default" if raw_ns is None or raw_ns == "" else str(raw_ns).strip(" ")
         if not api_server or not token:
             return HarvestResult(plugin_id=self.plugin_id, status="auth_required")
 
+        parsed_api = urlparse(api_server)
+        # Reject query strings, fragments, or params on api_server base URL before constructing API paths.
+        if parsed_api.query or parsed_api.fragment or parsed_api.params:
+            return HarvestResult(
+                plugin_id=self.plugin_id,
+                status="error",
+                warnings=["Invalid k8s_api_server URL: query or fragment is not allowed."],
+            )
+        # Enforce strict RFC-1123 DNS label format on namespace to prevent path traversal/SSRF injection.
+        if not _RFC1123_LABEL_RE.fullmatch(namespace):
+            return HarvestResult(
+                plugin_id=self.plugin_id,
+                status="error",
+                warnings=[f"Invalid Kubernetes namespace '{namespace}'."],
+            )
+
+        self._guard.validate_outbound_url(api_server)
         url = f"{api_server}/apis/apps/v1/namespaces/{namespace}/deployments"
         self._guard.validate_outbound_url(url)
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
@@ -51,9 +74,13 @@ class KubernetesLiveHarvester(HarvesterPlugin):
                 payload: Any = json.loads(raw.decode("utf-8")) if raw else {}
             else:
                 req = Request(url, headers=headers)
-                with urlopen(req, timeout=10, context=build_harvester_ssl_context()) as resp:  # noqa: S310
-                    status = int(getattr(resp, "status", 200))
-                    payload = json.loads(resp.read().decode("utf-8"))
+                status, raw_body = guarded_urlopen(
+                    req,
+                    guard=self._guard,
+                    timeout=10.0,
+                    ssl_context=build_harvester_ssl_context(),
+                )
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
         except HTTPError as exc:
             status = int(exc.code)
             payload = {}

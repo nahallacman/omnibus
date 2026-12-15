@@ -6,8 +6,9 @@ from __future__ import annotations
 import json
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
+from omnibus_engine.harvesters._http import guarded_urlopen
 from omnibus_engine.harvesters.registry import HarvestContext, HarvesterPlugin, HarvestResult
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
 
@@ -39,9 +40,8 @@ class HarborRegistryHarvester(HarvesterPlugin):
                 payload: Any = json.loads(raw.decode("utf-8")) if raw else []
             else:
                 req = Request(url, headers=headers)
-                with urlopen(req, timeout=8) as resp:  # noqa: S310
-                    status = int(getattr(resp, "status", 200))
-                    payload = json.loads(resp.read().decode("utf-8"))
+                status, raw_body = guarded_urlopen(req, guard=self._guard, timeout=8.0)
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else []
         except HTTPError as exc:
             status = int(exc.code)
             payload = []

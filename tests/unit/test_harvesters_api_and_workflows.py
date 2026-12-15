@@ -43,6 +43,8 @@ from omnibus_engine.workflows.standup import generate_standup_report
 from omnibus_engine.workflows.swarm import plan_swarm_wave, record_swarm_wave_run
 from omnibus_engine.workflows.wave_watcher import evaluate_wave_capacity
 
+_HAS_MESHWORKS = importlib.util.find_spec("meshworks") is not None
+
 
 def _make_hs256_jwt(claims: dict[str, object], secret: bytes, kid: str = "k1") -> str:
     def b64(data: bytes) -> str:
@@ -161,15 +163,17 @@ class HarvestersApiAndWorkflowsTest(unittest.TestCase):
             self.assertEqual(cache["excluded_enclave_count"], 1)
 
     def test_integrations_and_workflows(self) -> None:
-        clamped = select_safe_cast_tier(requested_tier="hydrogen", security_label=SecurityLabel(35))
-        self.assertTrue(clamped["clamped_by_mls"])
-        self.assertNotEqual(clamped["tier"], "hydrogen")
+        if _HAS_MESHWORKS:
+            clamped = select_safe_cast_tier(requested_tier="hydrogen", security_label=SecurityLabel(35))
+            self.assertTrue(clamped["clamped_by_mls"])
+            self.assertNotEqual(clamped["tier"], "hydrogen")
 
         npu = probe_local_accelerators()
         self.assertIn(npu["recommended_local_tier"], {"local_npu", "small_local", "micro_local"})
 
-        att = run_attested_golf_eval(signing_key=b"e" * 32)
-        self.assertTrue(verify_eval_attestation(att, b"e" * 32))
+        if _HAS_MESHWORKS:
+            att = run_attested_golf_eval(signing_key=b"e" * 32)
+            self.assertTrue(verify_eval_attestation(att, b"e" * 32))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -178,18 +182,22 @@ class HarvestersApiAndWorkflowsTest(unittest.TestCase):
                 saved = ingest_slack_events(store, [{"text": "P0 outage on #payments", "channel": "ops", "ts": "1.2"}])
                 self.assertEqual(saved[0]["priority"], "high")
 
-                wave = plan_swarm_wave(
-                    wave_id="w1",
-                    worker_assignments={
-                        "worker-a": {"task": "refactor api", "scopes": ["src/api"], "tier": "small_local"},
-                        "worker-b": {"task": "refactor kg", "scopes": ["src/kg"], "tier": "micro_local"},
-                    },
-                )
-                self.assertTrue(wave["disjoint_verified"])
-                record_swarm_wave_run(store, wave)
+                if _HAS_MESHWORKS:
+                    wave = plan_swarm_wave(
+                        wave_id="w1",
+                        worker_assignments={
+                            "worker-a": {"task": "refactor api", "scopes": ["src/api"], "tier": "small_local"},
+                            "worker-b": {"task": "refactor kg", "scopes": ["src/kg"], "tier": "micro_local"},
+                        },
+                    )
+                    self.assertTrue(wave["disjoint_verified"])
+                    record_swarm_wave_run(store, wave)
 
                 standup = generate_standup_report(store)
-                self.assertEqual(standup["billing"]["local_offload_percent"], 100.0)
+                self.assertIn("markdown", standup)
+                self.assertIn("billing", standup)
+                if _HAS_MESHWORKS:
+                    self.assertEqual(standup["billing"]["local_offload_percent"], 100.0)
                 self.assertTrue(evaluate_wave_capacity(store, active_pipelines=1, max_active_pipelines=3)["can_dispatch"])
 
                 repo = root / "sample-repo"
@@ -210,18 +218,18 @@ class HarvestersApiAndWorkflowsTest(unittest.TestCase):
                 store.close()
 
     def test_fastapi_app_routes_and_guards(self) -> None:
-        if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("httpx") is None:
-            self.skipTest("fastapi/httpx optional [server]+[dev] extras not installed")
+        if importlib.util.find_spec("fastapi") is None:
+            self.skipTest("fastapi optional [server] extra not installed")
 
-        from fastapi.testclient import TestClient  # type: ignore[import-not-found]
         from omnibus_engine.api.app import create_app
+        from tests._asgi_client import ASGIClient
 
         with tempfile.TemporaryDirectory() as tmp:
             store = SQLiteStore(Path(tmp) / "api.db")
             try:
                 svc = OmnibusAPIService(store, replica_id="test-pod")
                 app = create_app(svc, bound_host="127.0.0.1", static_tokens={"tok-valid"})
-                client = TestClient(app, base_url="http://127.0.0.1:8091")
+                client = ASGIClient(app, base_url="http://127.0.0.1:8091")
 
                 self.assertEqual(client.get("/healthz").status_code, 200)
                 self.assertEqual(client.get("/readyz").status_code, 200)

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from urllib.parse import unquote
 
-from fastapi.testclient import TestClient
+from tests._asgi_client import ASGIClient
 
 from omnibus_engine.api.app import create_app
 from omnibus_engine.api.auth import extract_delegated_tokens
@@ -264,7 +264,7 @@ class TestLiveClusterHarvestersAndApiParity(unittest.TestCase):
                 svc = OmnibusAPIService(store)
                 svc.upsert_scope({"id": "core", "name": "Core", "sources": ["omnibus-kg"]})
                 app = create_app(svc, static_tokens={"secret-token"})
-                client = TestClient(app)
+                client = ASGIClient(app)
                 hdrs = {"Authorization": "Bearer secret-token"}
 
                 r_ask = client.get("/api/v1/ask?q=payments&live=0", headers=hdrs)

@@ -10,8 +10,8 @@ from typing import Any, Iterable
 from omnibus_engine.kg.context_tree import build_default_decision_tree
 from omnibus_engine.kg.graphify_bridge import load_graphify_observations_and_playbooks
 from omnibus_engine.security.mls_lattice import ClassificationPolicyRegistry, SecurityLabel
-from omnibus_engine.skills.sync import discover_all_sources, regenerate_manifest, resolve_precedence
-from omnibus_engine.store.factory import OMNIBUS_ROOT, write_json_atomic
+from omnibus_engine.skills.sync import discover_all_sources, regenerate_manifest, resolve_precedence, validate_skill_id
+from omnibus_engine.store.factory import OMNIBUS_ROOT, atomic_write_text, write_json_atomic
 
 
 def _load_mw_models() -> Any:
@@ -52,19 +52,30 @@ def compile_predumped_skills_bundle(
     project_repo: Path | None = None,
     graphify_workspace: Path | None = None,
     skill_filter: Iterable[str] | None = None,
+    consent_registry: Any | None = None,
+    project_id: str | None = None,
 ) -> dict[str, Any]:
     """Compile MLS-filtered skills, decision-tree.json, and v2 model catalog into an offline bundle."""
     out = Path(output_dir)
+    if out.is_symlink():
+        raise ValueError(f"Refusing symlink output directory '{out}'.")
     out.mkdir(parents=True, exist_ok=True)
 
     eff_tier_dirs = dict(tier_dirs)
     if project_repo is not None:
         proj_skills = Path(project_repo) / ".ai" / "skills"
-        if proj_skills.is_dir():
+        if proj_skills.is_dir() and not proj_skills.is_symlink():
             eff_tier_dirs["project"] = proj_skills
 
     candidates = discover_all_sources(eff_tier_dirs)
-    resolved = resolve_precedence(candidates)["resolved"]
+    # Never silently bundle unconsented project_local overrides when no consent_registry is supplied.
+    if consent_registry is None:
+        candidates = [c for c in candidates if str(c.get("tier") or "") != "project_local"]
+    resolved = resolve_precedence(
+        candidates,
+        consent_registry=consent_registry,
+        project_id=project_id,
+    )["resolved"]
 
     allow_ids = {str(s).strip() for s in (skill_filter or ()) if str(s).strip()}
     if allow_ids:
@@ -73,17 +84,27 @@ def compile_predumped_skills_bundle(
     filtered_by_mls = 0
     if clearance_rank is not None:
         reg = ClassificationPolicyRegistry()
-        clearance = SecurityLabel(int(clearance_rank), frozenset(str(c).strip().lower() for c in (clearance_compartments or ()) if str(c).strip()))
+        clearance = SecurityLabel(
+            int(clearance_rank),
+            frozenset(str(c).strip().lower() for c in (clearance_compartments or ()) if str(c).strip()),
+        )
         kept: dict[str, dict[str, Any]] = {}
         for sid, item in resolved.items():
-            raw_cls = item.get("classification") or item.get("security_label")
-            label = reg.resolve_label(raw_cls) if raw_cls is not None else SecurityLabel(0)
+            label = SecurityLabel(0)
+            for key in ("security_label", "mls_label", "mls", "classification"):
+                raw_cls = item.get(key)
+                if raw_cls is None:
+                    continue
+                try:
+                    label = label.join(reg.resolve_label(raw_cls))
+                except (ValueError, TypeError):
+                    # Fail closed on malformed MLS carriers so invalid labels are never bundled as public.
+                    label = SecurityLabel(100, label.compartments)
             if clearance.dominates(label):
                 kept[sid] = item
             else:
                 filtered_by_mls += 1
         resolved = kept
-
     manifest = regenerate_manifest(resolved)
 
     cfg_path = Path(cast_models_path) if cast_models_path is not None else (
@@ -96,11 +117,17 @@ def compile_predumped_skills_bundle(
     )
 
     skills_dir = out / "skills"
+    if skills_dir.is_symlink():
+        raise ValueError(f"Refusing symlink skills directory '{skills_dir}'.")
     skills_dir.mkdir(parents=True, exist_ok=True)
+    skills_dir_resolved = skills_dir.resolve()
     for skill_id, item in sorted(resolved.items()):
-        target = skills_dir / f"{skill_id}.md"
-        with open(target, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(str(item.get("content") or "").replace("\r\n", "\n"))
+        sid = validate_skill_id(skill_id)
+        target = skills_dir / f"{sid}.md"
+        # Reject symlinks or any resolved path escaping skills_dir before writing atomically.
+        if target.is_symlink() or not target.resolve().is_relative_to(skills_dir_resolved):
+            raise ValueError(f"Refusing symlink or escaping predump skill target '{target}'.")
+        atomic_write_text(target, str(item.get("content") or ""))
 
     write_json_atomic(out / "skills-manifest.json", manifest)
     write_json_atomic(out / "cast-models.json", models_cfg)

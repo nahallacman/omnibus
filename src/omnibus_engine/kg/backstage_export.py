@@ -3,13 +3,33 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
 import yaml
 
+from omnibus_engine.security.boundary_linter import scrub_graph_credentials
+from omnibus_engine.security.capsules import scan_payload_for_dlp
+from omnibus_engine.security.mls_lattice import ClassificationPolicyRegistry, SecurityLabel
+
 BACKSTAGE_API_VERSION = "backstage.io/v1alpha1"
 _SAFE_NAME_RE = re.compile(r"[^a-z0-9\-_.]")
+_POLICY_REGISTRY = ClassificationPolicyRegistry()
+_MLS_CARRIER_KEYS: tuple[str, ...] = ("security_label", "mls_label", "mls", "classification")
+
+
+def _resolve_node_mls_label(node: dict[str, Any]) -> SecurityLabel:
+    label = SecurityLabel(0)
+    for key in _MLS_CARRIER_KEYS:
+        if key not in node or node.get(key) is None:
+            continue
+        try:
+            label = label.join(_POLICY_REGISTRY.resolve_label(node.get(key)))
+        except (ValueError, TypeError):
+            # Fail closed on malformed MLS carriers so they are excluded from Backstage export.
+            return SecurityLabel(100, label.compartments)
+    return label
 
 _KIND_MAP: dict[str, tuple[str, str]] = {
     "service": ("Component", "service"),
@@ -44,9 +64,23 @@ def export_backstage_entities(
     *,
     namespace: str = "default",
     default_owner: str = "group:default/platform",
+    clearance: SecurityLabel | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministically convert KG nodes and edges into ``backstage.io/v1alpha1`` entities."""
-    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict) and n.get("id")]
+    nodes: list[dict[str, Any]] = []
+    for raw in graph.get("nodes") or []:
+        if not isinstance(raw, dict) or not raw.get("id"):
+            continue
+        tier_val = str(raw.get("tier") or "").strip().lower()
+        prov_val = str(raw.get("provenance_tier") or "").strip().lower()
+        # Never export personal-tier nodes to shared Backstage catalogs.
+        if tier_val == "personal" or prov_val == "personal":
+            continue
+        label = _resolve_node_mls_label(raw)
+        # Filter out restricted/secret/top_secret (rank >= 30) and any nodes above caller clearance.
+        if label.rank >= 30 or (clearance is not None and not clearance.dominates(label)):
+            continue
+        nodes.append(raw)
     edges = [e for e in (graph.get("edges") or []) if isinstance(e, dict)]
 
     ref_by_id: dict[str, str] = {}
@@ -114,7 +148,11 @@ def export_backstage_entities(
             "spec": spec,
         })
 
-    return entities
+    scrubbed = scrub_graph_credentials(entities)
+    dlp_hits = scan_payload_for_dlp(json.dumps(scrubbed, sort_keys=True, ensure_ascii=False))
+    if dlp_hits:
+        raise ValueError(f"BACKSTAGE_DLP_BLOCKED: Exported entities contain sensitive credentials ({dlp_hits}).")
+    return scrubbed
 
 
 def dump_backstage_yaml(
@@ -122,9 +160,15 @@ def dump_backstage_yaml(
     *,
     namespace: str = "default",
     default_owner: str = "group:default/platform",
+    clearance: SecurityLabel | None = None,
 ) -> str:
     """Serialize Backstage entities to a multi-document YAML stream via PyYAML."""
-    entities = export_backstage_entities(graph, namespace=namespace, default_owner=default_owner)
+    entities = export_backstage_entities(
+        graph,
+        namespace=namespace,
+        default_owner=default_owner,
+        clearance=clearance,
+    )
     if not entities:
         return ""
     return yaml.safe_dump_all(entities, sort_keys=False, allow_unicode=True)

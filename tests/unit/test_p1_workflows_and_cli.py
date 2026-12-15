@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -11,6 +12,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+_HAS_MESHWORKS = importlib.util.find_spec("meshworks") is not None
 
 from omnibus_engine.cli.main import main as cli_main
 from omnibus_engine.integrations.slack_watcher import (
@@ -120,17 +123,18 @@ class TestP1WorkflowsAndCLI(unittest.TestCase):
                 encoding="utf-8",
                 newline="\n",
             )
-            out_dir = root / "predump_out"
-            bundle = compile_predumped_skills_bundle(
-                tier_dirs={"company": company_dir},
-                output_dir=out_dir,
-                clearance_rank=10,
-                graphify_workspace=graphify_ws,
-            )
-            self.assertEqual(bundle["skill_count"], 1)
-            self.assertEqual(bundle["filtered_by_mls"], 1)
-            self.assertEqual(bundle["graphify_items_included"], 1)
-            self.assertTrue((out_dir / "graphify-context.json").is_file())
+            if _HAS_MESHWORKS:
+                out_dir = root / "predump_out"
+                bundle = compile_predumped_skills_bundle(
+                    tier_dirs={"company": company_dir},
+                    output_dir=out_dir,
+                    clearance_rank=10,
+                    graphify_workspace=graphify_ws,
+                )
+                self.assertEqual(bundle["skill_count"], 1)
+                self.assertEqual(bundle["filtered_by_mls"], 1)
+                self.assertEqual(bundle["graphify_items_included"], 1)
+                self.assertTrue((out_dir / "graphify-context.json").is_file())
 
     def test_reconcile_task_against_git_and_standup_log_tokens(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -323,20 +327,21 @@ class TestP1WorkflowsAndCLI(unittest.TestCase):
                 rc, pg = _run_cli(["--dsn", dsn, "project", "get", "omnibus"])
                 self.assertEqual(pg["name"], "Omnibus")
 
-                spec_file = root / "wave.json"
-                spec_file.write_text(
-                    json.dumps({
-                        "w1": {"task": "Edit A", "scopes": ["src/a/"], "tier": "small_local"},
-                        "w2": {"task": "Edit B", "scopes": ["src/b/"], "tier": "small_local"},
-                    }),
-                    encoding="utf-8",
-                    newline="\n",
-                )
-                rc, swp = _run_cli(["--dsn", dsn, "swarm", "plan", "--wave-id", "w1", "--spec-file", str(spec_file), "--record"])
-                self.assertEqual(rc, 0)
-                self.assertTrue(swp["disjoint_verified"])
-                rc, swr = _run_cli(["--dsn", dsn, "swarm", "runs"])
-                self.assertEqual(swr["count"], 1)
+                if _HAS_MESHWORKS:
+                    spec_file = root / "wave.json"
+                    spec_file.write_text(
+                        json.dumps({
+                            "w1": {"task": "Edit A", "scopes": ["src/a/"], "tier": "small_local"},
+                            "w2": {"task": "Edit B", "scopes": ["src/b/"], "tier": "small_local"},
+                        }),
+                        encoding="utf-8",
+                        newline="\n",
+                    )
+                    rc, swp = _run_cli(["--dsn", dsn, "swarm", "plan", "--wave-id", "w1", "--spec-file", str(spec_file), "--record"])
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(swp["disjoint_verified"])
+                    rc, swr = _run_cli(["--dsn", dsn, "swarm", "runs"])
+                    self.assertEqual(swr["count"], 1)
 
                 log_path = root / "daily_log.json"
                 rc, _ = _run_cli(["log", "add", "Completed Step 4", "--project", "omnibus", "--log-path", str(log_path)])

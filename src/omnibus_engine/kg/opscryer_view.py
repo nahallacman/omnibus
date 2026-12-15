@@ -23,10 +23,18 @@ VALID_OPSCRYER_VIEWS: frozenset[str] = frozenset({"local_links", "world_map_2d",
 
 
 def _validate_http_base_url(raw: str) -> str:
-    cleaned = str(raw or "").strip().rstrip("/")
+    raw_str = str(raw or "")
+    # Reject control bytes BEFORE strip(), plus empty strings, non-HTTP(S) schemes, missing host, or userinfo.
+    if not raw_str.strip() or any(ch in raw_str for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Invalid OpsCryer URL '{raw}'. Expected http:// or https:// URL.")
+    cleaned = raw_str.strip().rstrip("/")
     parsed = urlparse(cleaned)
-    # Only allow explicit http/https URLs with a host to prevent javascript:/file: deep-link injection.
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not (parsed.hostname or "").strip()
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         raise ValueError(f"Invalid OpsCryer URL '{raw}'. Expected http:// or https:// URL.")
     return cleaned
 
@@ -122,18 +130,21 @@ def filter_spatial_catalog_by_clearance(
     return filtered
 
 
+def _safe_label_from_node(node: dict[str, Any]) -> SecurityLabel:
+    try:
+        return SecurityLabel.from_dict(node.get("security_label"))
+    except (ValueError, TypeError):
+        return SecurityLabel(100)
+
+
 def build_spatial_graph_catalog(
     sources: dict[str, dict[str, Any]],
     *,
     clearance: SecurityLabel | None = None,
 ) -> dict[str, Any]:
     """Assemble a multi-source OpsCryer SpatialGraphContract v1 catalog with MLS filtering."""
-    catalog_entries: list[dict[str, Any]] = []
-    merged_nodes_by_id: dict[str, dict[str, Any]] = {}
-    merged_edges: list[dict[str, Any]] = []
-    seen_edge_keys: set[tuple[str, str, str]] = set()
-    total_nodes = 0
-    total_edges = 0
+    raw_spatials: list[dict[str, Any]] = []
+    high_water_by_id: dict[str, SecurityLabel] = {}
     for source_id in sorted(sources.keys()):
         raw = sources[source_id]
         spatial = export_spatial_graph(
@@ -141,6 +152,30 @@ def build_spatial_graph_catalog(
             source_id=source_id,
             title=str(raw.get("title") or source_id),
         )
+        raw_spatials.append(spatial)
+        # Compute monotonic high-water MLS labels across all sources before applying clearance filtering.
+        for node in spatial["nodes"]:
+            nid = str(node["id"])
+            lbl = _safe_label_from_node(node)
+            prev_hw = high_water_by_id.get(nid)
+            high_water_by_id[nid] = lbl if prev_hw is None else prev_hw.join(lbl)
+
+    catalog_entries: list[dict[str, Any]] = []
+    merged_nodes_by_id: dict[str, dict[str, Any]] = {}
+    merged_edges: list[dict[str, Any]] = []
+    seen_edge_keys: set[tuple[str, str, str]] = set()
+    total_nodes = 0
+    total_edges = 0
+    for spatial in raw_spatials:
+        for node in spatial["nodes"]:
+            hw = high_water_by_id[str(node["id"])]
+            node["security_label"] = hw.to_dict()
+            if hw.rank > 0 or hw.compartments:
+                node["mls"] = {
+                    "classification_rank": hw.rank,
+                    "compartments": sorted(hw.compartments),
+                    "visibility": "OPAQUE" if hw.rank >= 30 else "STUB",
+                }
         if clearance is not None:
             spatial = filter_spatial_catalog_by_clearance(spatial, clearance)
         total_nodes += spatial["node_count"]
@@ -153,9 +188,7 @@ def build_spatial_graph_catalog(
             else:
                 # Fail closed on cross-source ID collision by taking the monotonic MLS join.
                 prev = merged_nodes_by_id[nid]
-                prev_lbl = SecurityLabel.from_dict(prev.get("security_label"))
-                next_lbl = SecurityLabel.from_dict(node.get("security_label"))
-                joined = prev_lbl.join(next_lbl)
+                joined = _safe_label_from_node(prev).join(_safe_label_from_node(node))
                 prev["security_label"] = joined.to_dict()
                 if joined.rank > 0 or joined.compartments:
                     prev["mls"] = {
@@ -197,7 +230,7 @@ def build_spatial_graph_catalog(
 
 def get_opscryer_integration_manifest(api_base_url: str = "") -> dict[str, Any]:
     """Describe Omnibus v2 endpoints consumed by OpsCryer visual cockpits."""
-    base = api_base_url.rstrip("/")
+    base = _validate_http_base_url(api_base_url) if str(api_base_url or "").strip() else ""
     return {
         "schema_version": SPATIAL_SCHEMA_VERSION,
         "provider": "omnibus-engine",

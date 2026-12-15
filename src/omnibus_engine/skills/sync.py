@@ -6,6 +6,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
+import re
 from typing import Any
 
 from omnibus_engine.skills.diff import parse_skill_frontmatter
@@ -13,6 +14,54 @@ from omnibus_engine.store.factory import atomic_write_text, read_json_safe, writ
 
 TIER_PRECEDENCE: tuple[str, ...] = ("company", "group", "personal", "project", "project_local")
 TIER_PRIORITY: dict[str, int] = {tier: idx for idx, tier in enumerate(TIER_PRECEDENCE)}
+_GOVERNED_TIERS: frozenset[str] = frozenset({"company", "group", "personal", "project"})
+_SKILL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_skill_id(skill_id: Any) -> str:
+    """Validate a skill identifier against path traversal, separators, and control bytes."""
+    sid = str(skill_id or "").strip()
+    # Reject empty IDs, path separators, parent traversal, colons, NUL bytes, or non-conforming characters.
+    if (
+        not sid
+        or "/" in sid
+        or "\\" in sid
+        or ".." in sid
+        or ":" in sid
+        or "\x00" in sid
+        or not _SKILL_ID_RE.fullmatch(sid)
+    ):
+        raise ValueError(f"Invalid skill_id {skill_id!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$.")
+    return sid
+
+
+def _has_symlink_component_under(path: Path, base: Path) -> bool:
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == base or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _safe_target_skill_path(dest: Path, skill_id: str) -> Path:
+    sid = validate_skill_id(skill_id)
+    if dest.is_symlink():
+        raise ValueError(f"Refusing symlink target directory '{dest}'.")
+    dest_resolved = dest.resolve()
+    skill_dir = dest / sid
+    installed = skill_dir / "SKILL.md"
+    # Block symlink directories/files or any resolved target path escaping the sync destination root.
+    if (
+        skill_dir.is_symlink()
+        or installed.is_symlink()
+        or not skill_dir.resolve().is_relative_to(dest_resolved)
+        or not installed.resolve().is_relative_to(dest_resolved)
+    ):
+        raise ValueError(f"Skill target path escapes or symlinks outside '{dest}': {sid!r}")
+    return installed
 
 
 def _sha256_text(text: str) -> str:
@@ -21,24 +70,33 @@ def _sha256_text(text: str) -> str:
 
 def discover_skills(root_dir: Path, *, tier: str) -> list[dict[str, Any]]:
     """Discover ``SKILL.md`` files under ``root_dir`` and parse metadata + checksums."""
+    if tier not in TIER_PRIORITY:
+        raise ValueError(f"Unknown skill tier '{tier}'. Expected one of {TIER_PRECEDENCE}.")
     base = Path(root_dir)
-    if not base.is_dir():
+    if base.is_symlink() or not base.is_dir():
         return []
+    base_resolved = base.resolve()
     discovered: list[dict[str, Any]] = []
     for skill_file in sorted(base.rglob("SKILL.md")):
-        if not skill_file.is_file():
+        # Skip symlinked SKILL.md files, symlinked parent directories, or paths escaping base.
+        if (
+            skill_file.is_symlink()
+            or not skill_file.is_file()
+            or _has_symlink_component_under(skill_file.parent, base)
+            or not skill_file.resolve().is_relative_to(base_resolved)
+        ):
             continue
         raw = skill_file.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
         fm, _ = parse_skill_frontmatter(raw)
-        skill_id = str(fm.get("id") or fm.get("name") or skill_file.parent.name).strip()
+        skill_id = validate_skill_id(fm.get("id") or fm.get("name") or skill_file.parent.name)
         discovered.append({
             "id": skill_id,
             "name": str(fm.get("name") or skill_id),
             "description": str(fm.get("description") or ""),
             "tier": tier,
-            "priority": TIER_PRIORITY.get(tier, 0),
-            "non_overridable": bool(fm.get("non_overridable", False)),
-            "classification": fm.get("classification") or fm.get("security_label"),
+            "priority": TIER_PRIORITY[tier],
+            "non_overridable": bool(fm.get("non_overridable", False)) if tier in _GOVERNED_TIERS else False,
+            "classification": fm.get("classification") or fm.get("security_label") or fm.get("mls_label") or fm.get("mls"),
             "version": str(fm.get("version") or "1.0.0"),
             "source_path": str(skill_file.resolve()),
             "sha256": _sha256_text(raw),
@@ -49,6 +107,9 @@ def discover_skills(root_dir: Path, *, tier: str) -> list[dict[str, Any]]:
 
 def discover_all_sources(tier_dirs: dict[str, Path]) -> list[dict[str, Any]]:
     """Discover skills across all provided ``tier -> directory`` mappings."""
+    for tier_key in tier_dirs:
+        if tier_key not in TIER_PRIORITY:
+            raise ValueError(f"Unknown skill tier '{tier_key}'. Expected one of {TIER_PRECEDENCE}.")
     all_items: list[dict[str, Any]] = []
     for tier in TIER_PRECEDENCE:
         src_dir = tier_dirs.get(tier)
@@ -66,20 +127,32 @@ def resolve_precedence(
     """Resolve winners across 5 tiers honoring ``non_overridable`` locks and consent-gated hash pinning."""
     grouped: dict[str, list[dict[str, Any]]] = {}
     for item in candidates:
-        grouped.setdefault(str(item["id"]), []).append(item)
+        sid = validate_skill_id(item.get("id"))
+        tier = str(item.get("tier") or "").strip()
+        if tier not in TIER_PRIORITY:
+            raise ValueError(f"Unknown skill tier '{item.get('tier')}' for skill '{sid}'.")
+        norm_item = dict(item)
+        norm_item["id"] = sid
+        norm_item["tier"] = tier
+        grouped.setdefault(sid, []).append(norm_item)
 
     resolved: dict[str, dict[str, Any]] = {}
     blocked_overrides: list[dict[str, Any]] = []
     eff_project = str(project_id or "default")
 
     for skill_id in sorted(grouped.keys()):
-        ordered = sorted(grouped[skill_id], key=lambda x: TIER_PRIORITY.get(str(x["tier"]), 0))
-        locked_entry = next((entry for entry in ordered if entry.get("non_overridable")), None)
+        ordered = sorted(grouped[skill_id], key=lambda x: TIER_PRIORITY[str(x["tier"])])
+
+        # Only governed tiers (company, group, personal, project) may assert non_overridable locks.
+        locked_entry = next(
+            (entry for entry in ordered if entry.get("non_overridable") and entry["tier"] in _GOVERNED_TIERS),
+            None,
+        )
         if locked_entry is not None:
             winner = dict(locked_entry)
             winner["locked_by_tier"] = locked_entry["tier"]
             for candidate in ordered:
-                if TIER_PRIORITY.get(str(candidate["tier"]), 0) > TIER_PRIORITY.get(str(locked_entry["tier"]), 0):
+                if TIER_PRIORITY[candidate["tier"]] > TIER_PRIORITY[locked_entry["tier"]]:
                     blocked_overrides.append({
                         "skill_id": skill_id,
                         "locked_tier": locked_entry["tier"],
@@ -89,12 +162,13 @@ def resolve_precedence(
             resolved[skill_id] = winner
             continue
 
+        # Gate project_local overrides through consent_registry (project_local can never lock out governed tiers).
         eligible: list[dict[str, Any]] = []
         for candidate in ordered:
-            # Gate project_local overrides behind human consent + SHA-256 hash pinning when a registry is provided.
-            if str(candidate.get("tier")) == "project_local" and consent_registry is not None:
-                cand_sha = str(candidate.get("sha256") or "")
-                consented = bool(
+            tier = str(candidate["tier"])
+            if tier == "project_local" and consent_registry is not None:
+                cand_sha = str(candidate.get("sha256") or "").strip().lower()
+                consented = bool(cand_sha) and bool(
                     consent_registry.is_consented(eff_project, skill_id, override_sha256=cand_sha)
                 )
                 if not consented:
@@ -114,7 +188,10 @@ def resolve_precedence(
             eligible.append(candidate)
 
         if eligible:
-            resolved[skill_id] = dict(eligible[-1])
+            winner = dict(eligible[-1])
+            if winner["tier"] == "project_local":
+                winner["non_overridable"] = False
+            resolved[skill_id] = winner
 
     return {
         "resolved": resolved,
@@ -125,12 +202,14 @@ def resolve_precedence(
 def detect_drift(resolved_skills: dict[str, dict[str, Any]], target_dir: Path) -> dict[str, Any]:
     """Compare resolved canonical skills against installed files in ``target_dir``."""
     dest = Path(target_dir)
+    if dest.is_symlink():
+        raise ValueError(f"Refusing symlink target directory '{dest}'.")
     missing: list[str] = []
     modified: list[str] = []
     up_to_date: list[str] = []
 
     for skill_id, item in sorted(resolved_skills.items()):
-        installed = dest / skill_id / "SKILL.md"
+        installed = _safe_target_skill_path(dest, skill_id)
         if not installed.is_file():
             missing.append(skill_id)
             continue
@@ -198,10 +277,13 @@ def apply_sync(
 
     if not dry_run:
         dest = Path(target_dir)
+        if dest.is_symlink():
+            raise ValueError(f"Refusing symlink target directory '{dest}'.")
         dest.mkdir(parents=True, exist_ok=True)
         for skill_id in sorted(resolved.keys()):
+            installed = _safe_target_skill_path(dest, skill_id)
             if skill_id in drift["missing"] or skill_id in drift["modified"]:
-                atomic_write_text(dest / skill_id / "SKILL.md", resolved[skill_id]["content"])
+                atomic_write_text(installed, resolved[skill_id]["content"])
                 written.append(skill_id)
 
     manifest = regenerate_manifest(resolved)

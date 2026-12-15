@@ -8,11 +8,14 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import ssl
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse
+from urllib.request import Request
 
+from omnibus_engine.harvesters._http import guarded_urlopen
 from omnibus_engine.harvesters.live_plugins import (
     harvest_backstage_live,
     harvest_gitlab_live,
@@ -21,6 +24,8 @@ from omnibus_engine.harvesters.live_plugins import (
 )
 from omnibus_engine.kg.curator import load_tier_graph
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
+
+_RFC1123_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
 HttpFetcher = Callable[[str, dict[str, str], ssl.SSLContext | None, float], tuple[int, bytes]]
 
@@ -43,8 +48,12 @@ def _default_fetch(
 ) -> tuple[int, bytes]:
     req = Request(url, headers=headers)
     try:
-        with urlopen(req, timeout=timeout, context=ssl_ctx) as resp:  # noqa: S310
-            return int(getattr(resp, "status", 200)), resp.read()
+        return guarded_urlopen(
+            req,
+            guard=GitAndEgressGuard(),
+            timeout=timeout,
+            ssl_context=ssl_ctx,
+        )
     except HTTPError as exc:
         return int(exc.code), b""
 
@@ -122,6 +131,7 @@ def _k8s_get_json(
     url = f"{base_url}{path}"
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
     try:
+        GitAndEgressGuard().validate_outbound_url(url)
         status, raw = fetcher(url, headers, ssl_ctx, 4.0)
     except (URLError, OSError, ValueError):
         return 0, {}
@@ -176,6 +186,20 @@ def _harvest_kubernetes_live(
     api_port = str(env.get("KUBERNETES_SERVICE_PORT") or "443").strip() or "443"
     host_fmt = f"[{api_host}]" if ":" in api_host and not api_host.startswith("[") else api_host
     base_url = f"https://{host_fmt}:{api_port}"
+    parsed_base = urlparse(base_url)
+    # Fail closed if KUBERNETES_SERVICE_HOST/PORT contains non-numeric port or URL path/query/fragment injection.
+    if (
+        not api_port.isdigit()
+        or parsed_base.path
+        or parsed_base.params
+        or parsed_base.query
+        or parsed_base.fragment
+    ):
+        return [], [], ["kubernetes_live: invalid KUBERNETES_SERVICE_HOST or KUBERNETES_SERVICE_PORT"]
+    try:
+        GitAndEgressGuard().validate_outbound_url(base_url)
+    except (PermissionError, ValueError) as exc:
+        return [], [], [f"kubernetes_live: blocked Kubernetes API endpoint ({exc})"]
 
     token_path = Path(str(cfg.get("sa_token_path") or "/var/run/secrets/kubernetes.io/serviceaccount/token"))
     if not token_path.is_file():
@@ -319,23 +343,27 @@ def _harvest_kubernetes_live(
     namespaces: list[str] = []
     if ns_status == 200:
         for item in ns_doc.get("items") or []:
-            name = str((item.get("metadata") or {}).get("name") or "").strip()
+            name = str((item.get("metadata") or {}).get("name") or "").strip(" ")
             if name and name not in exclude_ns:
                 namespaces.append(name)
     else:
         fallback_ns = {
-            n.strip()
+            n.strip(" ")
             for n in str(env.get("OMNIBUS_K8S_DISCOVERY_NAMESPACES") or "").split(",")
-            if n.strip()
+            if n.strip(" ")
         }
         for key in service_links:
             if "/" in str(key):
-                fallback_ns.add(str(key).split("/", 1)[0].strip())
+                fallback_ns.add(str(key).split("/", 1)[0].strip(" "))
         fallback_ns |= {"omnibus-dev", "opscryer-dev", "dev-envs", "brain-dev"}
         namespaces = sorted(n for n in fallback_ns if n and n not in exclude_ns)
 
     # 5. Harvest deployments and statefulsets per permitted namespace.
     for ns in sorted(set(namespaces)):
+        # Enforce strict RFC-1123 DNS label validation before interpolating namespace into API paths.
+        if not _RFC1123_LABEL_RE.fullmatch(ns):
+            warnings.append(f"kubernetes_live: skipped invalid namespace {ns!r}")
+            continue
         ns_id = f"k8s-ns-{ns}"
         ns_children: list[str] = []
         for api_path, kind_label in (

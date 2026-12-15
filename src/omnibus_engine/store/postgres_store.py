@@ -423,7 +423,8 @@ class PostgresStore:
         node_id = str(record.get("id") or "").strip()
         if not node_id:
             raise ValueError("KG node requires a non-empty 'id'.")
-        effective_tier = str(record.get("tier") or tier or "personal")
+        # Explicit tier argument is authoritative so payload fields cannot spoof target tier.
+        effective_tier = str(tier or record.get("tier") or "personal").strip().lower() or "personal"
         record["tier"] = effective_tier
         now = _utc_now()
         record["updated_at"] = now
@@ -465,7 +466,8 @@ class PostgresStore:
         relation = str(record.get("relation") or record.get("type") or "relates_to").strip()
         if not source_id or not target_id:
             raise ValueError("KG edge requires non-empty 'source' and 'target'.")
-        effective_tier = str(record.get("tier") or tier or "personal")
+        # Explicit tier argument is authoritative so payload fields cannot spoof target tier.
+        effective_tier = str(tier or record.get("tier") or "personal").strip().lower() or "personal"
         record.update({"source": source_id, "target": target_id, "relation": relation, "tier": effective_tier})
         now = _utc_now()
         record["updated_at"] = now

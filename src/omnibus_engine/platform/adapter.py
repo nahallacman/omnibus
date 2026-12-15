@@ -86,39 +86,25 @@ class PlatformAdapter(ABC):
     def write_exclusive_text(self, path: Path, text: str, *, mode: Optional[int] = None) -> None: ...
 
     @abstractmethod
-    def append_private_line(
-        self, path: Path, line: str, *, dir_mode: int = 0o700, file_mode: int = 0o600
-    ) -> None: ...
+    def append_private_line(self, path: Path, line: str, *, dir_mode: int = 0o700, file_mode: int = 0o600) -> None: ...
 
     @abstractmethod
     def validate_owned_stat(
-        self,
-        path: Path,
-        st: os.stat_result,
-        *,
-        forbidden_mode_mask: int = 0o077,
-        error_cls: type[Exception] = PermissionError,
-        label: str = "path",
-        require_uid: bool = True,
+        self, path: Path, st: os.stat_result, *, forbidden_mode_mask: int = 0o077,
+        error_cls: type[Exception] = PermissionError, label: str = "path", require_uid: bool = True,
     ) -> None: ...
 
     @abstractmethod
     def is_stat_owned_and_safe(self, st: os.stat_result, *, forbidden_mode_mask: int = 0o022) -> bool: ...
 
     @abstractmethod
-    def open_lock_fd(
-        self, lock_file: Path, *, fcntl_mod: Any = _UNSET, msvcrt_mod: Any = _UNSET
-    ) -> Tuple[Optional[int], str]: ...
+    def open_lock_fd(self, lock_file: Path, *, fcntl_mod: Any = _UNSET, msvcrt_mod: Any = _UNSET) -> Tuple[Optional[int], str]: ...
 
     @abstractmethod
-    def unlock_and_close_lock_fd(
-        self, fd: Optional[int], locked_mode: str, *, fcntl_mod: Any = _UNSET, msvcrt_mod: Any = _UNSET
-    ) -> None: ...
+    def unlock_and_close_lock_fd(self, fd: Optional[int], locked_mode: str, *, fcntl_mod: Any = _UNSET, msvcrt_mod: Any = _UNSET) -> None: ...
 
     @contextmanager
-    def acquire_file_lock(
-        self, lock_file: Path, *, fcntl_mod: Any = _UNSET, msvcrt_mod: Any = _UNSET
-    ) -> Iterator[Path]:
+    def acquire_file_lock(self, lock_file: Path, *, fcntl_mod: Any = _UNSET, msvcrt_mod: Any = _UNSET) -> Iterator[Path]:
         """Acquire and release an exclusive OS file lock on ``lock_file``."""
         lock_file.parent.mkdir(parents=True, exist_ok=True)
         fd, locked_mode = self.open_lock_fd(lock_file, fcntl_mod=fcntl_mod, msvcrt_mod=msvcrt_mod)
@@ -138,23 +124,14 @@ class PlatformAdapter(ABC):
 
     @abstractmethod
     def split_command_argv(
-        self,
-        cmd_str: Union[str, bytes, Sequence[str]],
-        *,
-        env_path: Optional[str] = None,
-        resolve_extensionless: bool = True,
-        fallback_python: bool = False,
+        self, cmd_str: Union[str, bytes, Sequence[str]], *, env_path: Optional[str] = None,
+        resolve_extensionless: bool = True, fallback_python: bool = False,
     ) -> List[str]: ...
 
     @abstractmethod
     def find_executable(
-        self,
-        name: str,
-        *,
-        search_path: Optional[str] = None,
-        posix_fallbacks: Sequence[str] = (),
-        extra_posix_names: Sequence[str] = (),
-        which_fn: Callable[..., Optional[str]] = shutil.which,
+        self, name: str, *, search_path: Optional[str] = None, posix_fallbacks: Sequence[str] = (),
+        extra_posix_names: Sequence[str] = (), which_fn: Callable[..., Optional[str]] = shutil.which,
     ) -> Optional[str]: ...
 
     @abstractmethod
@@ -164,9 +141,7 @@ class PlatformAdapter(ABC):
     def executable_link_matches(self, link_path: Path, src: Path) -> bool: ...
 
     @abstractmethod
-    def create_executable_link_or_shim(
-        self, src: Path, link_path: Path, *, allow_existing_file_replace: bool = True
-    ) -> str: ...
+    def create_executable_link_or_shim(self, src: Path, link_path: Path, *, allow_existing_file_replace: bool = True) -> str: ...
 
     @abstractmethod
     def wrap_local_key(self, raw: bytes, dpapi_fn: Callable[[bytes, bool], bytes]) -> Dict[str, Any]: ...
@@ -191,16 +166,12 @@ class PosixPlatformAdapter(PlatformAdapter):
             with open(path, "x", encoding="utf-8", newline="\n") as handle:
                 handle.write(text)
 
-    def append_private_line(
-        self,
-        path: Path,
-        line: str,
-        *,
-        dir_mode: int = 0o700,
-        file_mode: int = 0o600,
-    ) -> None:
+    def append_private_line(self, path: Path, line: str, *, dir_mode: int = 0o700, file_mode: int = 0o600) -> None:
+        if path.parent.is_symlink() or path.is_symlink():
+            raise PermissionError(f"Refusing symlink path in append_private_line: '{path}'")
         os.chmod(path.parent, dir_mode)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, file_mode)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, file_mode)
         with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as handle:
             handle.write(line)
         os.chmod(path, file_mode)
@@ -278,14 +249,10 @@ class PosixPlatformAdapter(PlatformAdapter):
     def replace_file_atomic(self, src: Path, dst: Path) -> None:
         os.replace(src, dst)
 
-    def default_user_runtime_dir(
-        self,
-        app_dirname: str,
-        *,
-        env: Optional[Mapping[str, str]] = None,
-    ) -> Path:
+    def default_user_runtime_dir(self, app_dirname: str, *, env: Optional[Mapping[str, str]] = None) -> Path:
         eff_env = os.environ if env is None else env
         if hasattr(os, "getuid"):
+            uid = os.getuid()
             xdg = str(eff_env.get("XDG_RUNTIME_DIR") or "").strip()
             if xdg:
                 xdg_path = Path(xdg)
@@ -295,13 +262,23 @@ class PosixPlatformAdapter(PlatformAdapter):
                     if (
                         not stat.S_ISLNK(st.st_mode)
                         and stat.S_ISDIR(st.st_mode)
-                        and st.st_uid == os.getuid()
+                        and st.st_uid == uid
                         and (st.st_mode & 0o077) == 0
                     ):
                         return xdg_path / app_dirname
                 except OSError:
                     pass
-            return Path(tempfile.gettempdir()) / f"{app_dirname}-{os.getuid()}"
+            rt_dir = Path(tempfile.gettempdir()) / f"{app_dirname}-{uid}"
+            try:
+                os.mkdir(rt_dir, 0o700)
+            except FileExistsError:
+                pass
+            st = os.lstat(rt_dir)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(f"Runtime dir '{rt_dir}' must not be a symlink or non-directory")
+            self.validate_owned_stat(rt_dir, st, forbidden_mode_mask=0o077, label="Runtime dir")
+            os.chmod(rt_dir, 0o700)
+            return rt_dir
         return Path(tempfile.gettempdir()) / app_dirname
 
     def normalize_git_path(self, raw: str, *, use_cygpath: bool = False) -> str:
@@ -612,24 +589,27 @@ class WindowsPlatformAdapter(PlatformAdapter):
                 raise
             resolved_src = src.resolve()
             raw_src = str(resolved_src)
-            if any(ch in raw_src for ch in ("\r", "\n", '"')):
+            if any(ch in raw_src for ch in ("\r", "\n", '"', "&", "|", "<", ">", "^", "%")):
                 raise ValueError(f"Unsafe CLI source path for Windows shim: {raw_src!r}")
             quoted_posix = shlex.quote(resolved_src.as_posix())
             shim = f"#!/usr/bin/env sh\n# brain-cli-shim: {resolved_src}\nexec {quoted_posix} \"$@\"\n"
             with link_path.open("w", encoding="utf-8", newline="\n") as fh:
                 fh.write(shim)
             cmd_path = link_path.with_name(f"{link_path.name}.cmd")
+            if cmd_path.is_symlink():
+                raise ValueError(f"Refusing symlink Windows shim path: {cmd_path}")
             src_dir = resolved_src.parent / "src"
+            py_exe = str(sys.executable)
+            if any(ch in py_exe for ch in ("\r", "\n", '"', "&", "|", "<", ">", "^", "%")):
+                raise ValueError(f"Unsafe Python path for Windows shim: {py_exe!r}")
             if link_path.name == "brain" and (src_dir / "omnibus_engine" / "cli" / "main.py").is_file():
-                src_escaped = str(src_dir).replace("%", "%%")
                 cmd_shim = (
                     f"@echo off\nrem brain-cli-shim: {resolved_src}\nsetlocal\n"
-                    f'set "PYTHONPATH={src_escaped};%PYTHONPATH%"\n'
-                    "python -m omnibus_engine.cli.main %*\n"
+                    f'set "PYTHONPATH={src_dir};%PYTHONPATH%"\n'
+                    f'"{py_exe}" -m omnibus_engine.cli.main %*\n'
                 )
             else:
-                posix_escaped = resolved_src.as_posix().replace("%", "%%")
-                cmd_shim = f"@echo off\nrem brain-cli-shim: {resolved_src}\nbash \"{posix_escaped}\" %*\n"
+                cmd_shim = f"@echo off\nrem brain-cli-shim: {resolved_src}\nbash \"{resolved_src.as_posix()}\" %*\n"
             with cmd_path.open("w", encoding="utf-8", newline="\n") as fh:
                 fh.write(cmd_shim)
             return f"shimmed {link_path} -> {src}"
@@ -688,6 +668,9 @@ def get_platform_adapter(
     env_override = str(os.environ.get(PLATFORM_OVERRIDE_ENV) or "").strip()
     if env_override:
         fam = _normalize_family_name(env_override)
+        # Never allow OMNIBUS_PLATFORM=windows env var to downgrade security checks on an actual POSIX host.
+        if fam == "windows" and os.name != "nt":
+            return _POSIX_ADAPTER
         return _WINDOWS_ADAPTER if fam == "windows" else _POSIX_ADAPTER
 
     return _WINDOWS_ADAPTER if os.name == "nt" else _POSIX_ADAPTER

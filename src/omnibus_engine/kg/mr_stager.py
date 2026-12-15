@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -24,7 +24,8 @@ from omnibus_engine.kg.staged_preview import (
     resolve_staged_mrs_dir,
 )
 from omnibus_engine.platform.tier_storage import assert_external_kg_write_target
-from omnibus_engine.security.boundary_linter import enforce_graph_boundary_gate
+from omnibus_engine.security.boundary_linter import enforce_graph_boundary_gate, sanitize_git_url
+from omnibus_engine.security.harness_invariants import verify_git_worktree_isolation
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 
 TIER_REQUIRES_MR_DEFAULT: dict[str, bool] = {"company": True, "group": True, "personal": False}
@@ -38,17 +39,27 @@ _NON_PASSIVE_EXTS = frozenset({
 })
 _NON_PASSIVE_NAMES = frozenset({"dockerfile", "makefile", "jenkinsfile"})
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9\-]+")
+_PROTECTED_BRANCHES = frozenset({"main", "master", "production"})
+_FORBIDDEN_REF_CHARS = frozenset({"\r", "\n", "\x00", " ", "\t", "\\", "~", "^", ":", "?", "*", "["})
 
 
 def is_passive_mr_path(rel_path: str) -> bool:
     """Fail-closed allowlist for paths eligible for passive KG/docs MR staging (strictly rejects YAML/scripts)."""
-    norm = str(rel_path or "").replace("\\", "/").strip().lstrip("/")
+    raw = str(rel_path or "")
+    # Reject control characters, leading slashes/backslashes, or Windows drive prefixes before normalization.
+    if not raw.strip() or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return False
+    trimmed = raw.strip()
+    if trimmed.startswith(("/", "\\")) or PureWindowsPath(trimmed).drive:
+        return False
+    norm = trimmed.replace("\\", "/")
+    first_seg = norm.split("/", 1)[0]
+    if ":" in first_seg:
+        return False
     while norm.startswith("./"):
         norm = norm[2:]
-    if not norm:
-        return False
     parts = [p for p in norm.split("/") if p]
-    if not parts or ".." in parts or ".git" in parts:
+    if not parts or ".." in parts or "." in parts or any(p.lower() == ".git" for p in parts):
         return False
     posix = PurePosixPath(norm)
     name = posix.name.lower()
@@ -62,6 +73,51 @@ def is_passive_mr_path(rel_path: str) -> bool:
         return True
     if norm.startswith(".ai/graphify/") and suffix == ".json":
         return True
+    return False
+
+
+def _validate_git_ref_name(ref: str, *, allow_protected: bool = False) -> str:
+    cleaned = str(ref or "").strip()
+    # Reject empty refs, flag injection (-), control/special ref characters, and traversal sequences.
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or any(ch in _FORBIDDEN_REF_CHARS for ch in cleaned)
+        or ".." in cleaned
+        or "@{" in cleaned
+        or "//" in cleaned
+        or cleaned.startswith("/")
+        or cleaned.endswith(("/", ".", ".lock"))
+    ):
+        raise ValueError(f"Unsafe git branch/ref name: {ref!r}")
+    if not allow_protected:
+        low = cleaned.lower()
+        short_name = low[len("refs/heads/") :] if low.startswith("refs/heads/") else low
+        if short_name in _PROTECTED_BRANCHES:
+            raise ValueError(f"Refusing protected branch name '{cleaned}' for staged MR branch.")
+    return cleaned
+
+
+def _has_symlink_under(path: Path, base: Path) -> bool:
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == base or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _is_registered_worktree(repo: Path, wt_resolved: Path) -> bool:
+    res = _git(repo, "worktree", "list", "--porcelain")
+    if res.returncode != 0:
+        return False
+    for line in res.stdout.splitlines():
+        if line.startswith("worktree "):
+            listed = Path(line[len("worktree ") :].strip()).resolve()
+            if listed == wt_resolved:
+                return True
     return False
 
 
@@ -88,10 +144,12 @@ def _slugify(value: str) -> str:
 def parse_gitlab_remote(remote_url: str) -> tuple[str, str]:
     """Return ``(web_base_url, project_path)`` or ``('', '')`` for missing/placeholder remotes."""
     raw = str(remote_url or "").strip()
-    if not raw or "gitlab.example.com" in raw.lower():
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")) or "gitlab.example.com" in raw.lower():
         return "", ""
     if raw.startswith("git@") and ":" in raw:
         host_part, path_part = raw[len("git@") :].split(":", 1)
+        if not host_part or any(ch in host_part for ch in ("@", "/", "\\", " ", "\t")):
+            return "", ""
         clean_path = path_part[:-4] if path_part.endswith(".git") else path_part
         proj = clean_path.strip("/")
         return (f"https://{host_part}", proj) if host_part and proj else ("", "")
@@ -111,8 +169,11 @@ def parse_gitlab_remote(remote_url: str) -> tuple[str, str]:
 
 def _build_compare_url(repo_dir: Path, base_branch: str, head_branch: str) -> str:
     remote = _git(repo_dir, "remote", "get-url", "origin")
-    web_base, proj_path = parse_gitlab_remote(remote.stdout.strip() if remote.returncode == 0 else "")
-    if not web_base or not proj_path:
+    raw_url = sanitize_git_url(remote.stdout.strip()) if remote.returncode == 0 else ""
+    if not raw_url or any(ch in raw_url for ch in ("\r", "\n", "\x00")):
+        return ""
+    web_base, proj_path = parse_gitlab_remote(raw_url)
+    if not web_base or not proj_path or not web_base.startswith(("http://", "https://")):
         return ""
     clean = f"{web_base}/{proj_path}"
     return f"{clean}/compare/{base_branch}...{head_branch}" if "github.com" in clean.lower() else f"{clean}/-/compare/{base_branch}...{head_branch}"
@@ -255,12 +316,13 @@ def _attempt_open_passive_mr(
 def load_tier_doc_from_rolling_branch(target_path: Path, branch_name: str) -> dict[str, Any] | None:
     """Read curated tier JSON from an existing rolling local branch so coalesced edits accumulate."""
     try:
+        safe_branch = _validate_git_ref_name(branch_name, allow_protected=False)
         repo_root, rel_path = resolve_git_repo_and_relpath(target_path)
-    except RuntimeError:
+    except (RuntimeError, ValueError):
         return None
-    if _git(repo_root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}").returncode != 0:
+    if _git(repo_root, "show-ref", "--verify", "--quiet", f"refs/heads/{safe_branch}").returncode != 0:
         return None
-    shown = _git(repo_root, "show", f"{branch_name}:{rel_path.as_posix()}")
+    shown = _git(repo_root, "show", f"{safe_branch}:{rel_path.as_posix()}")
     if shown.returncode != 0 or not shown.stdout.strip():
         return None
     try:
@@ -295,10 +357,13 @@ def stage_curated_mutation_mr(
 ) -> dict[str, Any]:
     """Stage a validated KG mutation on an isolated git worktree branch (never auto-merged)."""
     repo = Path(repo_dir).resolve()
-    target_rel = str(relative_target).replace("\\", "/").lstrip("./")
-    if not is_passive_mr_path(target_rel):
-        raise ValueError(f"PASSIVE_MR_PATH_BLOCKED: '{target_rel}' is not an eligible passive KG/docs path.")
+    if not is_passive_mr_path(relative_target):
+        raise ValueError(f"PASSIVE_MR_PATH_BLOCKED: '{relative_target}' is not an eligible passive KG/docs path.")
+    target_rel = str(relative_target).strip().replace("\\", "/")
+    while target_rel.startswith("./"):
+        target_rel = target_rel[2:]
 
+    safe_base = _validate_git_ref_name(base_branch, allow_protected=True)
     assert_external_kg_write_target(repo / target_rel, allow_engine_repo_write=allow_engine_repo_write)
     enforce_graph_boundary_gate(payload, target_tier=tier)
 
@@ -308,11 +373,19 @@ def stage_curated_mutation_mr(
     subject = subject[:72].strip().lower()
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-    branch = branch_name or (f"kg/{_slugify(tier)}/curated-updates" if coalesce_branch else f"kg/{_slugify(tier)}/{_slugify(subject)}-{ts}")
+    if branch_name is not None:
+        branch = _validate_git_ref_name(branch_name, allow_protected=False)
+    else:
+        branch = (
+            f"kg/{_slugify(tier)}/curated-updates"
+            if coalesce_branch
+            else f"kg/{_slugify(tier)}/{_slugify(subject)}-{ts}"
+        )
     eff_proposal_id = proposal_id or f"{_slugify(tier)}-{_slugify(branch.split('/')[-1])}"
     mrs_dir = resolve_staged_mrs_dir(staged_mrs_dir, home=home)
 
-    remote_url = _git(repo, "remote", "get-url", "origin").stdout.strip()
+    remote_proc = _git(repo, "remote", "get-url", "origin")
+    remote_url = sanitize_git_url(remote_proc.stdout.strip()) if remote_proc.returncode == 0 else ""
     if push and (not remote_url or "gitlab.example.com" in remote_url.lower()):
         raise ValueError("Refusing to push: origin remote is missing or points to placeholder gitlab.example.com")
 
@@ -320,12 +393,17 @@ def stage_curated_mutation_mr(
     wt_base.mkdir(parents=True, exist_ok=True)
     wt_dir = wt_base / f"wt-{_slugify(branch)}-{ts}"
 
-    base_check = _git(repo, "rev-parse", "--verify", base_branch)
-    start_ref = base_branch if base_check.returncode == 0 else "HEAD"
+    # Determine starting ref (prefer safe_base if it exists, otherwise HEAD).
+    base_check = _git(repo, "rev-parse", "--verify", safe_base)
+    start_ref = safe_base if base_check.returncode == 0 else "HEAD"
     if coalesce_branch and _git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
         start_ref = branch
 
-    add_args = ("worktree", "add", "--detach", str(wt_dir), start_ref) if coalesce_branch else ("worktree", "add", "-b", branch, str(wt_dir), start_ref)
+    add_args = (
+        ("worktree", "add", "--detach", "--", str(wt_dir), start_ref)
+        if coalesce_branch
+        else ("worktree", "add", "-b", branch, "--", str(wt_dir), start_ref)
+    )
     add_res = _git(repo, *add_args)
     if add_res.returncode != 0:
         raise RuntimeError(f"Failed to create isolated KG worktree: {add_res.stderr.strip()}")
@@ -343,7 +421,12 @@ def stage_curated_mutation_mr(
             chk = _git(wt_dir, "checkout", "-B", branch)
             if chk.returncode != 0:
                 raise RuntimeError(f"git checkout -B failed: {chk.stderr.strip()}")
-        write_json_atomic(wt_dir / target_rel, payload)
+        wt_resolved = wt_dir.resolve()
+        dest = wt_dir / target_rel
+        # Verify destination stays strictly inside wt_dir with zero symlink components.
+        if wt_dir.is_symlink() or _has_symlink_under(dest, wt_dir) or not dest.resolve().is_relative_to(wt_resolved):
+            raise ValueError(f"PASSIVE_MR_PATH_ESCAPE: '{target_rel}' escapes worktree '{wt_dir}'.")
+        write_json_atomic(dest, payload)
         if _git(wt_dir, "add", "--", target_rel).returncode != 0:
             raise RuntimeError("git add failed in isolated KG worktree.")
         cached_changed = [l.strip() for l in _git(wt_dir, "diff", "--cached", "--name-only").stdout.splitlines() if l.strip()]
@@ -356,15 +439,15 @@ def stage_curated_mutation_mr(
                 raise RuntimeError(f"git commit failed: {cmt.stderr.strip()}")
 
         commit_sha = _git(wt_dir, "rev-parse", "HEAD").stdout.strip()
-        branch_diff = _git(wt_dir, "diff", "--name-only", f"{base_branch}...HEAD")
+        branch_diff = _git(wt_dir, "diff", "--name-only", f"{safe_base}...HEAD")
         changed = [l.strip() for l in branch_diff.stdout.splitlines() if l.strip()] if branch_diff.returncode == 0 else cached_changed
-        compare_url = _build_compare_url(repo, base_branch, branch)
-        mr_summary = f"### Omnibus KG Update ({tier})\n\n- **Branch:** `{branch}` -> `{base_branch}` (`{commit_sha[:12]}`)\n- **File:** `{target_rel}`\n"
+        compare_url = _build_compare_url(repo, safe_base, branch)
+        mr_summary = f"### Omnibus KG Update ({tier})\n\n- **Branch:** `{branch}` -> `{safe_base}` (`{commit_sha[:12]}`)\n- **File:** `{target_rel}`\n"
 
         if open_mr:
             mr_outcome = _attempt_open_passive_mr(
                 wt_dir=wt_dir, proposal_id=eff_proposal_id, mrs_dir=mrs_dir, branch_name=branch,
-                base_branch=base_branch, remote_url=remote_url, commit_subject=subject,
+                base_branch=safe_base, remote_url=remote_url, commit_subject=subject,
                 mr_summary=mr_summary, changed_files=changed, coalesce_branch=coalesce_branch,
                 cooldown_seconds=cooldown_seconds, max_active_pipelines=max_active_pipelines,
                 max_open_passive_mrs=max_open_passive_mrs, gitlab_client=gitlab_client,
@@ -375,14 +458,14 @@ def stage_curated_mutation_mr(
             if push_res.returncode != 0:
                 raise RuntimeError(f"git push failed: {(push_res.stderr or push_res.stdout).strip()}")
     except Exception:
-        _git(repo, "worktree", "remove", "--force", str(wt_dir))
-        if wt_dir.exists():
+        _git(repo, "worktree", "remove", "--force", "--", str(wt_dir))
+        if wt_dir.exists() and not wt_dir.is_symlink():
             shutil.rmtree(wt_dir, ignore_errors=True)
         raise
 
     return {
         "status": "staged", "mr_status": mr_outcome["mr_status"], "proposal_id": eff_proposal_id,
-        "tier": tier, "branch": branch, "base_branch": base_branch, "commit_sha": commit_sha,
+        "tier": tier, "branch": branch, "base_branch": safe_base, "commit_sha": commit_sha,
         "worktree_path": str(wt_dir), "changed_files": changed, "compare_url": compare_url,
         "pushed": bool(mr_outcome["pushed"]), "mr_iid": mr_outcome.get("mr_iid"),
         "mr_url": mr_outcome.get("mr_url"), "auto_merge_enabled": False, "auto_merge": False,
@@ -460,10 +543,20 @@ def list_staged_mrs(repo_dir: Path | None = None, *, staged_mrs_dir: Path | None
 
 def clear_staged_preview(repo_dir: Path, worktree_path: Path) -> bool:
     """Cleanly remove a staged KG worktree preview directory."""
+    repo = Path(repo_dir).resolve()
     wt = Path(worktree_path)
-    res = _git(Path(repo_dir), "worktree", "remove", "--force", str(wt))
-    if wt.exists():
-        shutil.rmtree(wt, ignore_errors=True)
+    if wt.is_symlink():
+        raise ValueError(f"Refusing to remove symlink worktree path '{wt}'.")
+    wt_resolved = wt.resolve()
+    in_kg_worktrees = wt_resolved.parent.name == ".kg-worktrees" and wt_resolved.name.startswith("wt-")
+    is_isolated = bool(verify_git_worktree_isolation(wt_resolved, main_repo_dir=repo).get("ok"))
+    is_registered = _is_registered_worktree(repo, wt_resolved)
+    # Only remove verified linked/registered worktrees or .kg-worktrees preview directories, never arbitrary paths.
+    if wt_resolved == repo or not (is_isolated or is_registered or in_kg_worktrees):
+        raise ValueError(f"Refusing to remove unverified non-worktree directory '{wt_resolved}'.")
+    res = _git(repo, "worktree", "remove", "--force", "--", str(wt_resolved))
+    if wt_resolved.exists() and not wt_resolved.is_symlink():
+        shutil.rmtree(wt_resolved, ignore_errors=True)
     return res.returncode == 0
 
 

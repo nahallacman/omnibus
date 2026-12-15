@@ -246,6 +246,7 @@ class OmnibusAPIService:
         if clearance is not None:
             nodes = apply_visibility_filter(nodes, clearance)
             visible_ids = {str(n["id"]) for n in nodes if isinstance(n, dict) and n.get("id")}
+            # Retain only store edges whose endpoints are both visible to the caller's clearance.
             edges = [
                 e for e in edges
                 if str(e.get("source") or e.get("from") or "") in visible_ids
@@ -295,12 +296,31 @@ class OmnibusAPIService:
                 delegated_tokens=delegated_tokens,
             )
         else:
-            spatial = export_spatial_graph(self._store_graph_payload(), source_id="omnibus-kg")
+            spatial = export_spatial_graph(
+                self._store_graph_payload(clearance=clearance),
+                source_id="omnibus-kg",
+            )
             if clearance is not None:
                 spatial = filter_spatial_catalog_by_clearance(spatial, clearance)
         snapshot = self.store.get_cached_snapshot("telemetry:latest")
         if snapshot is not None:
-            spatial["telemetry"] = snapshot
+            if clearance is not None:
+                visible_ids = {
+                    str(n["id"])
+                    for n in spatial.get("nodes", [])
+                    if isinstance(n, dict) and n.get("id")
+                }
+                snapshot_copy = dict(snapshot)
+                # Strip per-node telemetry maps down to visible node IDs to prevent classified node leakage.
+                for map_key in ("node_metrics", "nodes", "metrics_by_node"):
+                    raw_map = snapshot_copy.get(map_key)
+                    if isinstance(raw_map, dict):
+                        snapshot_copy[map_key] = {
+                            k: v for k, v in raw_map.items() if str(k) in visible_ids
+                        }
+                spatial["telemetry"] = snapshot_copy
+            else:
+                spatial["telemetry"] = snapshot
         spatial["rts_currencies"] = self._compute_rts_currencies(
             list(spatial.get("nodes") or []),
             live_doc,
@@ -328,6 +348,7 @@ class OmnibusAPIService:
             if isinstance(scope_rec, dict) and isinstance(scope_rec.get("sources"), list):
                 allowed_sources = {str(s) for s in scope_rec["sources"] if str(s).strip()}
 
+        # Pass unfiltered sources so build_spatial_graph_catalog computes cross-source MLS high-water labels first.
         sources: dict[str, dict[str, Any]] = {}
         if allowed_sources is None or "omnibus-kg" in allowed_sources:
             sources["omnibus-kg"] = self._store_graph_payload()
@@ -379,10 +400,20 @@ class OmnibusAPIService:
             for ln in live_nodes:
                 if isinstance(ln, dict) and ln.get("id"):
                     by_id.setdefault(str(ln["id"]), ln)
+            live_edges = list(live_doc.get("edges") or [])
+            if clearance is not None:
+                visible_ids = set(by_id.keys())
+                # Retain only live edges whose endpoints are both visible to the caller's clearance.
+                live_edges = [
+                    e for e in live_edges
+                    if isinstance(e, dict)
+                    and str(e.get("source") or e.get("from") or "") in visible_ids
+                    and str(e.get("target") or e.get("to") or "") in visible_ids
+                ]
             payload = {
                 **payload,
                 "nodes": list(by_id.values()),
-                "edges": list(payload["edges"]) + list(live_doc.get("edges") or []),
+                "edges": list(payload["edges"]) + live_edges,
             }
         return answer_graph_question(question, payload, limit=limit)
 
@@ -488,11 +519,28 @@ class OmnibusAPIService:
         clearance = SecurityLabel(rank, frozenset(compartments or ()))
         return self.central.get_slice(clearance, tier=tier)
 
-    def central_upsert_node(self, node: dict[str, Any], *, tier: str = "personal") -> dict[str, Any]:
-        return self.central.upsert_node(node, tier=tier)
+    def central_upsert_node(
+        self,
+        node: dict[str, Any],
+        *,
+        tier: str = "personal",
+        clearance: SecurityLabel | None = None,
+    ) -> dict[str, Any]:
+        return self.central.upsert_node(node, tier=tier, clearance=clearance)
 
-    def central_add_edge(self, edge: dict[str, Any], *, tier: str = "personal") -> dict[str, Any]:
-        return self.central.add_edge(edge, tier=tier)
+    def central_add_edge(
+        self,
+        edge: dict[str, Any],
+        *,
+        tier: str = "personal",
+        clearance: SecurityLabel | None = None,
+    ) -> dict[str, Any]:
+        return self.central.add_edge(edge, tier=tier, clearance=clearance)
 
-    def central_delete_node(self, node_id: str) -> dict[str, Any]:
-        return {"deleted": self.central.delete_node(node_id), "node_id": node_id}
+    def central_delete_node(
+        self,
+        node_id: str,
+        *,
+        clearance: SecurityLabel | None = None,
+    ) -> dict[str, Any]:
+        return {"deleted": self.central.delete_node(node_id, clearance=clearance), "node_id": node_id}

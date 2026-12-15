@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,19 +19,80 @@ from omnibus_engine.kg.mr_stager import (
 )
 from omnibus_engine.kg.opscryer_view import build_opscryer_deep_link
 from omnibus_engine.kg.relations import traverse_graph_relations
-from omnibus_engine.kg.system1_nl import (
-    DEFAULT_MIN_CONFIDENCE,
-    PredicateScorer,
-    interpret_natural_language_query,
-)
-from omnibus_engine.platform.tier_storage import (
-    assert_external_kg_write_target,
-    resolve_tier_kg_file,
-)
+from omnibus_engine.kg.system1_nl import DEFAULT_MIN_CONFIDENCE, PredicateScorer, interpret_natural_language_query
+from omnibus_engine.platform.tier_storage import assert_external_kg_write_target, resolve_tier_kg_file
 from omnibus_engine.security.boundary_linter import enforce_graph_boundary_gate, lint_graph_payload
+from omnibus_engine.security.mls_lattice import ClassificationPolicyRegistry, SecurityLabel, apply_visibility_filter
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 
 VALID_TIERS: tuple[str, ...] = ("company", "group", "personal")
+_POLICY_REGISTRY = ClassificationPolicyRegistry()
+_MLS_CARRIER_KEYS: tuple[str, ...] = ("security_label", "mls_label", "mls", "classification")
+
+
+def _extract_node_security_label(node: dict[str, Any]) -> SecurityLabel:
+    label = SecurityLabel(0)
+    for key in _MLS_CARRIER_KEYS:
+        if key not in node or node.get(key) is None:
+            continue
+        try:
+            label = label.join(_POLICY_REGISTRY.resolve_label(node.get(key)))
+        except (ValueError, TypeError):
+            # Fail closed on malformed MLS carriers so invalid labels are never treated as public.
+            return SecurityLabel(100, label.compartments)
+    return label
+
+
+def _merge_node_preserving_mls(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
+    if not existing:
+        return dict(incoming)
+    prev_lbl = _extract_node_security_label(existing)
+    next_lbl = _extract_node_security_label(incoming)
+    joined = prev_lbl.join(next_lbl)
+    merged = dict(existing)
+    merged.update(incoming)
+    # Enforce monotonic Bell-LaPadula high-water join across cross-tier node merges.
+    if joined.rank > 0 or joined.compartments or "security_label" in existing or "security_label" in incoming:
+        merged["security_label"] = joined.to_dict()
+        for key in ("classification", "mls_label"):
+            if key in merged:
+                try:
+                    if not _POLICY_REGISTRY.resolve_label(merged[key]).dominates(joined):
+                        del merged[key]
+                except (ValueError, TypeError):
+                    del merged[key]
+        if "mls" in merged:
+            merged["mls"] = {
+                "classification_rank": joined.rank,
+                "compartments": sorted(joined.compartments),
+                "visibility": "OPAQUE" if joined.rank >= 30 else "STUB",
+            }
+    return merged
+
+
+def _filter_by_clearance(
+    merged_nodes: dict[str, dict[str, Any]],
+    all_edges: list[dict[str, Any]],
+    all_obs: list[dict[str, Any]],
+    clearance: SecurityLabel | None,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    if clearance is None:
+        return merged_nodes, all_edges, all_obs
+    visible_nodes = apply_visibility_filter(merged_nodes.values(), clearance, registry=_POLICY_REGISTRY)
+    visible_map = {str(n["id"]): n for n in visible_nodes}
+    hidden_ids = set(merged_nodes.keys()) - set(visible_map.keys())
+    visible_edges = [
+        e
+        for e in apply_visibility_filter(all_edges, clearance, registry=_POLICY_REGISTRY)
+        if str(e.get("source") or e.get("from") or "") in visible_map
+        and str(e.get("target") or e.get("to") or "") in visible_map
+    ]
+    visible_obs = [
+        o
+        for o in apply_visibility_filter(all_obs, clearance, registry=_POLICY_REGISTRY)
+        if str(o.get("subject_id") or "") not in hidden_ids
+    ]
+    return visible_map, visible_edges, visible_obs
 
 
 def _empty_tier_doc(tier: str) -> dict[str, Any]:
@@ -301,11 +361,7 @@ def record_jev_observation(
     observations.append(entry)
     doc["observations"] = observations
     receipt = _save_tier_graph(
-        norm,
-        doc,
-        explicit_path=explicit_path,
-        home=home,
-        allow_engine_repo_write=allow_engine_repo_write,
+        norm, doc, explicit_path=explicit_path, home=home, allow_engine_repo_write=allow_engine_repo_write
     )
     return {"observation_id": entry["id"], **receipt}
 
@@ -332,7 +388,7 @@ def _load_merged_tiers_with_meta(
     if central_cfg is not None:
         cview = load_central_graph_view(central_cfg, include_live=True)
         for nid, node in cview["nodes"].items():
-            merged_nodes[str(nid)] = dict(node)
+            merged_nodes[str(nid)] = _merge_node_preserving_mls(merged_nodes.get(str(nid)), dict(node))
         all_edges.extend(cview["edges"])
         meta["shared_source"] = cview["shared_source"]
         meta["stream_only_included"] = bool(cview["stream_only_included"])
@@ -342,13 +398,16 @@ def _load_merged_tiers_with_meta(
         doc = load_tier_graph(tier, explicit_path=paths_map.get(tier), home=home)
         for node in doc.get("nodes", []):
             if isinstance(node, dict) and node.get("id"):
-                existing = dict(merged_nodes.get(str(node["id"]), {}))
-                existing.update(node)
-                merged_nodes[str(node["id"])] = existing
+                nid = str(node["id"])
+                merged_nodes[nid] = _merge_node_preserving_mls(merged_nodes.get(nid), node)
         all_edges.extend(e for e in doc.get("edges", []) if isinstance(e, dict))
         all_observations.extend(o for o in doc.get("observations", []) if isinstance(o, dict))
     if include_preview:
+        prev_snapshot = {nid: dict(n) for nid, n in merged_nodes.items()}
         apply_staged_preview_overlay(merged_nodes, all_edges, home=home)
+        for nid, old_node in prev_snapshot.items():
+            if nid in merged_nodes:
+                merged_nodes[nid] = _merge_node_preserving_mls(old_node, merged_nodes[nid])
     if graphify_workspace is not None:
         gdata = load_graphify_observations_and_playbooks(graphify_workspace)
         all_observations.extend(gdata["observations"])
@@ -383,9 +442,13 @@ def ask_unified_knowledge(
     opscryer_base_url: str | None = None,
     overrides_summary: dict[str, Any] | None = None,
     predicate_scorer: PredicateScorer | None = None,
+    clearance: SecurityLabel | None = None,
 ) -> dict[str, Any]:
     """Answer a natural-language question deterministically across company -> group -> personal."""
     merged_nodes, all_edges, all_observations = _load_merged_tiers(tiers=tiers, tier_paths=tier_paths, home=home)
+    merged_nodes, all_edges, all_observations = _filter_by_clearance(
+        merged_nodes, all_edges, all_observations, clearance
+    )
     graph = {
         "nodes": list(merged_nodes.values()),
         "edges": all_edges,
@@ -414,10 +477,14 @@ def query_unified_knowledge(
     home: Path | None = None,
     limit: int = 25,
     opscryer_base_url: str | None = None,
+    clearance: SecurityLabel | None = None,
 ) -> dict[str, Any]:
     """Query merged nodes, edges, and observations with System-1 NL ranking and exact-match priority."""
     merged_nodes, all_edges, all_observations, meta = _load_merged_tiers_with_meta(
         tiers=tiers, tier_paths=tier_paths, home=home
+    )
+    merged_nodes, all_edges, all_observations = _filter_by_clearance(
+        merged_nodes, all_edges, all_observations, clearance
     )
     clean_q = str(query or "").strip()
 
@@ -431,11 +498,7 @@ def query_unified_knowledge(
         for item in ordered[:limit]:
             enriched = dict(item)
             enriched["opscryer_url"] = build_opscryer_deep_link(
-                str(item["id"]),
-                base_url=opscryer_base_url,
-                view="local_links",
-                depth=2,
-                home=home,
+                str(item["id"]), base_url=opscryer_base_url, view="local_links", depth=2, home=home
             )
             top_nodes.append(enriched)
         return {
@@ -494,9 +557,11 @@ def traverse_relations(
     tier_paths: dict[str, Path] | None = None,
     home: Path | None = None,
     opscryer_base_url: str | None = None,
+    clearance: SecurityLabel | None = None,
 ) -> dict[str, Any]:
     """Traverse N-hop Knowledge Graph relations around a node and emit OpsCryer deep links."""
     merged_nodes, all_edges, all_obs = _load_merged_tiers(tiers=tiers, tier_paths=tier_paths, home=home)
+    merged_nodes, all_edges, all_obs = _filter_by_clearance(merged_nodes, all_edges, all_obs, clearance)
     return traverse_graph_relations(
         node_or_query, merged_nodes, all_edges, all_obs,
         depth=depth, direction=direction, relation=relation, limit=limit,
@@ -579,11 +644,7 @@ def merge_obsidian_harvest(
     doc["nodes"] = kept_nodes
     doc["edges"] = kept_edges
     saved = _save_tier_graph(
-        "personal",
-        doc,
-        explicit_path=explicit_path,
-        home=home,
-        allow_engine_repo_write=allow_engine_repo_write,
+        "personal", doc, explicit_path=explicit_path, home=home, allow_engine_repo_write=allow_engine_repo_write
     )
     return {
         **saved,

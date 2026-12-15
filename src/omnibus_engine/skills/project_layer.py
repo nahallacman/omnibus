@@ -210,6 +210,7 @@ class OverrideConsentRegistry:
         skill_id: str,
         *,
         override_sha256: str | None = None,
+        require_pin: bool = False,
     ) -> bool:
         record = self._grants.get(f"{project_id}:{skill_id}")
         if not isinstance(record, dict):
@@ -221,6 +222,9 @@ class OverrideConsentRegistry:
             if not actual:
                 return False
             return hmac.compare_digest(pinned, actual)
+        # Unpinned grants cannot authorize hash-checked project_local overrides or require_pin=True checks.
+        if override_sha256 is not None or require_pin:
+            return False
         return True
 
 
