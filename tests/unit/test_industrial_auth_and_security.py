@@ -304,6 +304,8 @@ class IndustrialAuthAndSecurityTest(unittest.TestCase):
         )
 
         clean_env = {k: "" for k in _AUTH_ENV_KEYS}
+        # Disable auto-detected in-cluster K8s ServiceAccount TokenReview when running inside a K8s CI runner pod.
+        clean_env["OMNIBUS_LIVE_API_AUTH_MODES"] = "none"
         with mock.patch.dict(os.environ, clean_env), tempfile.TemporaryDirectory() as tmp:
             store = SQLiteStore(Path(tmp) / "sec.db")
             try:
