@@ -33,6 +33,37 @@ _WRITE_TOOLS = frozenset({
     "multiedit",
 })
 _EXEC_TOOLS = frozenset({"run_command", "bash", "shell", "terminal"})
+_ANTIGRAVITY_LIFECYCLE_KEYS = frozenset({
+    "toolCall",
+    "workspacePaths",
+    "hookEventName",
+    "invocationNum",
+    "terminationReason",
+    "continuationActive",
+    "artifactDirectoryPath",
+    "transcriptPath",
+    "lastUserInput",
+    "conversationId",
+})
+
+if __package__:
+    from .delegation_guard import (
+        evaluate_delegation_post_tool_use,
+        evaluate_delegation_pre_tool_use,
+        evaluate_pre_invocation,
+        evaluate_stop,
+    )
+else:
+    # Direct `python -S .../mcp/hooks.py` execution skips site-packages and omnibus_engine.__init__.
+    _mcp_dir = str(Path(__file__).resolve().parent)
+    if _mcp_dir not in sys.path:
+        sys.path.insert(0, _mcp_dir)
+    from delegation_guard import (  # type: ignore[import-not-found,no-redef]
+        evaluate_delegation_post_tool_use,
+        evaluate_delegation_pre_tool_use,
+        evaluate_pre_invocation,
+        evaluate_stop,
+    )
 
 
 def _append_metric_stdlib(event_type: str, data_dir: Path | str | None, **fields: Any) -> None:
@@ -109,7 +140,7 @@ def detect_host_format(payload: dict[str, Any], requested: str = "auto") -> str:
     req = str(requested or "auto").strip().lower()
     if req in {"antigravity", "claude-code", "cursor", "generic"}:
         return req
-    if "toolCall" in payload or "workspacePaths" in payload or "hookEventName" in payload:
+    if any(k in payload for k in _ANTIGRAVITY_LIFECYCLE_KEYS):
         return "antigravity"
     if "tool_name" in payload or "tool_input" in payload or "hook_event_name" in payload:
         return "claude-code"
@@ -234,6 +265,15 @@ def evaluate_pre_tool_use(
     fmt = detect_host_format(payload, host_format)
     tool_name, args = _extract_tool_and_args(payload)
     verdict = evaluate_policy_decision(tool_name, args)
+    if verdict["decision"] == "allow":
+        del_verdict = evaluate_delegation_pre_tool_use(payload, tool_name, args, data_dir=data_dir)
+        if del_verdict.get("decision") == "deny":
+            verdict = {
+                "decision": "deny",
+                "rule": str(del_verdict.get("rule") or "DELEGATION_GUARD"),
+                "reason": str(del_verdict.get("reason") or ""),
+                "bytes_avoided": 0,
+            }
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
     try:
@@ -347,9 +387,10 @@ def evaluate_post_tool_use(
     data_dir: Path | str | None = None,
     host_format: str = "auto",
 ) -> dict[str, Any]:
-    """Record PostToolUse diagnostics for Omnibus tools without mutating tool output."""
+    """Record PostToolUse diagnostics and delegation counters without mutating tool output."""
     fmt = detect_host_format(payload, host_format)
-    tool_name, _ = _extract_tool_and_args(payload)
+    tool_name, args = _extract_tool_and_args(payload)
+    evaluate_delegation_post_tool_use(payload, tool_name, args, data_dir=data_dir)
     err = str(payload.get("error") or "").strip()
     if tool_name.startswith("omnibus") or err:
         try:
@@ -367,7 +408,10 @@ def evaluate_post_tool_use(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="omnibus-hook", description="Omnibus multi-host lifecycle hook runner.")
-    parser.add_argument("event", choices=("session-start", "pre-tool-use", "post-tool-use"))
+    parser.add_argument(
+        "event",
+        choices=("session-start", "pre-invocation", "pre-tool-use", "post-tool-use", "stop"),
+    )
     parser.add_argument("--data-dir", default=None, help="Persistent metrics directory.")
     parser.add_argument(
         "--format",
@@ -387,8 +431,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.event == "session-start":
         out = evaluate_session_start(payload, data_dir=args.data_dir, host_format=args.format)
+    elif args.event == "pre-invocation":
+        out = evaluate_pre_invocation(payload, data_dir=args.data_dir, host_format=args.format)
     elif args.event == "pre-tool-use":
         out = evaluate_pre_tool_use(payload, data_dir=args.data_dir, host_format=args.format)
+    elif args.event == "stop":
+        out = evaluate_stop(payload, data_dir=args.data_dir, host_format=args.format)
     else:
         out = evaluate_post_tool_use(payload, data_dir=args.data_dir, host_format=args.format)
 

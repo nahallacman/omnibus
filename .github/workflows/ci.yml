@@ -34,7 +34,7 @@ jobs:
           omnibus sources types
           omnibus integrate antigravity --print-only
           python scripts/demo_quickstart.py
-          python -m unittest tests/unit/test_extensible_sources_and_optional_meshworks.py tests/unit/test_mcp_hooks_adapters_and_metrics.py tests/unit/test_obsidian_vault_harvester.py tests/unit/test_vault_browser_and_app_ui.py tests/unit/test_system1_nl_interpreter.py tests/unit/test_kg_queue_mr_staging_and_graphify.py tests/unit/test_migrate_brain_to_omnibus.py -v
+          python -m unittest tests/unit/test_extensible_sources_and_optional_meshworks.py tests/unit/test_mcp_hooks_adapters_and_metrics.py tests/unit/test_delegation_guard_hooks.py tests/unit/test_obsidian_vault_harvester.py tests/unit/test_vault_browser_and_app_ui.py tests/unit/test_system1_nl_interpreter.py tests/unit/test_kg_queue_mr_staging_and_graphify.py tests/unit/test_migrate_brain_to_omnibus.py -v
 
   verify:
     name: Full Ecosystem Parity with Recommended Meshworks (py${{ matrix.python-version }})
