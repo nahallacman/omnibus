@@ -66,18 +66,35 @@ else:
     )
 
 
+def _safe_path(raw: Any) -> Path | None:
+    """Convert str/Path to Path while rejecting NUL bytes and unexpanded ${...} tokens."""
+    if not isinstance(raw, (str, Path)):
+        return None
+    text = str(raw).strip()
+    # Reject empty strings, embedded NUL bytes, and unexpanded template variables before OS calls.
+    if not text or "\x00" in text or (text.startswith("${") and text.endswith("}")):
+        return None
+    try:
+        return Path(text)
+    except ValueError:
+        return None
+
+
 def _append_metric_stdlib(event_type: str, data_dir: Path | str | None, **fields: Any) -> None:
     """Append one telemetry event using pure stdlib (avoids importing omnibus_engine.__init__)."""
-    raw_dir = str(data_dir).strip() if data_dir is not None else ""
+    base = _safe_path(data_dir)
     # Prefer unified OMNIBUS_DATA_DIR / OMNIBUS_HOME / ~/.omnibus so CLI, IDE, and MCP share one ledger.
-    if raw_dir and not (raw_dir.startswith("${") and raw_dir.endswith("}")):
-        target = Path(raw_dir) / _METRICS_FILENAME
-    elif os.environ.get("OMNIBUS_DATA_DIR", "").strip():
-        target = Path(os.environ["OMNIBUS_DATA_DIR"].strip()) / _METRICS_FILENAME
-    elif os.environ.get("OMNIBUS_HOME", "").strip():
-        target = Path(os.environ["OMNIBUS_HOME"].strip()) / "data" / _METRICS_FILENAME
+    if base is not None:
+        target = base / _METRICS_FILENAME
     else:
-        target = Path.home() / ".omnibus" / "data" / _METRICS_FILENAME
+        env_data = _safe_path(os.environ.get("OMNIBUS_DATA_DIR", ""))
+        env_home = _safe_path(os.environ.get("OMNIBUS_HOME", ""))
+        if env_data is not None:
+            target = env_data / _METRICS_FILENAME
+        elif env_home is not None:
+            target = env_home / "data" / _METRICS_FILENAME
+        else:
+            target = Path.home() / ".omnibus" / "data" / _METRICS_FILENAME
     entry: dict[str, Any] = {
         "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "event": event_type,
@@ -98,7 +115,7 @@ def _is_fixture_path(norm_path: str) -> bool:
 
 
 def _is_raw_kg_path(path_str: str) -> bool:
-    if not path_str.strip():
+    if not path_str.strip() or "\x00" in path_str:
         return False
     norm = _norm_posix(path_str)
     if _is_fixture_path(norm):
@@ -112,15 +129,20 @@ def _is_raw_kg_path(path_str: str) -> bool:
 
 def _is_inside_code_repo(path_str: str) -> bool:
     """Fast stdlib check for whether a target KG file sits inside a code/tool repository."""
+    if not path_str or "\x00" in path_str:
+        return False
     try:
         target = Path(path_str).resolve()
-    except OSError:
-        target = Path(path_str)
+    except (OSError, ValueError):
+        return False
     cur = target.parent
     for _ in range(12):
-        # Code repos contain pyproject.toml or package.json alongside .git/src.
-        if (cur / "pyproject.toml").is_file() or (cur / "package.json").is_file():
-            return True
+        try:
+            # Code repos contain pyproject.toml or package.json alongside .git/src.
+            if (cur / "pyproject.toml").is_file() or (cur / "package.json").is_file():
+                return True
+        except (OSError, ValueError):
+            return False
         if cur.parent == cur:
             break
         cur = cur.parent
@@ -130,7 +152,8 @@ def _is_inside_code_repo(path_str: str) -> bool:
 def _extract_target_path(args: dict[str, Any]) -> str:
     for key in ("Path", "path", "TargetFile", "file_path", "filePath", "AbsolutePath"):
         val = args.get(key)
-        if isinstance(val, str) and val.strip():
+        # Skip non-strings, blank paths, and NUL-byte payloads so downstream OS probes stay crash-safe.
+        if isinstance(val, str) and val.strip() and "\x00" not in val:
             return val.strip()
     return ""
 
@@ -140,10 +163,11 @@ def detect_host_format(payload: dict[str, Any], requested: str = "auto") -> str:
     req = str(requested or "auto").strip().lower()
     if req in {"antigravity", "claude-code", "cursor", "generic"}:
         return req
+    # Detect Claude Code hooks first via unique snake_case keys so shared fields never misclassify.
+    if any(k in payload for k in ("tool_name", "tool_input", "hook_event_name", "stop_hook_active")):
+        return "claude-code"
     if any(k in payload for k in _ANTIGRAVITY_LIFECYCLE_KEYS):
         return "antigravity"
-    if "tool_name" in payload or "tool_input" in payload or "hook_event_name" in payload:
-        return "claude-code"
     return "generic"
 
 
@@ -163,28 +187,39 @@ def _extract_tool_and_args(payload: dict[str, Any]) -> tuple[str, dict[str, Any]
 def _fast_scan_skill_tiers(workspace: Path | None) -> dict[str, Any]:
     """Sub-10ms pure-stdlib scan of skill tiers, local overrides, and non_overridable locks."""
     tier_dirs: dict[str, Path] = {}
-    env_tiers = os.environ.get("OMNIBUS_TIERS_DIR", "").strip()
-    home_env = os.environ.get("OMNIBUS_HOME", "").strip()
-    base_tiers = Path(env_tiers) if env_tiers else (Path(home_env) / "tiers" if home_env else Path.home() / ".omnibus" / "tiers")
+    env_tiers = _safe_path(os.environ.get("OMNIBUS_TIERS_DIR", ""))
+    home_env = _safe_path(os.environ.get("OMNIBUS_HOME", ""))
+    base_tiers = env_tiers if env_tiers is not None else (home_env / "tiers" if home_env is not None else Path.home() / ".omnibus" / "tiers")
     for tier in ("company", "group", "personal"):
         cand = base_tiers / f"{tier}-skills"
-        if cand.is_dir():
-            tier_dirs[tier] = cand
-    if workspace is not None:
-        if (workspace / ".ai" / "skills").is_dir():
-            tier_dirs["project"] = workspace / ".ai" / "skills"
-        if (workspace / ".ai" / "local" / "skills").is_dir():
-            tier_dirs["project_local"] = workspace / ".ai" / "local" / "skills"
+        try:
+            if cand.is_dir():
+                tier_dirs[tier] = cand
+        except (OSError, ValueError):
+            continue
+    ws = _safe_path(workspace)
+    if ws is not None:
+        try:
+            if (ws / ".ai" / "skills").is_dir():
+                tier_dirs["project"] = ws / ".ai" / "skills"
+            if (ws / ".ai" / "local" / "skills").is_dir():
+                tier_dirs["project_local"] = ws / ".ai" / "local" / "skills"
+        except (OSError, ValueError):
+            pass
 
     seen: dict[str, list[tuple[str, bool]]] = {}
     for tier in _TIERS:
         tdir = tier_dirs.get(tier)
         if tdir is None:
             continue
-        for skill_md in sorted(tdir.rglob("SKILL.md")):
+        try:
+            skill_files = sorted(tdir.rglob("SKILL.md"))
+        except (OSError, ValueError):
+            continue
+        for skill_md in skill_files:
             try:
                 head = skill_md.read_text(encoding="utf-8", errors="replace")[:1024]
-            except OSError:
+            except (OSError, ValueError):
                 continue
             m_id = _FM_ID_RE.search(head)
             sid = m_id.group(1).strip() if m_id else skill_md.parent.name
@@ -228,7 +263,7 @@ def evaluate_policy_decision(tool_name: str, args: dict[str, Any]) -> dict[str, 
             try:
                 if Path(target).is_file():
                     bytes_avoided = int(Path(target).stat().st_size)
-            except OSError:
+            except (OSError, ValueError):
                 bytes_avoided = 0
     elif tool_name in _WRITE_TOOLS:
         target = _extract_target_path(args)
@@ -287,7 +322,7 @@ def evaluate_pre_tool_use(
             latency_ms=elapsed_ms,
             bytes_avoided=verdict["bytes_avoided"],
         )
-    except OSError:
+    except (OSError, ValueError):
         pass
 
     if fmt == "claude-code":
@@ -326,9 +361,13 @@ def evaluate_session_start(
     """Evaluate a SessionStart event and emit host-appropriate active override context."""
     started = time.perf_counter()
     fmt = detect_host_format(payload, host_format)
-    ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
-    cwd_raw = str(payload.get("cwd") or (ws_paths[0] if ws_paths else "") or "").strip()
-    workspace = Path(cwd_raw) if cwd_raw else None
+    workspace = _safe_path(payload.get("cwd"))
+    if workspace is None and isinstance(payload.get("workspacePaths"), list):
+        for item in payload["workspacePaths"]:
+            cand = _safe_path(item)
+            if cand is not None:
+                workspace = cand
+                break
 
     scan = _fast_scan_skill_tiers(workspace)
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -344,7 +383,7 @@ def evaluate_session_start(
             overrides_count=len(scan["overrides"]),
             locks_count=len(scan["locks"]),
         )
-    except OSError:
+    except (OSError, ValueError):
         pass
 
     parts = [
@@ -401,7 +440,7 @@ def evaluate_post_tool_use(
                 tool=tool_name,
                 has_error=bool(err),
             )
-        except OSError:
+        except (OSError, ValueError):
             pass
     return {}
 
