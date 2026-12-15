@@ -15,7 +15,8 @@ import unittest
 from unittest import mock
 
 import jwt
-from fastapi.testclient import TestClient  # type: ignore[import-not-found]
+
+from tests._asgi_client import ASGIClient
 
 from omnibus_engine.api.app import create_app
 from omnibus_engine.api.auth import JWKSKeySet, OIDCTokenVerifier
@@ -335,7 +336,7 @@ class IndustrialAuthAndSecurityTest(unittest.TestCase):
                 )
 
                 app = create_app(svc, bound_host="127.0.0.1", oidc_verifier=verifier, authz_policy=policy)
-                client = TestClient(app, base_url="http://127.0.0.1:8091")
+                client = ASGIClient(app, base_url="http://127.0.0.1:8091")
 
                 # Health probes remain reachable without auth; OpenAPI & API routes MUST return 401.
                 self.assertEqual(client.get("/healthz").status_code, 200)

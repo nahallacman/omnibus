@@ -49,8 +49,9 @@ _KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 def _bootstrap_import_paths() -> str:
     """Resolve ``src/`` and ``meshworks`` (site-packages first, sibling fallback for local dev)."""
-    if str(SRC_DIR) not in sys.path:
-        sys.path.insert(0, str(SRC_DIR))
+    for _p in (str(REPO_ROOT), str(SRC_DIR)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
 
     mw_path = ""
     try:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -44,6 +45,8 @@ from omnibus_engine.skills.predump import compile_predumped_skills_bundle
 from omnibus_engine.skills.project_layer import OverrideConsentRegistry
 from omnibus_engine.skills.sync import apply_sync, detect_drift, discover_skills, resolve_precedence
 from omnibus_engine.workflows.bootstrap import bootstrap_workstation
+
+_HAS_MESHWORKS = importlib.util.find_spec("meshworks") is not None
 
 
 class _FakeHTTPResponse:
@@ -104,15 +107,16 @@ class Wave3PartBSecurityAuditTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     apply_sync({"company": src}, dest)
 
-            # Predump validates skill_id and rejects symlink targets.
-            out_dir = root / "predump_out"
-            with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda p: p.name == "good-skill.md"):
-                with self.assertRaises(ValueError):
-                    compile_predumped_skills_bundle(tier_dirs={"company": src}, output_dir=out_dir)
+            # Predump validates skill_id and rejects symlink targets (requires optional meshworks).
+            if _HAS_MESHWORKS:
+                out_dir = root / "predump_out"
+                with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda p: p.name == "good-skill.md"):
+                    with self.assertRaises(ValueError):
+                        compile_predumped_skills_bundle(tier_dirs={"company": src}, output_dir=out_dir)
 
-            bundle = compile_predumped_skills_bundle(tier_dirs={"company": src}, output_dir=out_dir)
-            self.assertEqual(bundle["skill_count"], 1)
-            self.assertTrue((out_dir / "skills" / "good-skill.md").is_file())
+                bundle = compile_predumped_skills_bundle(tier_dirs={"company": src}, output_dir=out_dir)
+                self.assertEqual(bundle["skill_count"], 1)
+                self.assertTrue((out_dir / "skills" / "good-skill.md").is_file())
 
     # -- OMN-B-02: Consent pin enforcement, tier validation, project_local lock isolation --
     def test_omn_b_02_consent_pinning_and_project_local_lock_isolation(self) -> None:
@@ -153,19 +157,20 @@ class Wave3PartBSecurityAuditTests(unittest.TestCase):
             self.assertEqual(res_pinned["resolved"]["s1"]["tier"], "project_local")
             self.assertFalse(res_pinned["resolved"]["s1"]["non_overridable"])
 
-            # predump drops project_local when consent_registry is None.
-            co_dir = root / "co"
-            pl_dir = root / "pl"
-            (co_dir / "s1").mkdir(parents=True)
-            (pl_dir / "s1").mkdir(parents=True)
-            (co_dir / "s1" / "SKILL.md").write_text("---\nid: s1\n---\n# Company\n", encoding="utf-8", newline="\n")
-            (pl_dir / "s1" / "SKILL.md").write_text("---\nid: s1\n---\n# Local\n", encoding="utf-8", newline="\n")
-            out_dir = root / "bundle"
-            compile_predumped_skills_bundle(
-                tier_dirs={"company": co_dir, "project_local": pl_dir},
-                output_dir=out_dir,
-            )
-            self.assertIn("Company", (out_dir / "skills" / "s1.md").read_text(encoding="utf-8"))
+            # predump drops project_local when consent_registry is None (requires optional meshworks).
+            if _HAS_MESHWORKS:
+                co_dir = root / "co"
+                pl_dir = root / "pl"
+                (co_dir / "s1").mkdir(parents=True)
+                (pl_dir / "s1").mkdir(parents=True)
+                (co_dir / "s1" / "SKILL.md").write_text("---\nid: s1\n---\n# Company\n", encoding="utf-8", newline="\n")
+                (pl_dir / "s1" / "SKILL.md").write_text("---\nid: s1\n---\n# Local\n", encoding="utf-8", newline="\n")
+                out_dir = root / "bundle"
+                compile_predumped_skills_bundle(
+                    tier_dirs={"company": co_dir, "project_local": pl_dir},
+                    output_dir=out_dir,
+                )
+                self.assertIn("Company", (out_dir / "skills" / "s1.md").read_text(encoding="utf-8"))
 
     # -- OMN-B-03: Multi-carrier MLS resolution, cross-tier join, clearance & Backstage DLP --
     def test_omn_b_03_mls_resolution_cross_tier_join_and_backstage_gates(self) -> None:

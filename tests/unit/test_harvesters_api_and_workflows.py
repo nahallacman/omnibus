@@ -218,18 +218,18 @@ class HarvestersApiAndWorkflowsTest(unittest.TestCase):
                 store.close()
 
     def test_fastapi_app_routes_and_guards(self) -> None:
-        if importlib.util.find_spec("fastapi") is None or importlib.util.find_spec("httpx") is None:
-            self.skipTest("fastapi/httpx optional [server]+[dev] extras not installed")
+        if importlib.util.find_spec("fastapi") is None:
+            self.skipTest("fastapi optional [server] extra not installed")
 
-        from fastapi.testclient import TestClient  # type: ignore[import-not-found]
         from omnibus_engine.api.app import create_app
+        from tests._asgi_client import ASGIClient
 
         with tempfile.TemporaryDirectory() as tmp:
             store = SQLiteStore(Path(tmp) / "api.db")
             try:
                 svc = OmnibusAPIService(store, replica_id="test-pod")
                 app = create_app(svc, bound_host="127.0.0.1", static_tokens={"tok-valid"})
-                client = TestClient(app, base_url="http://127.0.0.1:8091")
+                client = ASGIClient(app, base_url="http://127.0.0.1:8091")
 
                 self.assertEqual(client.get("/healthz").status_code, 200)
                 self.assertEqual(client.get("/readyz").status_code, 200)
