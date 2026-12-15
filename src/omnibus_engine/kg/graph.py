@@ -9,7 +9,9 @@ import json
 from pathlib import Path
 import re
 from typing import Any, Iterable
+from urllib.parse import urlparse
 
+from omnibus_engine.security.mls_lattice import ClassificationPolicyRegistry, SecurityLabel
 from omnibus_engine.store.factory import write_json_atomic
 
 try:
@@ -114,6 +116,30 @@ _KIND_TO_DOMAIN: dict[str, str] = {
     "cluster": "hardware_topology",
 }
 _SAFE_URL_SLUG_RE = re.compile(r"[^a-z0-9\-_.]")
+_POLICY_REGISTRY = ClassificationPolicyRegistry()
+_MLS_CARRIER_KEYS: tuple[str, ...] = ("security_label", "mls_label", "mls", "classification")
+
+
+def _validate_http_url(url: Any) -> str | None:
+    """Return a validated HTTP/HTTPS URL without control chars or embedded userinfo, else None."""
+    raw_str = str(url or "")
+    # Reject control bytes BEFORE strip() so trailing CRLF/NUL cannot slip through.
+    if not raw_str.strip() or any(ch in raw_str for ch in ("\r", "\n", "\x00")):
+        return None
+    cleaned = raw_str.strip()
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return None
+    # Restrict spatial links to http/https with an explicit hostname and zero userinfo credentials.
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not (parsed.hostname or "").strip()
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return None
+    return cleaned
 
 
 def compute_graph_revision(nodes: Iterable[dict[str, Any]], edges: Iterable[dict[str, Any]]) -> str:
@@ -167,41 +193,36 @@ def _resolve_spatial_domain(raw: dict[str, Any], kind: str) -> str:
 
 
 def _extract_spatial_mls(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    raw_sec = raw.get("security_label")
-    raw_mls = raw.get("mls")
-    rank = 0
-    comps: set[str] = set()
+    label = SecurityLabel(0)
     visibility = ""
-    has_explicit = False
-    for carrier in (raw_sec, raw_mls):
+    has_mls_dict = False
+    for key in _MLS_CARRIER_KEYS:
+        if key not in raw or raw.get(key) is None:
+            continue
+        carrier = raw.get(key)
+        if key == "mls" and isinstance(carrier, dict):
+            has_mls_dict = True
+        try:
+            resolved = _POLICY_REGISTRY.resolve_label(carrier)
+            label = label.join(resolved)
+        except (ValueError, TypeError):
+            # Fail closed to maximum rank (100) on malformed labels, negative/bool ranks, or string compartments.
+            label = SecurityLabel(100, label.compartments)
         if isinstance(carrier, dict):
-            has_explicit = True
-            r_val = carrier.get("rank")
-            if r_val is None:
-                r_val = carrier.get("classification_rank", 0)
-            if not isinstance(r_val, bool):
-                try:
-                    rank = max(rank, int(r_val))
-                except (TypeError, ValueError):
-                    rank = 100
-            for c in carrier.get("compartments") or ():
-                cleaned = str(c).strip().lower()
-                if cleaned:
-                    comps.add(cleaned)
             vis = str(carrier.get("visibility") or "").strip().upper()
             if vis in {"FULL", "STUB", "OPAQUE"}:
                 visibility = "OPAQUE" if (visibility == "OPAQUE" or vis == "OPAQUE") else vis
-    sec_label = {"rank": rank, "compartments": sorted(comps)}
-    if rank > 0 or comps or isinstance(raw_mls, dict):
-        eff_vis = visibility or ("OPAQUE" if rank >= 30 else "STUB")
+
+    sec_label = label.to_dict()
+    if label.rank > 0 or label.compartments or has_mls_dict:
+        # Clamp rank >= 30 (restricted/secret/top_secret) to OPAQUE visibility regardless of input hint.
+        eff_vis = "OPAQUE" if label.rank >= 30 else (visibility or "STUB")
         mls_doc = {
-            "classification_rank": rank,
-            "compartments": sorted(comps),
+            "classification_rank": label.rank,
+            "compartments": sorted(label.compartments),
             "visibility": eff_vis,
         }
         return sec_label, mls_doc
-    if has_explicit:
-        return sec_label, None
     return sec_label, None
 
 
@@ -226,12 +247,8 @@ def to_spatial_graph_contract(
         kind = str(raw.get("kind") or raw.get("type") or "service").strip() or "service"
         meta = dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), dict) else {}
         slug = _SAFE_URL_SLUG_RE.sub("-", node_id.lower()).strip("-") or "node"
-        primary_url = str(
-            raw.get("primary_url")
-            or meta.get("web_url")
-            or meta.get("url")
-            or f"https://brain.local/nodes/{slug}"
-        ).strip()
+        candidate_primary = raw.get("primary_url") or meta.get("web_url") or meta.get("url")
+        primary_url = _validate_http_url(candidate_primary) or f"https://brain.local/nodes/{slug}"
         sec_label, mls_doc = _extract_spatial_mls(raw)
         entry: dict[str, Any] = {
             "id": node_id,
@@ -254,15 +271,18 @@ def to_spatial_graph_contract(
         }
         raw_cp_urls = raw.get("control_plane_urls")
         if isinstance(raw_cp_urls, list):
-            cp_links = [
-                {
-                    "label": str(item.get("label") or item.get("url") or "").strip(),
-                    "url": str(item.get("url") or "").strip(),
+            cp_links: list[dict[str, str]] = []
+            for item in raw_cp_urls:
+                if not isinstance(item, dict):
+                    continue
+                safe_cp_url = _validate_http_url(item.get("url"))
+                if safe_cp_url is None:
+                    continue
+                cp_links.append({
+                    "label": str(item.get("label") or safe_cp_url).strip(),
+                    "url": safe_cp_url,
                     "system": str(item.get("system") or "web").strip(),
-                }
-                for item in raw_cp_urls
-                if isinstance(item, dict) and str(item.get("url") or "").strip()
-            ]
+                })
             if cp_links:
                 entry["control_plane_urls"] = cp_links
         if isinstance(raw.get("section"), str) and raw["section"].strip():

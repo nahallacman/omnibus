@@ -20,6 +20,7 @@ from omnibus_engine.kg.central_mode import (
     resolve_local_cache_key,
 )
 from omnibus_engine.kg.curator import VALID_TIERS
+from omnibus_engine.kg.opscryer_view import _validate_http_base_url
 from omnibus_engine.platform.keystore import ensure_private_dir, key_source, load_local_key, omnibus_home
 from omnibus_engine.platform.tier_storage import resolve_tier_kg_file
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
@@ -162,10 +163,11 @@ def bootstrap_workstation(
     cfg["schema_version"] = "2.0.0"
     cfg["mode"] = norm_mode
     cfg["tiers_dir"] = str(eff_tiers)
-    if clean_url:
+    if central_url and str(central_url).strip():
+        clean_url = _validate_http_base_url(str(central_url))
         cfg["central_url"] = clean_url
     if opscryer_url and str(opscryer_url).strip():
-        cfg["opscryer_url"] = str(opscryer_url).strip().rstrip("/")
+        cfg["opscryer_url"] = _validate_http_base_url(str(opscryer_url))
     cfg["initialized_at"] = now_iso
 
     tier_files: dict[str, str] = {}

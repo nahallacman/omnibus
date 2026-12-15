@@ -6,8 +6,9 @@ from __future__ import annotations
 import json
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
+from omnibus_engine.harvesters._http import guarded_urlopen
 from omnibus_engine.harvesters.registry import (
     HarvestContext,
     HarvesterPlugin,
@@ -49,8 +50,13 @@ class _BaseGitLabHarvester(HarvesterPlugin):
             return status, (json.loads(body.decode("utf-8")) if body else [])
         req = Request(url, headers=headers)
         try:
-            with urlopen(req, timeout=10, context=build_harvester_ssl_context()) as resp:  # noqa: S310
-                return int(getattr(resp, "status", 200)), json.loads(resp.read().decode("utf-8"))
+            status, body = guarded_urlopen(
+                req,
+                guard=self._guard,
+                timeout=10.0,
+                ssl_context=build_harvester_ssl_context(),
+            )
+            return status, (json.loads(body.decode("utf-8")) if body else [])
         except HTTPError as exc:
             return int(exc.code), None
         except URLError as exc:

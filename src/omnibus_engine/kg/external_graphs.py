@@ -7,12 +7,56 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from typing import Any
-from urllib.request import Request, urlopen
+import re
+import socket
+from typing import Any, Callable
+from urllib.error import HTTPError
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from omnibus_engine.kg.graph import compute_graph_revision
-from omnibus_engine.security.harness_guard import GitAndEgressGuard
+from omnibus_engine.security.harness_guard import GitAndEgressGuard, HarnessBoundaryError
+from omnibus_engine.security.mls_lattice import is_forbidden_ssrf_ip, unwrap_ip_address
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
+
+_SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MAX_REMOTE_BYTES = 8 * 1024 * 1024
+_DEFAULT_URLOPEN = urlopen
+
+
+def _validate_source_id(source_id: Any) -> str:
+    sid = str(source_id or "").strip()
+    if not sid or ".." in sid or not _SOURCE_ID_RE.fullmatch(sid):
+        raise ValueError(f"Invalid external graph source_id {source_id!r}: must match ^[A-Za-z0-9._-]{{1,64}}$.")
+    return sid
+
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    """Redirect handler that re-validates every redirect target against SSRF & DNS policy."""
+
+    def __init__(self, validator: Callable[[str], dict[str, Any]], *, max_redirects: int = 5) -> None:
+        self._validator = validator
+        self._max_redirects = max_redirects
+        self._redirect_count = 0
+
+    def redirect_request(self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Request | None:
+        self._redirect_count += 1
+        if self._redirect_count > self._max_redirects:
+            raise HarnessBoundaryError(f"EGRESS_REDIRECT_LIMIT: Exceeded {self._max_redirects} HTTP redirects.")
+        self._validator(newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            orig_parsed = urlparse(req.full_url)
+            new_parsed = urlparse(newurl)
+            # Strip credentials if redirect crosses scheme, host, or port boundaries.
+            if (orig_parsed.scheme, orig_parsed.hostname, orig_parsed.port) != (
+                new_parsed.scheme,
+                new_parsed.hostname,
+                new_parsed.port,
+            ):
+                redirected.remove_header("Authorization")
+                redirected.remove_header("Cookie")
+        return redirected
 
 
 @dataclass(frozen=True)
@@ -100,17 +144,28 @@ def validate_ai_foundations_graph(payload: dict[str, Any] | None = None) -> dict
 class ExternalGraphRegistry:
     """Manages registered external read-only graph sources with ETag caching and SSRF checks."""
 
-    def __init__(self, cache_dir: Path | None = None, *, egress_guard: GitAndEgressGuard | None = None) -> None:
+    def __init__(
+        self,
+        cache_dir: Path | None = None,
+        *,
+        egress_guard: GitAndEgressGuard | None = None,
+        max_remote_bytes: int = MAX_REMOTE_BYTES,
+        allow_loopback: bool = False,
+    ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._egress_guard = egress_guard or GitAndEgressGuard()
+        self._max_remote_bytes = max(1024, int(max_remote_bytes))
+        self._allow_loopback = bool(allow_loopback)
         self._specs: dict[str, ExternalGraphSourceSpec] = {
             DEFAULT_AI_FOUNDATIONS_SPEC.source_id: DEFAULT_AI_FOUNDATIONS_SPEC,
         }
         self._etags: dict[str, str] = {}
+        self._http_caches: dict[str, dict[str, Any]] = {}
         self._obsidian_caches: dict[str, dict[str, Any]] = {}
 
     def register(self, spec: ExternalGraphSourceSpec) -> None:
-        self._specs[spec.source_id] = spec
+        sid = _validate_source_id(spec.source_id)
+        self._specs[sid] = spec
 
     def list_sources(self) -> list[dict[str, Any]]:
         return [
@@ -124,10 +179,71 @@ class ExternalGraphRegistry:
             for spec in self._specs.values()
         ]
 
+    def _validate_http_target(self, url: str) -> dict[str, Any]:
+        raw = str(url or "").strip()
+        if any(ch in raw for ch in ("\r", "\n", "\x00")):
+            raise HarnessBoundaryError("EGRESS_URL_INVALID: Outbound URL contains control characters.")
+        verdict = self._egress_guard.validate_outbound_url(raw)
+        parsed = urlparse(raw)
+        host = verdict["host"]
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        allowed_norm = {h.strip().lower().rstrip(".") for h in self._egress_guard.allowed_egress_hosts if h.strip()}
+        try:
+            addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise HarnessBoundaryError(f"EGRESS_DNS_FAILED: Cannot resolve host '{host}': {exc}") from exc
+        if not addr_infos:
+            raise HarnessBoundaryError(f"EGRESS_DNS_EMPTY: Host '{host}' returned no DNS addresses.")
+        for info in addr_infos:
+            ip_str = str(info[4][0]).split("%", 1)[0]
+            addr = unwrap_ip_address(ip_str)
+            # Always block IMDS, link-local, multicast, unspecified, reserved, or unparseable resolved IPs.
+            if (
+                is_forbidden_ssrf_ip(ip_str)
+                or addr is None
+                or addr.is_link_local
+                or addr.is_multicast
+                or addr.is_unspecified
+                or addr.is_reserved
+            ):
+                raise HarnessBoundaryError(f"EGRESS_SSRF_BLOCKED: Host '{host}' resolved to forbidden IP '{ip_str}'.")
+            # Block private/loopback resolved IPs unless explicitly allowlisted or loopback-enabled for local testing.
+            is_explicit_loopback = self._allow_loopback and addr.is_loopback
+            if (addr.is_private or addr.is_loopback) and host not in allowed_norm and not is_explicit_loopback:
+                raise HarnessBoundaryError(
+                    f"EGRESS_SSRF_PRIVATE_BLOCKED: Host '{host}' resolved to private/loopback IP '{ip_str}'."
+                )
+        return verdict
+
+    def _safe_cache_path(self, sid: str) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        base_resolved = self.cache_dir.resolve()
+        candidate = self.cache_dir / f"{sid}.json"
+        if candidate.is_symlink() or not candidate.resolve().is_relative_to(base_resolved):
+            raise ValueError(f"Invalid external graph cache path for '{sid}'.")
+        return candidate
+
+    def _load_cached_http_doc(self, sid: str) -> dict[str, Any]:
+        doc = self._http_caches.get(sid)
+        if doc is None:
+            cache_path = self._safe_cache_path(sid)
+            if cache_path is not None:
+                loaded = read_json_safe(cache_path, None)
+                if isinstance(loaded, dict):
+                    doc = loaded
+        if not isinstance(doc, dict):
+            raise FileNotFoundError(f"HTTP 304 Not Modified received for '{sid}' without a cached graph.")
+        verdict = validate_external_graph(doc)
+        if not verdict["ok"]:
+            raise ValueError(f"Invalid cached external graph '{sid}': {verdict['errors']}")
+        return doc
+
     def load_source(self, source_id: str, *, force_refresh: bool = False) -> dict[str, Any]:
-        spec = self._specs.get(source_id)
+        sid = _validate_source_id(source_id)
+        spec = self._specs.get(sid)
         if spec is None:
-            raise KeyError(f"Unknown external graph source '{source_id}'.")
+            raise KeyError(f"Unknown external graph source '{sid}'.")
         if spec.kind == "builtin":
             return build_ai_foundations_graph()
         if spec.kind == "file":
@@ -136,37 +252,66 @@ class ExternalGraphRegistry:
                 raise FileNotFoundError(f"External graph file '{spec.location}' not found or invalid.")
             verdict = validate_external_graph(doc)
             if not verdict["ok"]:
-                raise ValueError(f"Invalid external graph '{source_id}': {verdict['errors']}")
+                raise ValueError(f"Invalid external graph '{sid}': {verdict['errors']}")
             return doc
         if spec.kind == "http":
-            self._egress_guard.validate_outbound_url(spec.location)
+            self._validate_http_target(spec.location)
             headers = {"Accept": "application/json"}
-            if not force_refresh and source_id in self._etags:
-                headers["If-None-Match"] = self._etags[source_id]
+            if not force_refresh and sid in self._etags:
+                headers["If-None-Match"] = self._etags[sid]
             req = Request(spec.location, headers=headers)
-            with urlopen(req, timeout=15) as resp:  # noqa: S310
-                etag = resp.headers.get("ETag")
-                if etag:
-                    self._etags[source_id] = etag
-                doc = json.loads(resp.read().decode("utf-8"))
+            try:
+                if urlopen is not _DEFAULT_URLOPEN:
+                    ctx_mgr = urlopen(req, timeout=15)  # noqa: S310
+                else:
+                    opener = build_opener(_SafeRedirectHandler(self._validate_http_target))
+                    ctx_mgr = opener.open(req, timeout=15)
+                with ctx_mgr as resp:
+                    if getattr(resp, "status", 200) == 304:
+                        return self._load_cached_http_doc(sid)
+                    content_len = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+                    if content_len is not None:
+                        try:
+                            if int(content_len) > self._max_remote_bytes:
+                                raise ValueError(
+                                    f"Remote external graph '{sid}' exceeds {self._max_remote_bytes} byte limit."
+                                )
+                        except ValueError as exc:
+                            if "exceeds" in str(exc):
+                                raise
+                    raw_bytes = resp.read(self._max_remote_bytes + 1)
+                    if len(raw_bytes) > self._max_remote_bytes:
+                        raise ValueError(
+                            f"Remote external graph '{sid}' exceeds {self._max_remote_bytes} byte limit."
+                        )
+                    etag = resp.headers.get("ETag") if getattr(resp, "headers", None) else None
+                    if etag:
+                        self._etags[sid] = etag
+                    doc = json.loads(raw_bytes.decode("utf-8"))
+            except HTTPError as exc:
+                if exc.code == 304:
+                    return self._load_cached_http_doc(sid)
+                raise
             verdict = validate_external_graph(doc)
             if not verdict["ok"]:
-                raise ValueError(f"Invalid remote external graph '{source_id}': {verdict['errors']}")
-            if self.cache_dir is not None:
-                write_json_atomic(self.cache_dir / f"{source_id}.json", doc)
+                raise ValueError(f"Invalid remote external graph '{sid}': {verdict['errors']}")
+            self._http_caches[sid] = doc
+            cache_path = self._safe_cache_path(sid)
+            if cache_path is not None:
+                write_json_atomic(cache_path, doc)
             return doc
         if spec.kind == "obsidian":
             from omnibus_engine.harvesters.obsidian import harvest_obsidian_vault
 
             if force_refresh:
-                self._obsidian_caches.pop(source_id, None)
-            cache = self._obsidian_caches.setdefault(source_id, {})
+                self._obsidian_caches.pop(sid, None)
+            cache = self._obsidian_caches.setdefault(sid, {})
             doc = harvest_obsidian_vault(Path(spec.location), cache=cache)
             doc["source_id"] = spec.source_id
             if spec.title:
                 doc["title"] = spec.title
             verdict = validate_external_graph(doc)
             if not verdict["ok"]:
-                raise ValueError(f"Invalid obsidian external graph '{source_id}': {verdict['errors']}")
+                raise ValueError(f"Invalid obsidian external graph '{sid}': {verdict['errors']}")
             return doc
         raise ValueError(f"Unsupported external graph source kind '{spec.kind}'.")
