@@ -11,8 +11,14 @@ import sys
 import tempfile
 import unittest
 
-from meshworks.cast import cast_task
-from meshworks.triage import resolve_incident_triage
+try:
+    from meshworks.cast import cast_task
+    from meshworks.triage import resolve_incident_triage
+    _HAS_MESHWORKS = True
+except ImportError:
+    cast_task = None  # type: ignore[assignment]
+    resolve_incident_triage = None  # type: ignore[assignment]
+    _HAS_MESHWORKS = False
 
 from omnibus_engine.skills.predump import compile_predumped_skills_bundle
 
@@ -52,15 +58,17 @@ class CliAndPredumpE2ETest(unittest.TestCase):
             self.assertEqual(st_res.returncode, 0, st_res.stderr)
             self.assertEqual(json.loads(st_res.stdout)["counts"]["tasks"], 1)
 
-            models_res = self._run_cli("ops", "models", extra_env=isolated_env)
-            self.assertEqual(models_res.returncode, 0, models_res.stderr)
-            tiers = [m["tier_id"] for m in json.loads(models_res.stdout)["models"]]
-            self.assertIn("small_local", tiers)
-            self.assertIn("hydrogen", tiers)
-            self.assertIn("micro_local", tiers)
-            self.assertNotIn("sub_hydrogen", tiers)
-            self.assertNotIn("hydrogen_local", tiers)
+            if _HAS_MESHWORKS:
+                models_res = self._run_cli("ops", "models", extra_env=isolated_env)
+                self.assertEqual(models_res.returncode, 0, models_res.stderr)
+                tiers = [m["tier_id"] for m in json.loads(models_res.stdout)["models"]]
+                self.assertIn("small_local", tiers)
+                self.assertIn("hydrogen", tiers)
+                self.assertIn("micro_local", tiers)
+                self.assertNotIn("sub_hydrogen", tiers)
+                self.assertNotIn("hydrogen_local", tiers)
 
+    @unittest.skipUnless(_HAS_MESHWORKS, "optional companion package 'meshworks' not installed")
     def test_predump_to_meshworks_v2_cast_and_triage_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

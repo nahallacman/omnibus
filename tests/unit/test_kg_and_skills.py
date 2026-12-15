@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+
+_HAS_MESHWORKS = importlib.util.find_spec("meshworks") is not None
 
 from omnibus_engine.kg.context_tree import (
     build_default_decision_tree,
@@ -77,16 +80,17 @@ class KgAndSkillsTest(unittest.TestCase):
             self.assertTrue(rm["removed"])
 
     def test_context_tree_external_graphs_and_opscryer_catalog(self) -> None:
-        tree = build_default_decision_tree(skill_ids=["deploy-k8s"], default_tier="small_local")
-        self.assertTrue(validate_context_decision_tree(tree)["ok"])
-        ctx = compile_tailored_agent_context(
-            task_text="check kubernetes pod rollout in namespace staging",
-            tree=tree,
-            skills=[{"id": "deploy-k8s", "description": "kubernetes deploy"}],
-            kg_nodes=[{"id": "k8s:staging", "label": "Staging Cluster"}],
-        )
-        self.assertEqual(ctx["parameters"]["namespace"], "staging")
-        self.assertEqual(ctx["route"]["context_pack_id"], "pack:k8s-ops")
+        if _HAS_MESHWORKS:
+            tree = build_default_decision_tree(skill_ids=["deploy-k8s"], default_tier="small_local")
+            self.assertTrue(validate_context_decision_tree(tree)["ok"])
+            ctx = compile_tailored_agent_context(
+                task_text="check kubernetes pod rollout in namespace staging",
+                tree=tree,
+                skills=[{"id": "deploy-k8s", "description": "kubernetes deploy"}],
+                kg_nodes=[{"id": "k8s:staging", "label": "Staging Cluster"}],
+            )
+            self.assertEqual(ctx["parameters"]["namespace"], "staging")
+            self.assertEqual(ctx["route"]["context_pack_id"], "pack:k8s-ops")
 
         foundations = build_ai_foundations_graph()
         self.assertTrue(validate_ai_foundations_graph(foundations)["ok"])

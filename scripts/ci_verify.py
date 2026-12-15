@@ -295,19 +295,53 @@ def verify_plugin_and_public_hygiene() -> dict[str, object]:
     }
 
 
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _norm_airgap_host(raw_host: object) -> str:
+    if isinstance(raw_host, (bytes, bytearray)):
+        text = raw_host.decode("ascii", errors="replace")
+    else:
+        text = str(raw_host or "")
+    return text.strip().lower().strip("[]").rstrip(".")
+
+
 @contextmanager
 def _fallback_airgap_socket_trap() -> Iterator[None]:
-    """Pure-stdlib outbound socket/DNS block used when optional ``meshworks`` is not installed."""
+    """Pure-stdlib outbound socket/DNS block (permits loopback) when ``meshworks`` is absent."""
     orig_connect = socket.socket.connect
     orig_create = socket.create_connection
     orig_getaddrinfo = socket.getaddrinfo
 
-    def _blocked(*args: object, **kwargs: object) -> object:
-        raise PermissionError(f"AIRGAP_TRAP_BLOCKED: outbound network call blocked ({args[:2]})")
+    def _guarded_connect(self: socket.socket, address: object, *args: object, **kwargs: object) -> object:
+        host = address[0] if isinstance(address, tuple) and address else ""
+        if _norm_airgap_host(host) not in _LOOPBACK_HOSTS:
+            raise PermissionError(f"AIRGAP_TRAP_BLOCKED: outbound connect blocked for host '{host}'")
+        return orig_connect(self, address, *args, **kwargs)  # type: ignore[arg-type]
 
-    socket.socket.connect = _blocked  # type: ignore[method-assign]
-    socket.create_connection = _blocked  # type: ignore[assignment]
-    socket.getaddrinfo = _blocked  # type: ignore[assignment]
+    def _guarded_create_connection(address: object, *args: object, **kwargs: object) -> socket.socket:
+        host = address[0] if isinstance(address, tuple) and address else ""
+        if _norm_airgap_host(host) not in _LOOPBACK_HOSTS:
+            raise PermissionError(f"AIRGAP_TRAP_BLOCKED: outbound connection blocked for host '{host}'")
+        return orig_create(address, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _guarded_getaddrinfo(
+        host: object,
+        port: object,
+        family: int = 0,
+        type: int = 0,  # noqa: A002
+        proto: int = 0,
+        flags: int = 0,
+    ) -> object:
+        if (host is None or host == "") and (flags & socket.AI_PASSIVE):
+            return orig_getaddrinfo(host, port, family, type, proto, flags)
+        if _norm_airgap_host(host) not in _LOOPBACK_HOSTS:
+            raise PermissionError(f"AIRGAP_TRAP_BLOCKED: DNS lookup blocked for host '{host}'")
+        return orig_getaddrinfo(host, port, family, type, proto, flags)
+
+    socket.socket.connect = _guarded_connect  # type: ignore[method-assign]
+    socket.create_connection = _guarded_create_connection  # type: ignore[assignment]
+    socket.getaddrinfo = _guarded_getaddrinfo  # type: ignore[assignment]
     try:
         yield
     finally:

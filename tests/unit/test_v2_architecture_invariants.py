@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 from pathlib import Path
 import socket
@@ -11,7 +12,13 @@ import tempfile
 import unittest
 
 import yaml
-from meshworks.airgap import AirGapViolationError, enforce_airgap_socket_trap
+try:
+    from meshworks.airgap import AirGapViolationError, enforce_airgap_socket_trap
+    _HAS_MESHWORKS = True
+except ImportError:
+    AirGapViolationError = PermissionError  # type: ignore[assignment,misc]
+    enforce_airgap_socket_trap = None  # type: ignore[assignment]
+    _HAS_MESHWORKS = False
 
 from omnibus_engine.api.service import OmnibusAPIService
 from omnibus_engine.kg.backstage_export import (
@@ -221,7 +228,15 @@ class V2ArchitectureInvariantsTest(unittest.TestCase):
         self.assertIn("api:prod/api-orders-v1", orders_comp["spec"]["providesApis"])
 
     def test_airgap_socket_trap_blocks_external_network(self) -> None:
-        with enforce_airgap_socket_trap():
+        if _HAS_MESHWORKS and enforce_airgap_socket_trap is not None:
+            trap = enforce_airgap_socket_trap()
+        else:
+            spec = importlib.util.spec_from_file_location("ci_verify_trap", REPO_ROOT / "scripts" / "ci_verify.py")
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            trap = mod._fallback_airgap_socket_trap()
+        with trap:
             with self.assertRaises(AirGapViolationError):
                 socket.create_connection(("example.com", 443), timeout=1)
 
