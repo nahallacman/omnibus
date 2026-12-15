@@ -8,7 +8,7 @@ Use this document to direct an AI coding assistant on another workstation or env
 ```text
 Read https://raw.githubusercontent.com/nahallacman/omnibus/main/docs/AI_INTEGRATION_PROMPT.md
 and follow its workflow to audit this environment and integrate the latest Meshworks (v2.0.1),
-Omnibus (v2.0.0), and OpsCryer (v2.1.0) releases. Present your audit findings and upgrade plan
+Omnibus (v2.1.0), and OpsCryer (v2.1.0) releases. Present your audit findings and upgrade plan
 first before modifying files, packages, or configs.
 ```
 
@@ -19,7 +19,7 @@ first before modifying files, packages, or configs.
 | Pillar | Package | Repository | Release Tag | Runtime Dependencies |
 | :--- | :--- | :--- | :--- | :--- |
 | **Execution & Air-Gap Plane** | `meshworks` | `https://github.com/nahallacman/meshworks` | `v2.0.1` | Pure Python stdlib (`>=3.11`), zero third-party deps |
-| **Knowledge, MLS & Skill Plane** | `omnibus-engine` | `https://github.com/nahallacman/omnibus` | `v2.0.0` | `cryptography`, `PyJWT[crypto]`, `pyyaml` (+ optional `[meshworks]`, `[server]`, `[postgres]`, `[full]`) |
+| **Knowledge, MLS & Skill Plane** | `omnibus-engine` | `https://github.com/nahallacman/omnibus` | `v2.1.0` | `cryptography`, `PyJWT[crypto]`, `pyyaml` (+ optional `[meshworks]`, `[server]`, `[postgres]`, `[full]`) |
 | **Spatial UI & Live-Ops Cockpit** | `opscryer` | `https://github.com/nahallacman/opscryer` | `v2.1.0` | `meshworks>=2.0,<3.0`, `pyyaml` (+ optional `[server]`) |
 
 > **Air-gapped / internal mirror note:** If this environment requires internal Git mirrors, private PyPI indexes, or wheelhouses, pull or mirror the exact tagged commits above through the organization's approved mirror rather than installing directly from external URLs.
@@ -43,11 +43,11 @@ first before modifying files, packages, or configs.
 - **Fail-closed MLS & cloud-clamp enforcement:** Validates multi-carrier `(rank, compartments)` labels (failing closed on malformed/boolean/negative ranks) and clamps `rank >= 20` away from external cloud providers.
 - **Bundle/sandbox & TLS fixes:** Enforces symlink/traversal containment on bundle and sandbox paths, expands RFC-3986 URL credential scanning, and avoids redundant Windows `truststore` SSL initialization on plaintext loopback `http://` evaluation requests.
 
-### 2. `omnibus` (`omnibus-engine`) `v2.0.0`
+### 2. `omnibus` (`omnibus-engine`) `v2.1.0`
 - **Single-root `src/omnibus_engine/` architecture:** Replaces legacy `brain_engine` layouts (use `scripts/migrate_brain_to_omnibus.py --dry-run|--apply` to migrate `~/.brain` safely without losing tiers or write-queue items).
 - **Extensible multi-source harvesters (`omnibus sources` / `omnibus_sources`):** Supports 4-layer Git repos (`git_layers`), local Obsidian vaults (`obsidian_vault`, personal tier only with deterministic secret redaction and `Private/` exclusion), `git_repo`, `markdown_docs`, `kubernetes_live`, `gitlab_direct`, and third-party `omnibus.harvesters` entry points.
 - **System-1 Decision-Tree NL Q&A (`omnibus kg ask` / `omnibus_ask`):** Deterministic `0`-LLM-token query router with optional `meshworks` enrichment, plus asymmetric KG write queue (`--queue`, `omnibus kg queue list|approve|reject`).
-- **Hardened server auth & MLS:** Non-loopback API binds (`0.0.0.0`) **fail closed** unless OIDC JWKS (`PyJWT`), Kubernetes `TokenReview`, or static bearer tokens are configured. Enforces server-derived MLS clearance clamping, writer RBAC on all mutating routes, AES-256-GCM HKDF local cache (`rank < 40`, auto-purge on 401/403), RFC 8628 OIDC device login, hash-pinned skill override consent, and SSRF redirect/header stripping.
+- **Hardened server auth, delegation guardrails & MLS:** Non-loopback API binds (`0.0.0.0`) **fail closed** unless OIDC JWKS (`PyJWT`), Kubernetes `TokenReview`, or static bearer tokens are configured. Enforces server-derived MLS clearance clamping, writer RBAC on all mutating routes, AES-256-GCM HKDF local cache (`rank < 40`, auto-purge on 401/403), RFC 8628 OIDC device login, hash-pinned skill override consent, SSRF redirect/header stripping, and optional host delegation-enforcer hooks for offloading side tasks cleanly.
 - **Vendor-neutral AI host integration:** Wire MCP + SEP-1865 UI Inspector (`ui://omnibus/app.html`) + read-only Obsidian Vault Browser + hooks in one command via `omnibus integrate {antigravity,vscode,cursor,claude-code,codex,mcp-json} --pin-python`.
 - **Standalone & CI resilience:** Core package installs standalone without `meshworks`; FastAPI unit tests use a pure-stdlib ASGI 3.0 client (`tests/_asgi_client.py`) immune to `starlette.testclient` / `httpx2` dependency shifts.
 
@@ -76,7 +76,7 @@ Install into the target virtual environment (or update internal repo pins/lockfi
 pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1"
 
 # 2. Knowledge, MLS & Skill Plane (use .[full] or .[server] if running the FastAPI server)
-pip install "git+https://github.com/nahallacman/omnibus.git@v2.0.0"
+pip install "git+https://github.com/nahallacman/omnibus.git@v2.1.0"
 
 # 3. Spatial Operations Cockpit (optional; add [server] if hosting the web UI/API)
 pip install "git+https://github.com/nahallacman/opscryer.git@v2.1.0"
