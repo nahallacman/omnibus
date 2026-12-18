@@ -1,8 +1,11 @@
 {
   "mcpServers": {
     "omnibus": {
-      "command": "omnibus-mcp",
-      "args": []
+      "command": "python3",
+      "args": [
+        "-m",
+        "omnibus_engine.mcp.server"
+      ]
     }
   }
 }

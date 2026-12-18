@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import re
@@ -18,10 +19,12 @@ from omnibus_engine.harvesters.registry import (
 )
 from omnibus_engine.kg.curator import VALID_TIERS, load_tier_graph, resolve_tier_graph_path
 from omnibus_engine.kg.graph import compute_graph_revision
+from omnibus_engine.kg.mr_stager import should_stage_mr, stage_tier_file_mutation_mr
 from omnibus_engine.mcp.metrics import MetricsLedger, resolve_metrics_path
-from omnibus_engine.platform.keystore import omnibus_home
+from omnibus_engine.platform.keystore import omnibus_home, write_private_bytes
 from omnibus_engine.platform.tier_storage import assert_external_kg_write_target
-from omnibus_engine.security.boundary_linter import enforce_graph_boundary_gate
+from omnibus_engine.security.boundary_linter import enforce_graph_boundary_gate, scan_git_remote_credentials
+from omnibus_engine.security.capsules import scan_payload_for_dlp
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 
 SOURCES_ENV = "OMNIBUS_SOURCES_FILE"
@@ -29,6 +32,7 @@ _SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._\-]{0,63}$")
 _FORBIDDEN_SECRET_KEYS = frozenset({
     "token",
     "password",
+    "passwd",
     "secret",
     "api_key",
     "apikey",
@@ -38,6 +42,17 @@ _FORBIDDEN_SECRET_KEYS = frozenset({
     "gitlab_token",
     "k8s_token",
     "access_token",
+    "refresh_token",
+    "auth",
+    "authorization",
+    "dsn",
+    "database_url",
+    "connection_string",
+    "credential",
+    "credentials",
+    "x-api-key",
+    "proxy-authorization",
+    "cookie",
 })
 
 
@@ -50,19 +65,28 @@ def resolve_sources_file(home: Path | None = None) -> Path:
     return base / "sources.json"
 
 
-def _validate_source_config_no_secrets(config: dict[str, Any], prefix: str = "") -> None:
+def _validate_source_config_no_secrets(config: Any, prefix: str = "") -> None:
     """Fail closed if a source config embeds raw credentials instead of ``token_env`` names."""
-    for key, val in config.items():
-        low = str(key).strip().lower()
-        dotted = f"{prefix}.{key}" if prefix else str(key)
-        # Allow *_env indirection keys while blocking literal secret/token fields in sources.json.
-        if low in _FORBIDDEN_SECRET_KEYS and not low.endswith("_env"):
+    if isinstance(config, dict):
+        for key, val in config.items():
+            low = str(key).strip().lower()
+            dotted = f"{prefix}.{key}" if prefix else str(key)
+            # Allow *_env indirection keys while blocking literal secret/token fields in sources.json.
+            if low in _FORBIDDEN_SECRET_KEYS and not low.endswith("_env"):
+                raise ValueError(
+                    f"SOURCE_SECRET_REJECTED: Do not store raw credentials in '{dotted}'; "
+                    "use a 'token_env' environment variable reference instead."
+                )
+            _validate_source_config_no_secrets(val, prefix=dotted)
+    elif isinstance(config, (list, tuple)):
+        for idx, item in enumerate(config):
+            _validate_source_config_no_secrets(item, prefix=f"{prefix}[{idx}]")
+    elif isinstance(config, str):
+        if scan_payload_for_dlp(config) or scan_git_remote_credentials(config):
             raise ValueError(
-                f"SOURCE_SECRET_REJECTED: Do not store raw credentials in '{dotted}'; "
+                f"SOURCE_SECRET_REJECTED: Detected embedded credential or secret pattern in '{prefix or 'config'}'; "
                 "use a 'token_env' environment variable reference instead."
             )
-        if isinstance(val, dict):
-            _validate_source_config_no_secrets(val, prefix=dotted)
 
 
 def _normalize_source_id(raw_id: str) -> str:
@@ -74,7 +98,7 @@ def _normalize_source_id(raw_id: str) -> str:
 
 def list_harvester_types(registry: HarvesterRegistry | None = None) -> list[dict[str, Any]]:
     """List all built-in and entry-point extensible harvester plugin types."""
-    reg = registry or load_harvester_pipeline(include_connectors=True, include_entry_points=True)
+    reg = registry or load_harvester_pipeline(include_connectors=True)
     items = reg.list_plugins()
     items.sort(key=lambda item: (0 if item.get("stage") == "core" else 1, str(item.get("plugin_id") or "")))
     return items
@@ -102,7 +126,7 @@ def _save_sources_registry(sources: list[dict[str, Any]], *, home: Path | None =
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sources": sorted(sources, key=lambda item: str(item.get("id") or "")),
     }
-    write_json_atomic(path, payload)
+    write_private_bytes(path, (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
     return path
 
 
@@ -119,7 +143,7 @@ def register_source(
     """Register or update an extensible data source in ``sources.json`` (no plaintext secrets)."""
     sid = _normalize_source_id(source_id)
     stype = str(source_type or "").strip().lower()
-    reg = registry or load_harvester_pipeline(include_connectors=True, include_entry_points=True)
+    reg = registry or load_harvester_pipeline(include_connectors=True)
     known = {item["plugin_id"]: item for item in reg.list_plugins()}
     if stype not in known:
         raise ValueError(f"Unknown harvester type '{source_type}'. Registered types: {sorted(known.keys())}.")
@@ -205,7 +229,8 @@ def merge_source_result_into_tiers(
     receipts: dict[str, Any] = {}
     for tier in touched_tiers:
         kg_path = resolve_tier_graph_path(tier, home=home)
-        assert_external_kg_write_target(kg_path)
+        will_stage = should_stage_mr(tier, kg_path)
+        assert_external_kg_write_target(kg_path, allow_worktree_staging=will_stage, home=home)
         doc = load_tier_graph(tier, explicit_path=kg_path, home=home)
         kept_nodes = [
             n
@@ -224,13 +249,30 @@ def merge_source_result_into_tiers(
         enforce_graph_boundary_gate(doc, target_tier=tier)
         doc["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         doc["graph_revision"] = compute_graph_revision(doc["nodes"], doc["edges"])
-        write_json_atomic(kg_path, doc)
-        receipts[tier] = {
-            "path": str(kg_path),
-            "nodes_written": len(by_tier_nodes.get(tier, [])),
-            "edges_written": len(by_tier_edges.get(tier, [])),
-            "graph_revision": doc["graph_revision"],
-        }
+        if will_stage:
+            staged = stage_tier_file_mutation_mr(
+                tier=tier,
+                target_path=kg_path,
+                payload=doc,
+                verb="sync",
+                slug=source_id,
+                added_or_updated_nodes=by_tier_nodes.get(tier, []),
+                added_edges=by_tier_edges.get(tier, []),
+                home=home,
+            )
+            receipts[tier] = {
+                **staged,
+                "nodes_written": len(by_tier_nodes.get(tier, [])),
+                "edges_written": len(by_tier_edges.get(tier, [])),
+            }
+        else:
+            write_json_atomic(kg_path, doc)
+            receipts[tier] = {
+                "path": str(kg_path),
+                "nodes_written": len(by_tier_nodes.get(tier, [])),
+                "edges_written": len(by_tier_edges.get(tier, [])),
+                "graph_revision": doc["graph_revision"],
+            }
     return receipts
 
 
@@ -258,7 +300,7 @@ def sync_sources(
 ) -> dict[str, Any]:
     """Run deterministic Zero-AI harvest across one or all enabled sources and persist into tiers."""
     started_all = time.perf_counter()
-    reg = registry or load_harvester_pipeline(include_connectors=True, include_entry_points=True)
+    reg = registry or load_harvester_pipeline(include_connectors=True)
     doc = load_sources_registry(home=home)
     sources = list(doc["sources"])
 

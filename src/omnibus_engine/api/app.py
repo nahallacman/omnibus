@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 import os
 from typing import Any, AsyncIterator, Callable
 
+from omnibus_engine import __version__
 from omnibus_engine.api.auth import (
     MAX_POST_BODY_BYTES,
     OIDCTokenVerifier,
@@ -150,7 +151,7 @@ def create_app(
 
     app = FastAPI(
         title="Omnibus v2 API",
-        version="2.0.0",
+        version=__version__,
         description="Multi-replica Knowledge Graph, Backstage, OpsCryer, and MLS Sync API.",
         lifespan=_lifespan,
     )

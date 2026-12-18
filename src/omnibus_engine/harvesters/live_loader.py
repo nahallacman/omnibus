@@ -40,6 +40,11 @@ def has_live_harvester_config(env: Mapping[str, str] | None = None) -> bool:
     return False
 
 
+def _host_allowlist(url: str) -> frozenset[str]:
+    host = (urlparse(str(url or "").strip()).hostname or "").strip().lower().rstrip(".")
+    return frozenset({host}) if host else frozenset()
+
+
 def _default_fetch(
     url: str,
     headers: dict[str, str],
@@ -50,7 +55,7 @@ def _default_fetch(
     try:
         return guarded_urlopen(
             req,
-            guard=GitAndEgressGuard(),
+            guard=GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(url)),
             timeout=timeout,
             ssl_context=ssl_ctx,
         )
@@ -131,7 +136,7 @@ def _k8s_get_json(
     url = f"{base_url}{path}"
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
     try:
-        GitAndEgressGuard().validate_outbound_url(url)
+        GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(base_url)).validate_outbound_url(url)
         status, raw = fetcher(url, headers, ssl_ctx, 4.0)
     except (URLError, OSError, ValueError):
         return 0, {}
@@ -197,7 +202,7 @@ def _harvest_kubernetes_live(
     ):
         return [], [], ["kubernetes_live: invalid KUBERNETES_SERVICE_HOST or KUBERNETES_SERVICE_PORT"]
     try:
-        GitAndEgressGuard().validate_outbound_url(base_url)
+        GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(base_url)).validate_outbound_url(base_url)
     except (PermissionError, ValueError) as exc:
         return [], [], [f"kubernetes_live: blocked Kubernetes API endpoint ({exc})"]
 
@@ -460,7 +465,12 @@ def _harvest_http_probes(
     env: Mapping[str, str],
     fetcher: HttpFetcher,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    guard = GitAndEgressGuard()
+    raw_hosts = cfg.get("allowed_egress_hosts")
+    cfg_hosts = (
+        frozenset(str(h).strip().lower().rstrip(".") for h in ([raw_hosts] if isinstance(raw_hosts, str) else raw_hosts) if str(h).strip())
+        if raw_hosts is not None
+        else None
+    )
     ssl_ctx = _build_ssl_context(str(env.get("SSL_CERT_FILE") or ""))
     # Accept both canonical 'probes' and legacy 'targets' lists plus string 'name=url' entries.
     raw_items = list(cfg.get("probes") or []) + list(cfg.get("targets") or [])
@@ -485,7 +495,8 @@ def _harvest_http_probes(
             return None, None
         warning: str | None = None
         try:
-            guard.validate_outbound_url(url)
+            eff_hosts = cfg_hosts if cfg_hosts is not None else _host_allowlist(url)
+            GitAndEgressGuard(allowed_egress_hosts=eff_hosts).validate_outbound_url(url)
             code, _ = fetcher(url, {"Accept": "application/json"}, ssl_ctx, 1.5)
             status = "healthy" if 200 <= code < 400 else "degraded"
         except (URLError, OSError, PermissionError, ValueError) as exc:

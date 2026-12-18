@@ -6,8 +6,14 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import secrets
+import site
+import stat
+import sys
+import sysconfig
 from typing import Any
 
+from omnibus_engine.platform.adapter import get_platform_adapter
 from omnibus_engine.store.postgres_store import PostgresStore
 from omnibus_engine.store.protocol import OmnibusStateStore
 from omnibus_engine.store.sqlite_store import SQLiteStore
@@ -17,14 +23,79 @@ DATA_DIR = OMNIBUS_ROOT / "data"
 STORE_DSN_ENV = "OMNIBUS_STORE_DSN"
 
 
-def atomic_write_text(path: Path, text: str) -> Path:
-    """Atomically write UTF-8 text using strict LF line endings."""
+def resolve_plugin_dir() -> Path:
+    """Resolve the Antigravity/plugin asset directory across env, checkout, cwd, and installed wheel."""
+    candidates: list[Path] = []
+    env_dir = os.environ.get("OMNIBUS_PLUGIN_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    candidates.append(OMNIBUS_ROOT / "plugin")
+    candidates.append(Path.cwd() / "plugin")
+    candidates.append(Path(sys.prefix) / "share" / "omnibus-engine" / "plugin")
+    data_root = sysconfig.get_path("data")
+    if data_root:
+        candidates.append(Path(data_root) / "share" / "omnibus-engine" / "plugin")
+    user_base = getattr(site, "USER_BASE", None)
+    if user_base:
+        candidates.append(Path(user_base) / "share" / "omnibus-engine" / "plugin")
+    for cand in candidates:
+        if (cand / "plugin.json").is_file():
+            return cand
+    return OMNIBUS_ROOT / "plugin"
+
+
+def atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> Path:
+    """Atomically write UTF-8 text using strict LF line endings and symlink-safe private permissions."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text.replace("\r\n", "\n"))
-    tmp.replace(target)
+    try:
+        existing_st = os.lstat(target)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None:
+        if stat.S_ISLNK(existing_st.st_mode) or not stat.S_ISREG(existing_st.st_mode):
+            raise PermissionError(f"Refusing to overwrite symlink or non-regular file '{target}'.")
+
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    adapter = get_platform_adapter()
+    payload = text.replace("\r\n", "\n").encode("utf-8")
+    try:
+        fd = os.open(tmp, flags, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        adapter.chmod_if_supported(tmp, mode)
+        adapter.replace_file_atomic(tmp, target)
+    except Exception:
+        try:
+            os.lstat(tmp)
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def append_private_line(path: Path, line: str) -> Path:
+    """Append a single LF-terminated UTF-8 line to a 0600 regular file without following symlinks."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        existing_st = os.lstat(target)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None:
+        if stat.S_ISLNK(existing_st.st_mode) or not stat.S_ISREG(existing_st.st_mode):
+            raise PermissionError(f"Refusing to append to symlink or non-regular file '{target}'.")
+
+    normalized = line.replace("\r\n", "\n")
+    if not normalized.endswith("\n"):
+        normalized += "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(target, flags, 0o600)
+    with os.fdopen(fd, "ab") as fh:
+        fh.write(normalized.encode("utf-8"))
+    get_platform_adapter().chmod_if_supported(target, 0o600)
     return target
 
 

@@ -22,6 +22,11 @@ from omnibus_engine.security.harness_guard import GitAndEgressGuard
 _RFC1123_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
 
+def _host_allowlist(url: str) -> frozenset[str]:
+    host = (urlparse(str(url or "").strip()).hostname or "").strip().lower().rstrip(".")
+    return frozenset({host}) if host else frozenset()
+
+
 class KubernetesLiveHarvester(HarvesterPlugin):
     """Harvests Kubernetes namespaces and workloads using a read-only bearer token."""
 
@@ -38,7 +43,7 @@ class KubernetesLiveHarvester(HarvesterPlugin):
 
     def __init__(self, api_server: str = "") -> None:
         self.api_server = api_server.rstrip("/")
-        self._guard = GitAndEgressGuard()
+        self._guard = GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(self.api_server))
 
     def harvest(self, ctx: HarvestContext) -> HarvestResult:
         api_server = str(ctx.options.get("k8s_api_server") or self.api_server).rstrip("/")
@@ -64,9 +69,10 @@ class KubernetesLiveHarvester(HarvesterPlugin):
                 warnings=[f"Invalid Kubernetes namespace '{namespace}'."],
             )
 
-        self._guard.validate_outbound_url(api_server)
+        guard = GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(api_server))
+        guard.validate_outbound_url(api_server)
         url = f"{api_server}/apis/apps/v1/namespaces/{namespace}/deployments"
-        self._guard.validate_outbound_url(url)
+        guard.validate_outbound_url(url)
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
         try:
             if ctx.http_fetcher is not None:
@@ -76,7 +82,7 @@ class KubernetesLiveHarvester(HarvesterPlugin):
                 req = Request(url, headers=headers)
                 status, raw_body = guarded_urlopen(
                     req,
-                    guard=self._guard,
+                    guard=guard,
                     timeout=10.0,
                     ssl_context=build_harvester_ssl_context(),
                 )

@@ -6,11 +6,17 @@ from __future__ import annotations
 import json
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request
 
 from omnibus_engine.harvesters._http import guarded_urlopen
 from omnibus_engine.harvesters.registry import HarvestContext, HarvesterPlugin, HarvestResult
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
+
+
+def _host_allowlist(url: str) -> frozenset[str]:
+    host = (urlparse(str(url or "").strip()).hostname or "").strip().lower().rstrip(".")
+    return frozenset({host}) if host else frozenset()
 
 
 class HarborRegistryHarvester(HarvesterPlugin):
@@ -22,7 +28,7 @@ class HarborRegistryHarvester(HarvesterPlugin):
 
     def __init__(self, base_url: str = "") -> None:
         self.base_url = base_url.rstrip("/")
-        self._guard = GitAndEgressGuard()
+        self._guard = GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(self.base_url))
 
     def harvest(self, ctx: HarvestContext) -> HarvestResult:
         base = str(ctx.options.get("harbor_url") or self.base_url).rstrip("/")
@@ -31,7 +37,8 @@ class HarborRegistryHarvester(HarvesterPlugin):
             return HarvestResult(plugin_id=self.plugin_id, status="auth_required")
 
         url = f"{base}/api/v2.0/projects?page_size=50"
-        self._guard.validate_outbound_url(url)
+        guard = GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(base))
+        guard.validate_outbound_url(url)
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
         health_ok = True
         try:
@@ -40,7 +47,7 @@ class HarborRegistryHarvester(HarvesterPlugin):
                 payload: Any = json.loads(raw.decode("utf-8")) if raw else []
             else:
                 req = Request(url, headers=headers)
-                status, raw_body = guarded_urlopen(req, guard=self._guard, timeout=8.0)
+                status, raw_body = guarded_urlopen(req, guard=guard, timeout=8.0)
                 payload = json.loads(raw_body.decode("utf-8")) if raw_body else []
         except HTTPError as exc:
             status = int(exc.code)

@@ -97,7 +97,7 @@ git -C ~/dev/omnibus worktree add -b feat/example-task "$WT" origin/main
 
 # 3. Launch primary Antigravity (agy) subagent with harness & isolated worktree
 "$HERDR_CLI" pane run <pane_id> \
-  "eval \"\$(brain agy env)\" && ~/.local/bin/agy --model gemini-4-carbon-high --dangerously-skip-permissions --add-dir /home/linuxbrew --add-dir \"$WT\" --prompt-interactive \"\$(brain task prompt TASK-099)\""
+  "eval \"\$(omnibus agy env)\" && ~/.local/bin/agy --model <model> --dangerously-skip-permissions --add-dir /home/linuxbrew --add-dir \"$WT\" --prompt-interactive \"\$(omnibus task prompt TASK-099)\""
 
 # 4. Monitor progress & enforce Return-to-Truth on completion
 "$HERDR_CLI" pane read <pane_id>
@@ -127,7 +127,7 @@ the organization's operations and orchestration suite is strictly separated into
 ```mermaid
 flowchart LR
     A["1. Local k3d Verify<br/>(k3d-local)"] --> B["2. Chart & PSP Gate<br/>(helm lint + kubeconform)"]
-    B --> C["3. Tag & GoldenPath CI<br/>(Harbor Push + Cosign Sign)"]
+    B --> C["3. Signed Tag CI Pipeline<br/>(Harbor Push + Cosign Sign)"]
     C --> D["4. Cluster GitOps MR<br/>(platform/cluster-gitops)"]
     D --> E["5. ArgoCD Sync<br/>(*.example.invalid)"]
 ```
@@ -150,7 +150,7 @@ flowchart LR
    helm template <release> ./<chart> -f ./<chart>/values-prod.yaml -n <ns> | kubeconform -strict -summary
    ```
 3. **Publish Cosign-Signed Immutable Digest via GitLab Tag Pipeline:**
-   Push a GPG-signed git tag (`vX.Y.Z`) to GitLab so GoldenPath CI (`build-image@3.0.1` → `copy-image@3.0.0` → `sign-image@2.0.1`) publishes and signs `registry.example.invalid/org/<service>:<pipeline_id>@sha256:<digest>`. Never push local workstation `docker build` images to Harbor.
+   Push a GPG-signed git tag (`vX.Y.Z`) to GitLab so the Signed Tag CI Pipeline (`build` → `copy` → `cosign sign`) publishes and signs `registry.example.invalid/org/<service>:<pipeline_id>@sha256:<digest>`. Never push local workstation `docker build` images to Harbor.
 4. **Open Cluster GitOps Merge Request (`platform/cluster-gitops`):**
    Pin the signed `@sha256:<digest>` in `values-prod.yaml` (passing `-f values.yaml -f values-prod.yaml` via `source.plugin.env` `helm_args` for `argocd-vault-plugin-helm`), validate `kubectl kustomize argocd >/dev/null`, and open a Merge Request against `platform/cluster-gitops` (`main`).
 

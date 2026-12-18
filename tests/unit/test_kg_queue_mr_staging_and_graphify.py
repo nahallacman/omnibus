@@ -187,11 +187,21 @@ class KgQueueMrStagingAndGraphifyTest(unittest.TestCase):
                 assert r_enq is not None and not r_enq["result"]["isError"]
                 qid = r_enq["result"]["structuredContent"]["queue_id"]
 
+                # MCP omnibus_queue is enqueue/list-only and must reject approve/reject mutations.
                 r_rej = srv.handle_request({
                     "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                     "params": {"name": "omnibus_queue", "arguments": {"action": "reject", "queue_id": qid, "note": "stale"}},
                 })
-                assert r_rej is not None and r_rej["result"]["structuredContent"]["status"] == "rejected"
+                assert r_rej is not None and r_rej["result"]["isError"]
+                r_app = srv.handle_request({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "omnibus_queue", "arguments": {"action": "approve", "queue_id": qid}},
+                })
+                assert r_app is not None and r_app["result"]["isError"]
+
+                # Rejection succeeds via CLI/Python governance API.
+                rej = reject_queued_write(qid, reviewed_by="reviewer", reason="stale", home=home)
+                self.assertEqual(rej["status"], "rejected")
 
                 cleared = clear_resolved_queued_writes(home=home)
                 self.assertEqual(cleared["removed_count"], 2)

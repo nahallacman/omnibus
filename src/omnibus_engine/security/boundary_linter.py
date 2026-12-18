@@ -10,10 +10,12 @@ from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 from omnibus_engine.security.capsules import scan_payload_for_dlp
+from omnibus_engine.security.mls_lattice import ClassificationPolicyRegistry, SecurityLabel
 
 TIER_RANK: dict[str, int] = {"company": 10, "group": 20, "personal": 30}
 
 _VAULT_REF_PREFIXES = ("vault://", "secret-ref://", "k8s-secret://", "env://")
+_MLS_CARRIER_KEYS = ("security_label", "mls_label", "mls", "classification")
 _SENSITIVE_KEY_NAMES = {
     "password",
     "passwd",
@@ -25,8 +27,18 @@ _SENSITIVE_KEY_NAMES = {
     "refresh_token",
     "private_key",
     "client_secret",
+    "auth",
+    "authorization",
+    "dsn",
+    "database_url",
+    "connection_string",
+    "credential",
+    "credentials",
 }
-_GIT_CREDENTIAL_URL_RE = re.compile(r"https?://[^/\s:@]+:[^/\s@]+@[^\s\"']+")
+_GIT_CREDENTIAL_URL_RE = re.compile(
+    r"(?:https?|postgres(?:ql)?|mysql|mariadb|redis|rediss|amqps?|mongodb(?:\+srv)?|mssql|ftp|sftp|ssh)://[^/\s:@]+(?::[^/\s@]+)?@[^\s\"'<>]+",
+    re.IGNORECASE,
+)
 _RFC1918_RE = re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b")
 
 
@@ -189,21 +201,65 @@ def lint_staged_files(paths: list[Path], *, target_tier: str = "company") -> dic
     }
 
 
+def _extract_node_mls_label(
+    node: dict[str, Any],
+    registry: ClassificationPolicyRegistry,
+) -> tuple[SecurityLabel, bool]:
+    """Extract monotonic join across all MLS carriers on ``node``, failing closed to rank 100."""
+    label = SecurityLabel(0)
+    has_carrier = False
+    for key in _MLS_CARRIER_KEYS:
+        if key not in node or node.get(key) is None:
+            continue
+        has_carrier = True
+        try:
+            label = label.join(registry.resolve_label(node.get(key)))
+        except (ValueError, TypeError):
+            return SecurityLabel(100), True
+    return label, has_carrier
+
+
+def _merge_node_preserving_mls(
+    existing: dict[str, Any],
+    incoming: dict[str, Any],
+    *,
+    registry: ClassificationPolicyRegistry | None = None,
+) -> dict[str, Any]:
+    """Merge ``incoming`` onto ``existing`` while preserving the monotonic Bell-LaPadula high-water MLS label."""
+    reg = registry or ClassificationPolicyRegistry()
+    existing_label, existing_has = _extract_node_mls_label(existing, reg)
+    incoming_label, incoming_has = _extract_node_mls_label(incoming, reg)
+
+    merged = dict(existing)
+    merged.update(incoming)
+
+    if existing_has or incoming_has:
+        high_water = existing_label.join(incoming_label)
+        merged.pop("mls_label", None)
+        merged.pop("mls", None)
+        if "classification" in merged:
+            merged["classification"] = reg.band_for_rank(high_water.rank).name
+        merged["security_label"] = high_water.to_dict()
+    return merged
+
+
 def merge_personal_overlay(
     base_graph: dict[str, Any],
     personal_overlay: dict[str, Any],
 ) -> dict[str, Any]:
     """Merge a personal overlay onto company/group graph in memory without mutating base."""
+    reg = ClassificationPolicyRegistry()
     nodes_by_id: dict[str, dict[str, Any]] = {}
     for node in base_graph.get("nodes", []):
         if isinstance(node, dict) and node.get("id"):
             nodes_by_id[str(node["id"])] = dict(node)
     for node in personal_overlay.get("nodes", []):
         if isinstance(node, dict) and node.get("id"):
-            merged = dict(nodes_by_id.get(str(node["id"]), {}))
-            merged.update(node)
+            node_id = str(node["id"])
+            existing = nodes_by_id.get(node_id, {})
+            merged = _merge_node_preserving_mls(existing, node, registry=reg)
             merged.setdefault("tier", "personal")
-            nodes_by_id[str(node["id"])] = merged
+            nodes_by_id[node_id] = merged
 
     edge_keys: set[tuple[str, str, str]] = set()
     edges: list[dict[str, Any]] = []

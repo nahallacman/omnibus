@@ -27,6 +27,7 @@ WORKDIR /app
 
 COPY pyproject.toml README.md requirements.txt /app/
 COPY config/ /app/config/
+COPY plugin/ /app/plugin/
 COPY src/ /app/src/
 
 RUN umask 022 \
@@ -39,7 +40,7 @@ RUN umask 022 \
          PIP_FIND_LINKS="${FIND_LINKS}" pip install --no-cache-dir --find-links "${FIND_LINKS}" -r requirements.txt \
          && PIP_FIND_LINKS="${FIND_LINKS}" pip install --no-cache-dir --find-links "${FIND_LINKS}" --no-deps .; \
        fi \
-    && chmod -R a+rX /usr/local/lib/python3.11/site-packages /usr/local/bin \
+    && chmod -R a+rX /usr/local/lib/python3.11/site-packages /usr/local/bin /usr/local/share/omnibus-engine \
     && rm -rf /tmp/wheelhouse /app/build \
     && chown -R omnibus:omnibus /app /var/lib/omnibus
 

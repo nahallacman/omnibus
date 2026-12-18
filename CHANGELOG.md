@@ -1,5 +1,31 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Changelog
+
+## 2.2.0 (2026-12-18)
+
+### Features
+
+* **workflows:** add vendor-neutral tiered dispatch and portable context/dispatch guards 61609c9
+* **workflows:** add vendor-neutral workspace mount profiles and doctor --workspace bda0bbc
+* **opsec:** scrub doc leaks and add two-layer ci_verify scanner ab7436d
+
+### Bug Fixes
+
+* **tests:** isolate test_dispatch from user-home ~/.omnibus configs 87c7fb9
+
+## 2.1.1 (2026-12-17)
+
+### Bug Fixes
+
+* **docker:** copy plugin assets for wheel data-files build 93fcf37
+* **security:** harden Omnibus plugin, MCP boundaries, UX polish, and 0-token usage CLI 4f39602
+
+### Documentation
+
+* **audit:** add v2.1.0 integration, migration, hook, and venv audit 1308d5b
+* **prompt:** sync upstream AI_INTEGRATION_PROMPT tag refs (commit 5e43ea1) 1db1696
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 
 All notable changes to **Omnibus (`omnibus-engine`)** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/) and [Conventional Commits](https://www.conventionalcommits.org/).

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
@@ -24,7 +25,8 @@ class HerdrClient:
         self.base_url = base_url.rstrip("/")
         self._token = bearer_token.strip()
         self._fetcher = http_fetcher
-        self._guard = GitAndEgressGuard()
+        host = (urlparse(self.base_url).hostname or "").strip().lower().rstrip(".")
+        self._guard = GitAndEgressGuard(allowed_egress_hosts=frozenset({host}) if host else frozenset())
 
     def _get(self, path: str) -> dict[str, Any]:
         url = f"{self.base_url}{path}"

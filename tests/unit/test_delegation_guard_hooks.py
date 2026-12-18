@@ -44,9 +44,19 @@ _ALLOWED_AGY_POST_TOOL_KEYS = frozenset({"overwriteResult"})
 _ALLOWED_AGY_STOP_KEYS = frozenset({"decision", "reason"})
 
 
-def _base_agy_payload(root: Path, user_input: str, *, conv_id: str = "conv-main-01") -> dict[str, object]:
+def _base_agy_payload(
+    root: Path,
+    user_input: str,
+    *,
+    conv_id: str = "conv-main-01",
+    enable_hybrid: bool = True,
+) -> dict[str, object]:
     art_dir = root / "artifacts"
     art_dir.mkdir(parents=True, exist_ok=True)
+    harness_yaml = root / ".ai" / "harness.yaml"
+    if enable_hybrid and not harness_yaml.exists():
+        harness_yaml.parent.mkdir(parents=True, exist_ok=True)
+        harness_yaml.write_text("delegation:\n  mode: hybrid\n", encoding="utf-8", newline="\n")
     return {
         "conversationId": conv_id,
         "workspacePaths": [str(root)],
@@ -485,9 +495,12 @@ class DelegationGuardHooksTest(unittest.TestCase):
                 self.assertIn(expected_tool, post_grp["matcher"])
             self.assertEqual(post_grp["hooks"][0]["command"], "omnibus-hook post-tool-use --format antigravity")
 
-            # Static plugin/hooks.template.json stays in parity.
+            # Static plugin/hooks.template.json stays in structural & matcher parity (using python3 -m ...).
             tpl = json.loads((REPO_ROOT / "plugin" / "hooks.template.json").read_text(encoding="utf-8"))
-            self.assertEqual(tpl, cfg["hooks_payload"])
+            normalized_tpl = json.loads(
+                json.dumps(tpl).replace("python3 -m omnibus_engine.mcp.hooks", "omnibus-hook")
+            )
+            self.assertEqual(normalized_tpl, cfg["hooks_payload"])
 
             # apply_host_integration materializes hooks.json cleanly.
             out_dir = root / "agy_plugin"

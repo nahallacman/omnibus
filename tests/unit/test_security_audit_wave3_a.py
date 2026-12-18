@@ -343,7 +343,7 @@ class SecurityAuditWave3ATest(unittest.TestCase):
         t2.start()
         try:
             base = f"http://127.0.0.1:{redir_port}"
-            guard = GitAndEgressGuard()
+            guard = GitAndEgressGuard(allowed_egress_hosts=frozenset({"127.0.0.1"}))
 
             # 1. Direct guarded_urlopen blocks 302 redirect to AWS IMDS.
             req_imds = Request(f"{base}/redirect-imds")

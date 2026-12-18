@@ -351,7 +351,13 @@ class Wave3PartBSecurityAuditTests(unittest.TestCase):
                         reg.load_source("dns-rebind")
 
             # Custom redirect handler blocks redirects to IMDS/private IPs and strips Authorization cross-origin.
-            handler = _SafeRedirectHandler(reg._validate_http_target)
+            from omnibus_engine.security.harness_guard import GitAndEgressGuard
+
+            reg_redir = ExternalGraphRegistry(
+                cache_dir=Path(tmp),
+                egress_guard=GitAndEgressGuard(allowed_egress_hosts=frozenset({"graph.example.org", "cdn.example.org"})),
+            )
+            handler = _SafeRedirectHandler(reg_redir._validate_http_target)
             with patch("omnibus_engine.kg.external_graphs.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("169.254.169.254", 80))]):
                 with self.assertRaises(HarnessBoundaryError):
                     handler.redirect_request(
@@ -373,6 +379,17 @@ class Wave3PartBSecurityAuditTests(unittest.TestCase):
                 )
                 self.assertIsNotNone(redir)
                 self.assertFalse(redir.has_header("Authorization"))
+            # Unallowlisted redirect target is blocked fail-closed.
+            with patch("omnibus_engine.kg.external_graphs.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+                with self.assertRaises(HarnessBoundaryError):
+                    handler.redirect_request(
+                        Request("https://graph.example.org/kg.json"),
+                        None,
+                        302,
+                        "Found",
+                        {},
+                        "https://unconfigured.example.net/kg.json",
+                    )
 
             # Oversized payload rejected, valid payload cached, HTTP 304 returns cached payload cleanly.
             valid_doc = {"nodes": [{"id": "n1"}], "edges": []}

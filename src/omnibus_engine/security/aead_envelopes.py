@@ -158,13 +158,13 @@ class AEADEnvelopeStore:
     ) -> None:
         if not isinstance(master_key, (bytes, bytearray)) or len(master_key) < 16:
             raise ValueError("AEADEnvelopeStore master_key must be at least 16 bytes.")
-        # Require non-empty bytes whenever an optional lease_signing_key is configured.
-        if lease_signing_key is not None and (not isinstance(lease_signing_key, (bytes, bytearray)) or len(lease_signing_key) == 0):
-            raise ValueError("AEADEnvelopeStore lease_signing_key must be non-empty bytes.")
+        # Mandate a non-empty lease_signing_key so every lease is cryptographically verified.
+        if not isinstance(lease_signing_key, (bytes, bytearray)) or len(lease_signing_key) == 0:
+            raise ValueError("AEADEnvelopeStore requires a non-empty lease_signing_key.")
         self.root_dir = Path(root_dir)
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self._master_key = bytearray(master_key)
-        self._lease_signing_key = bytearray(lease_signing_key) if lease_signing_key is not None else None
+        self._lease_signing_key = bytearray(lease_signing_key)
         self._registry = registry or ClassificationPolicyRegistry()
         self._active_buffers: dict[str, list[bytearray]] = {}
         self._closed = False
@@ -205,18 +205,18 @@ class AEADEnvelopeStore:
         """Decrypt an object into a tracked RAM buffer after checking MLS lease signature and dominance."""
         if self._closed:
             raise RuntimeError("AEADEnvelopeStore has been zeroized and cannot be used.")
-        eff_signing_key = (
-            bytes(lease_signing_key)
-            if lease_signing_key is not None
-            else (bytes(self._lease_signing_key) if self._lease_signing_key is not None else None)
-        )
-        if eff_signing_key is not None:
-            if not verify_access_lease(lease, eff_signing_key):
-                raise LeaseExpiredError(
-                    f"MLS_LEASE_INVALID: Lease '{lease.lease_id}' failed HMAC verification or is expired."
-                )
-        elif lease.is_expired():
-            raise LeaseExpiredError(f"Lease '{lease.lease_id}' is expired.")
+        if lease_signing_key is not None:
+            if not isinstance(lease_signing_key, (bytes, bytearray)) or len(lease_signing_key) == 0:
+                raise ValueError("AEADEnvelopeStore lease_signing_key must be non-empty bytes.")
+            eff_signing_key = bytes(lease_signing_key)
+        else:
+            eff_signing_key = bytes(self._lease_signing_key)
+        if not eff_signing_key:
+            raise ValueError("AEADEnvelopeStore requires a non-empty lease_signing_key.")
+        if not verify_access_lease(lease, eff_signing_key):
+            raise LeaseExpiredError(
+                f"MLS_LEASE_INVALID: Lease '{lease.lease_id}' failed HMAC verification or is expired."
+            )
         target_path = self._envelope_path(object_id)
         if target_path.is_symlink():
             raise PermissionError(f"Refusing to read AEAD envelope through symlink '{target_path}'.")
@@ -247,8 +247,7 @@ class AEADEnvelopeStore:
         for lease_id in list(self._active_buffers.keys()):
             self.revoke_lease(lease_id)
         zeroize_bytearray(self._master_key)
-        if self._lease_signing_key is not None:
-            zeroize_bytearray(self._lease_signing_key)
+        zeroize_bytearray(self._lease_signing_key)
 
 
 class RemoteEnclaveStreamAdapter:
@@ -260,11 +259,11 @@ class RemoteEnclaveStreamAdapter:
         *,
         lease_signing_key: bytes | None = None,
     ) -> None:
-        # Require non-empty bytes whenever an optional lease_signing_key is configured.
-        if lease_signing_key is not None and (not isinstance(lease_signing_key, (bytes, bytearray)) or len(lease_signing_key) == 0):
-            raise ValueError("RemoteEnclaveStreamAdapter lease_signing_key must be non-empty bytes.")
+        # Mandate a non-empty lease_signing_key so every lease is cryptographically verified.
+        if not isinstance(lease_signing_key, (bytes, bytearray)) or len(lease_signing_key) == 0:
+            raise ValueError("RemoteEnclaveStreamAdapter requires a non-empty lease_signing_key.")
         self._fetcher = fetcher
-        self._lease_signing_key = bytes(lease_signing_key) if lease_signing_key is not None else None
+        self._lease_signing_key = bytes(lease_signing_key)
 
     def stream_object(
         self,
@@ -275,14 +274,18 @@ class RemoteEnclaveStreamAdapter:
         lease_signing_key: bytes | None = None,
     ) -> bytearray:
         """Fetch an enclave payload directly into a zeroizable ``bytearray`` without disk I/O."""
-        eff_key = lease_signing_key if lease_signing_key is not None else self._lease_signing_key
-        if eff_key is not None:
-            if not verify_access_lease(lease, eff_key):
-                raise LeaseExpiredError(
-                    f"MLS_LEASE_INVALID: Lease '{lease.lease_id}' failed HMAC verification or is expired."
-                )
-        elif lease.is_expired():
-            raise LeaseExpiredError(f"Lease '{lease.lease_id}' is expired.")
+        if lease_signing_key is not None:
+            if not isinstance(lease_signing_key, (bytes, bytearray)) or len(lease_signing_key) == 0:
+                raise ValueError("RemoteEnclaveStreamAdapter lease_signing_key must be non-empty bytes.")
+            eff_signing_key = bytes(lease_signing_key)
+        else:
+            eff_signing_key = self._lease_signing_key
+        if not eff_signing_key:
+            raise ValueError("RemoteEnclaveStreamAdapter requires a non-empty lease_signing_key.")
+        if not verify_access_lease(lease, eff_signing_key):
+            raise LeaseExpiredError(
+                f"MLS_LEASE_INVALID: Lease '{lease.lease_id}' failed HMAC verification or is expired."
+            )
         if not lease.effective_label.dominates(label):
             raise MLSViolationError(
                 f"MLS_ENCLAVE_DENIED: Lease does not dominate remote object label {label.to_dict()}."

@@ -85,14 +85,14 @@ class SecurityAndGuardsTest(unittest.TestCase):
     def test_aead_envelope_store_and_zeroization(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             master = b"m" * 32
-            store = AEADEnvelopeStore(Path(tmp) / "envelopes", master)
+            key = b"s" * 32
+            store = AEADEnvelopeStore(Path(tmp) / "envelopes", master, lease_signing_key=key)
             conf = SecurityLabel(25, frozenset({"ops"}))
             store.put("obj-1", {"secret": "classified-diagram"}, conf)
 
             with self.assertRaises(MLSViolationError):
                 store.put("obj-top", b"top-secret", SecurityLabel(45))
 
-            key = b"s" * 32
             lease = issue_access_lease(
                 subject="alice",
                 user_clearance=SecurityLabel(30, frozenset({"ops"})),

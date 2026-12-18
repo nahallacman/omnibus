@@ -18,6 +18,7 @@ import yaml
 from omnibus_engine.harvesters.registry import HarvestContext, HarvesterPlugin, HarvestResult
 from omnibus_engine.kg.graph import SPATIAL_DOMAINS, compute_graph_revision
 from omnibus_engine.security.boundary_linter import sanitize_git_url, scrub_graph_credentials
+from omnibus_engine.security.capsules import redact_dlp_secrets
 from omnibus_engine.security.mls_lattice import SecurityLabel
 
 DEFAULT_OBSIDIAN_EXCLUDE_DIRS: frozenset[str] = frozenset({".obsidian", ".trash", ".git", "Private", "private", "node_modules"})
@@ -42,7 +43,8 @@ _INLINE_TAG_RE = re.compile(r"(?:^|(?<=[\s(\[,]))#([A-Za-z_][A-Za-z0-9_/\-]{0,63
 _WIKILINK_RE = re.compile(r"\[\[([^\[\]\n]+)\]\]")
 _MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\n]+)\)")
 _H1_HEADING_RE = re.compile(r"(?m)^#[ \t]+(.+?)[ \t]*#*[ \t]*$")
-_URI_CRED_RE = re.compile(r"([a-z][a-z0-9+.\-]*://)[^/\s:@]+:[^/\s@]+@", re.IGNORECASE)
+_URI_CRED_RE = re.compile(r"([a-z][a-z0-9+.\-]*://)[^/\s:@]+(?::[^/\s@]+)?@", re.IGNORECASE)
+_UNSAFE_URL_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f()\[\]<>\"'`]")
 _SECRET_REDACTORS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?", re.DOTALL), "[REDACTED_PRIVATE_KEY]"),
     (re.compile(r"\bglpat-[A-Za-z0-9_\-]{8,}\b"), "[REDACTED_TOKEN]"),
@@ -66,6 +68,7 @@ def _slugify_rel(rel_posix: str) -> str:
 def _redact_secrets(text: str) -> str:
     """Scrub embedded credentials, bearer tokens, API keys, and PEM blocks from text."""
     cleaned = _URI_CRED_RE.sub(r"\1", str(scrub_graph_credentials(text or "")))
+    cleaned = redact_dlp_secrets(cleaned)
     for pattern, replacement in _SECRET_REDACTORS:
         cleaned = pattern.sub(replacement, cleaned)
     return cleaned
@@ -200,6 +203,8 @@ def _sanitize_primary_url(raw_url: Any) -> tuple[str, str | None]:
     text = str(raw_url or "").strip()
     if not text:
         return "", None
+    if _UNSAFE_URL_CHARS_RE.search(text):
+        return "", "Rejected primary_url containing unsafe whitespace, control, or Markdown characters."
     parsed = urlparse(text)
     # Enforce strict http/https scheme allowlist and non-empty netloc before accepting primary_url.
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
@@ -306,15 +311,21 @@ def _parse_markdown_note(
     redacted_aliases = [
         _redact_secrets(a) for a in dict.fromkeys(_coerce_str_list(fm.get("aliases")) + _coerce_str_list(fm.get("alias")))
     ]
+    redacted_tags = [
+        rt for t in sorted(set(fm_tags + inline_tags)) if (rt := _redact_secrets(t))
+    ]
+    redacted_brain_refs = [
+        _redact_secrets(r) for r in dict.fromkeys(_coerce_str_list(fm.get("brain_refs")))
+    ]
     return {
         "label": _redact_secrets(raw_title) or note_file.stem,
         "kind": raw_kind if raw_kind in _SAFE_NOTE_KINDS else "knowledge_article",
         "domain": raw_domain if raw_domain in _VALID_DOMAINS else "processes_workflows",
         "status": raw_status if _SAFE_STATUS_RE.fullmatch(raw_status) else "healthy",
         "summary": _extract_summary(fm, body), "primary_url": primary_url,
-        "tags": sorted(set(fm_tags + inline_tags)),
+        "tags": redacted_tags,
         "aliases": redacted_aliases,
-        "brain_refs": list(dict.fromkeys(_coerce_str_list(fm.get("brain_refs")))),
+        "brain_refs": redacted_brain_refs,
         "security_label": _parse_mls_label(fm), "wikilinks": wikilinks, "md_links": md_links, "warnings": warnings,
     }
 

@@ -129,8 +129,20 @@
   .badge.group { color: #d2a8ff; border-color: #8957e5; }
   .badge.personal { color: #5eead4; border-color: #14b8a6; }
   .badge.project, .badge.project_local { color: #7ee787; border-color: #2ea043; }
+  select {
+    background: var(--bg2);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 9px;
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+  select:focus { outline: none; border-color: var(--accent); }
   .badge.lock { color: #f2cc60; border-color: #d29922; }
   .badge.override { color: #56d364; border-color: #2ea043; }
+  .badge.error { color: var(--red); border-color: var(--red); background: rgba(248, 81, 73, 0.12); }
+  .badge.warn, .badge.pending { color: var(--amber); border-color: var(--amber); background: rgba(210, 153, 34, 0.12); }
   .badge.conn-connecting { color: var(--fg2); border-color: var(--border); }
   .badge.conn-connected { color: var(--green); border-color: #2ea043; }
   .badge.conn-preview { color: var(--amber); border-color: #d29922; }
@@ -265,10 +277,25 @@
   <section class="panel" id="panel-sources">
     <div class="row">
       <input id="srcIdInput" type="text" placeholder="Source ID (e.g. team-repo or work-4layer)">
-      <input id="srcPathInput" type="text" placeholder="Local repo / vault / docs path">
-      <button class="secondary" id="addGitSrcBtn" type="button">Add Git Repo</button>
-      <button class="primary" id="syncAllSourcesBtn" type="button">Sync All Sources</button>
+      <select id="srcTypeSelect" aria-label="Source type">
+        <option value="git_repo">git_repo</option>
+        <option value="git_layers">git_layers</option>
+        <option value="obsidian_vault">obsidian_vault</option>
+        <option value="markdown_docs">markdown_docs</option>
+      </select>
+      <select id="srcTierSelect" aria-label="Target tier">
+        <option value="personal">personal</option>
+        <option value="group">group</option>
+        <option value="company">company</option>
+      </select>
     </div>
+    <div class="row">
+      <input id="srcPathInput" type="text" placeholder="Local repo / vault / docs path">
+      <button class="primary" id="addGitSrcBtn" type="button">Generate CLI Add Command</button>
+      <button class="secondary" id="syncAllSourcesBtn" type="button">Sync All Sources</button>
+      <button class="secondary" id="refreshSourcesBtn" type="button">Refresh Sources</button>
+    </div>
+    <div class="rel-drawer" id="srcCliDrawer"></div>
     <div class="kpi-grid" id="sourcesKpis"></div>
     <div class="card-list" id="sourcesList"></div>
     <div class="hop-title">Extensible Harvester Plugins</div>
@@ -312,6 +339,7 @@
   let nextId = 1;
   let hydrated = false;
   let mcpConnected = false;
+  let activeTab = "overrides";
   let currentVaultRoot = "";
   let hostCaps = {};
   const pending = new Map();
@@ -425,7 +453,7 @@
     }).catch(function (err) {
       const msg = (err && err.message) ? err.message : String(err || "MCP tool request failed.");
       const hint = msg.indexOf("Unknown") >= 0 || msg.indexOf("not found") >= 0
-        ? " — reload the Omnibus MCP server in Customizations (Off -> On) to load the latest tools."
+        ? " — restart or reload the Omnibus MCP server in your AI client to load the latest tools."
         : "";
       showError(name + ": " + msg + hint);
       return { ok: false, error: msg + hint };
@@ -899,6 +927,58 @@
     });
   }
 
+  function shellQuote(val) {
+    const s = String(val || "");
+    if (!s) return "''";
+    if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s)) return s;
+    return "'" + s.replace(/'/g, "'\\''") + "'";
+  }
+
+  function showSourceCliCommand(title, cmd) {
+    const drawer = document.getElementById("srcCliDrawer");
+    if (!drawer) return;
+    clear(drawer);
+    drawer.classList.add("active");
+    const top = el("div", "card-top");
+    top.appendChild(el("div", "card-title", title));
+    const closeBtn = el("button", "action-btn", "Close");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", function () { drawer.classList.remove("active"); });
+    top.appendChild(closeBtn);
+    drawer.appendChild(top);
+    drawer.appendChild(el("div", "card-desc", "Source registration and sync are CLI-only (read-only MCP governance). Run this command in your terminal, then click Refresh Sources:"));
+    drawer.appendChild(el("pre", "preview-excerpt", cmd));
+    const actions = el("div", "card-actions");
+    const copyBtn = el("button", "action-btn", "Copy Command");
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", function () {
+      copyWithFeedback(copyBtn, cmd, "Copy Command");
+    });
+    actions.appendChild(copyBtn);
+    drawer.appendChild(actions);
+    setStatus("CLI command ready: " + cmd);
+  }
+
+  function buildAddSourceCommand(sid, stype, stier, spath) {
+    const type = stype || "git_repo";
+    const tier = stier || "personal";
+    const parts = [
+      "omnibus sources add",
+      "--id", shellQuote(sid),
+      "--type", shellQuote(type),
+      "--tier", shellQuote(tier)
+    ];
+    if (type === "git_layers") {
+      const layerFlag = (tier === "company" || tier === "group" || tier === "personal" || tier === "project")
+        ? "--" + tier
+        : "--personal";
+      parts.push(layerFlag, shellQuote(spath));
+    } else {
+      parts.push("--path", shellQuote(spath));
+    }
+    return parts.join(" ");
+  }
+
   function renderSources(data) {
     const kpis = document.getElementById("sourcesKpis");
     const list = document.getElementById("sourcesList");
@@ -907,7 +987,7 @@
     clear(list);
     clear(typesBox);
     if (!data || data.ok === false) {
-      list.appendChild(el("div", "empty", "Click Sync All Sources or add a 4-layer Git repo / Obsidian source above."));
+      list.appendChild(el("div", "empty", "Click Refresh Sources or generate a CLI command above to register a 4-layer Git repo / Obsidian source."));
       return;
     }
     const corpus = data.corpus || {};
@@ -918,7 +998,7 @@
 
     const sources = data.sources || [];
     if (!sources.length) {
-      list.appendChild(el("div", "empty", "No external sources registered yet. Use `omnibus sources add` or Add Git Repo above."));
+      list.appendChild(el("div", "empty", "No external sources registered yet. Use `omnibus sources add` or Generate CLI Add Command above."));
     } else {
       sources.forEach(function (src) {
         const card = el("div", "card");
@@ -927,7 +1007,11 @@
         const badges = el("div");
         badges.appendChild(el("span", "badge " + (src.tier || "company"), src.tier || "company"));
         badges.appendChild(document.createTextNode(" "));
-        badges.appendChild(el("span", "badge override", src.last_status || "pending"));
+        const rawStatus = String(src.last_status || "pending").toLowerCase();
+        const statusCls = (rawStatus === "error" || rawStatus === "failed")
+          ? "badge error"
+          : ((rawStatus === "pending" || !rawStatus) ? "badge warn" : "badge override");
+        badges.appendChild(el("span", statusCls, src.last_status || "pending"));
         top.appendChild(badges);
         card.appendChild(top);
         const st = src.last_stats || {};
@@ -936,9 +1020,9 @@
         const syncBtn = el("button", "action-btn", "Sync Source");
         syncBtn.type = "button";
         syncBtn.addEventListener("click", function () {
-          callTool("omnibus_sources", { action: "sync", id: src.id }).then(function () {
-            return callTool("omnibus_sources", { action: "list" }).then(renderSources);
-          });
+          showError("");
+          const cmd = "omnibus sources sync --id " + shellQuote(src.id);
+          showSourceCliCommand("Sync Source: " + src.id, cmd);
         });
         actions.appendChild(syncBtn);
         card.appendChild(actions);
@@ -988,6 +1072,8 @@
   }
 
   function switchTab(name) {
+    if (!name) return;
+    activeTab = name;
     document.querySelectorAll(".tab").forEach(function (btn) {
       btn.classList.toggle("active", btn.getAttribute("data-tab") === name);
     });
@@ -1000,6 +1086,7 @@
     if (!data || data.ok === false) return;
     hydrated = true;
     if (data.tab) switchTab(data.tab);
+    else switchTab(activeTab);
     if (data.overrides) renderOverrides(data.overrides);
     if (data.sources) renderSources(data.sources);
     if (data.recent_matches) renderGraph(data.recent_matches);
@@ -1088,37 +1175,44 @@
   bindEnterKey("vaultInput", triggerBrowse);
   document.getElementById("addGitSrcBtn").addEventListener("click", function () {
     const sid = document.getElementById("srcIdInput").value.trim();
+    const typeEl = document.getElementById("srcTypeSelect");
+    const tierEl = document.getElementById("srcTierSelect");
+    const stype = typeEl ? typeEl.value : "git_repo";
+    const stier = tierEl ? tierEl.value : "personal";
     const spath = document.getElementById("srcPathInput").value.trim();
-    if (!sid || !spath) { showError("Enter both a Source ID and a local repository path."); return; }
-    callTool("omnibus_sources", { action: "add", id: sid, type: "git_repo", tier: "company", config: { path: spath } }).then(function (r) {
-      if (r && r.ok !== false) {
-        return callTool("omnibus_sources", { action: "sync", id: sid }).then(function () {
-          return callTool("omnibus_sources", { action: "list" }).then(renderSources);
-        });
-      }
-    });
+    if (!sid || !spath) { showError("Enter both a Source ID and a local path."); return; }
+    showError("");
+    const cmd = buildAddSourceCommand(sid, stype, stier, spath);
+    showSourceCliCommand("Add Source CLI Command: " + sid, cmd);
   });
   document.getElementById("syncAllSourcesBtn").addEventListener("click", function () {
-    callTool("omnibus_sources", { action: "sync" }).then(function () {
-      return callTool("omnibus_sources", { action: "list" }).then(renderSources);
-    });
+    showError("");
+    showSourceCliCommand("Sync All Sources CLI Command", "omnibus sources sync");
   });
+  const refreshSourcesBtn = document.getElementById("refreshSourcesBtn");
+  if (refreshSourcesBtn) {
+    refreshSourcesBtn.addEventListener("click", function () {
+      callTool("omnibus_sources", { action: "list" }).then(renderSources);
+    });
+  }
   document.getElementById("harvestBtn").addEventListener("click", function () {
     const v = document.getElementById("vaultInput").value.trim();
     if (!v) { showError("Select a detected vault or click Browse to pick a folder first."); return; }
     callTool("omnibus_harvest_obsidian", { vault: v }).then(renderObsidian);
   });
   document.getElementById("refreshBtn").addEventListener("click", function () {
-    callTool("omnibus_open_inspector", {}).then(applyInspectorData);
+    callTool("omnibus_open_inspector", { tab: activeTab }).then(applyInspectorData);
   });
   document.addEventListener("keydown", function (event) {
     if (event.key === "Escape") {
       const askDrawer = document.getElementById("askDrawer");
       const relDrawer = document.getElementById("relDrawer");
       const notePreview = document.getElementById("notePreview");
+      const srcCliDrawer = document.getElementById("srcCliDrawer");
       if (askDrawer) askDrawer.classList.remove("active");
       if (relDrawer) relDrawer.classList.remove("active");
       if (notePreview) notePreview.classList.remove("active");
+      if (srcCliDrawer) srcCliDrawer.classList.remove("active");
     }
   });
 

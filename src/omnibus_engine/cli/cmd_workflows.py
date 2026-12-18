@@ -17,6 +17,7 @@ from omnibus_engine.platform.tier_storage import resolve_runtime_data_dir
 from omnibus_engine.security.mls_lattice import SecurityLabel
 from omnibus_engine.skills.project_layer import OverrideConsentRegistry, compile_project_slot
 from omnibus_engine.store.factory import create_store, read_json_safe
+from omnibus_engine.workflows.dispatch import build_dispatch_plan
 from omnibus_engine.workflows.standup import (
     append_daily_log_entry,
     collect_agent_token_usage,
@@ -127,6 +128,22 @@ def register_workflow_commands(subparsers: Any) -> None:
     p_tok = subparsers.add_parser("tokens", help="Summarize Omnibus MCP context & corpus token savings telemetry.")
     p_tok.add_argument("--data-dir", default=None)
     p_tok.set_defaults(handler=_cmd_tokens)
+
+    # -- dispatch ----------------------------------------------------------
+    p_disp = subparsers.add_parser("dispatch", help="Select tier, isolate env/mounts, and dispatch a task worker.")
+    p_disp.add_argument("task_id", help="Task ID to dispatch.")
+    p_disp.add_argument("--tier", default=None, help="Explicit dispatch tier (T0, T1, T2, or gated T3).")
+    p_disp.add_argument("--profile", default=None, help="Workspace mount profile (worker_code, worker_review, worker_kg, orchestrator).")
+    p_disp.add_argument("--escalate", default=None, help="Explicit escalation reason unlocking gated T3 dispatch.")
+    p_disp.add_argument("--worktree", nargs="?", const=True, default=False, help="Create or target a git worktree path for worker isolation.")
+    p_disp.add_argument("--dry-run", action="store_true", help="Emit dispatch plan without creating worktree or launching Herdr.")
+    p_disp.add_argument("--no-focus", action="store_true", help="Launch worker pane without stealing focus.")
+    p_disp.add_argument("--config", default=None, help="Optional explicit dispatch-tiers.json path.")
+    p_disp.add_argument("--workspace-dir", default=None, help="Repository root directory for worktree/mount resolution.")
+    p_disp.add_argument("--title", default="", help="Optional task title override when task is not in the state store.")
+    p_disp.add_argument("--priority", default="", help="Optional task priority override (e.g. P0, P1).")
+    p_disp.add_argument("--scope", action="append", default=[], help="Optional locked scope path (repeatable).")
+    p_disp.set_defaults(handler=_cmd_dispatch)
 
 
 def _consent_path(explicit: str | None) -> Path:
@@ -278,3 +295,36 @@ def _cmd_log_list(args: argparse.Namespace) -> int:
 
 def _cmd_tokens(args: argparse.Namespace) -> int:
     return _emit(collect_agent_token_usage(data_dir=Path(args.data_dir) if args.data_dir else None))
+
+
+def _cmd_dispatch(args: argparse.Namespace) -> int:
+    store = None
+    try:
+        store = create_store(args.dsn)
+    except OSError:
+        if not args.dry_run:
+            raise
+    try:
+        plan = build_dispatch_plan(
+            args.task_id,
+            store=store,
+            requested_tier=args.tier,
+            profile=args.profile,
+            escalate=args.escalate,
+            worktree=args.worktree,
+            dry_run=bool(args.dry_run),
+            focus=not bool(args.no_focus),
+            scope_paths=args.scope,
+            priority=args.priority,
+            title=args.title,
+            config_path=args.config,
+            workspace_dir=args.workspace_dir,
+        )
+        _emit(plan)
+        return 0 if plan.get("ok") else 1
+    except ValueError as exc:
+        _emit({"ok": False, "task_id": args.task_id, "error": str(exc)})
+        return 1
+    finally:
+        if store is not None:
+            store.close()

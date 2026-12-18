@@ -176,30 +176,37 @@ def run_empirical_benchmark() -> dict[str, Any]:
         tools_resp, tools_ms = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         ui_resp, ui_ms = rpc({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "ui://omnibus/app.html"}})
 
-        # Register and sync 4-layer Git repos + Obsidian vault through the extensible omnibus_sources MCP tool.
-        rpc({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "omnibus_sources",
-                "arguments": {"action": "add", "id": "work-4layer-git", "type": "git_layers", "config": layer_dirs},
-            },
+        # Register and sync 4-layer Git repos + Obsidian vault via Python API (MCP omnibus_sources is read-only).
+        from omnibus_engine.harvesters.sources import register_source, sync_sources
+        from omnibus_engine.harvesters.vault_browser import remember_obsidian_vault
+
+        saved_env = {k: os.environ.get(k) for k in ("OMNIBUS_HOME", "OMNIBUS_TIERS_DIR", "OMNIBUS_DATA_DIR", "BRAIN_HOME")}
+        os.environ.update({
+            "OMNIBUS_HOME": str(home),
+            "OMNIBUS_TIERS_DIR": str(tiers),
+            "OMNIBUS_DATA_DIR": str(data_dir),
+            "BRAIN_HOME": str(home),
         })
+        try:
+            remember_obsidian_vault(vault, home=home)
+            register_source(source_id="work-4layer-git", source_type="git_layers", config=layer_dirs, home=home)
+            register_source(source_id="work-obsidian", source_type="obsidian_vault", config={"vault": str(vault)}, home=home)
+            t_sync = time.perf_counter()
+            src_sync_data = sync_sources(home=home)
+            src_sync_ms = round((time.perf_counter() - t_sync) * 1000.0, 2)
+        finally:
+            for k, old_v in saved_env.items():
+                if old_v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_v
+
+        # Verify read-only MCP omnibus_sources list works cleanly.
         rpc({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "omnibus_sources",
-                "arguments": {"action": "add", "id": "work-obsidian", "type": "obsidian_vault", "config": {"vault": str(vault)}},
-            },
-        })
-        src_sync_resp, src_sync_ms = rpc({
             "jsonrpc": "2.0",
             "id": 6,
             "method": "tools/call",
-            "params": {"name": "omnibus_sources", "arguments": {"action": "sync"}},
+            "params": {"name": "omnibus_sources", "arguments": {"action": "list"}},
         })
 
         query_latencies: list[float] = []
@@ -307,7 +314,6 @@ def run_empirical_benchmark() -> dict[str, Any]:
 
         ov_data = ov_resp["result"]["structuredContent"]
         obs_data = obs_resp["result"]["structuredContent"]
-        src_sync_data = src_sync_resp["result"]["structuredContent"]
         corpus_info = src_sync_data.get("corpus") or {}
         ledger_summary = met_resp["result"]["structuredContent"]
         ui_html = ui_resp["result"]["contents"][0]["text"]

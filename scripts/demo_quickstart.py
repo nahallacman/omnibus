@@ -283,8 +283,11 @@ def run_demo() -> dict[str, Any]:
                 else 0.0
             )
 
-            canary_res = query_unified_knowledge("PRIVATE_CANARY_EXCLUDED", home=demo_home)
-            redaction_res = query_unified_knowledge("Redaction Proof", home=demo_home)
+            from omnibus_engine.security.mls_lattice import SecurityLabel
+
+            demo_clearance = SecurityLabel(10)
+            canary_res = query_unified_knowledge("PRIVATE_CANARY_EXCLUDED", home=demo_home, clearance=demo_clearance)
+            redaction_res = query_unified_knowledge("Redaction Proof", home=demo_home, clearance=demo_clearance)
             redaction_node = next(
                 (n for n in redaction_res["matched_nodes"] if str(n.get("id", "")).endswith("redaction_proof")),
                 None,

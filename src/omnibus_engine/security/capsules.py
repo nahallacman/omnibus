@@ -14,13 +14,36 @@ from omnibus_engine.security.mls_lattice import MLSViolationError, SecurityLabel
 
 _DLP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")),
-    ("gitlab_pat", re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}\b")),
-    ("github_pat", re.compile(r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{16,})\b")),
+    ("gitlab_pat", re.compile(r"\bglpat-[A-Za-z0-9_\-]{8,}\b")),
+    ("github_pat", re.compile(r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,})\b")),
     ("ai_api_key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{12,}\b")),
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b")),
-    ("generic_bearer_secret", re.compile(r"(?i)authorization\s*:\s*bearer\s+[A-Za-z0-9._\-+/=]{24,}")),
+    ("gcp_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b")),
+    ("vault_token", re.compile(r"\b(?:hvs|hvb|hvr)\.[A-Za-z0-9_\-]{16,}\b")),
+    ("pypi_token", re.compile(r"\bpypi-[A-Za-z0-9_\-]{20,}\b")),
+    ("npm_token", re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b")),
+    (
+        "azure_sas",
+        re.compile(r"(?i)(?:sv=\d{4}-\d{2}-\d{2}&[^\s\"']*sig=[A-Za-z0-9%+/=]{16,}|SharedAccessSignature\s+sr=[^\s\"']+)"),
+    ),
+    ("generic_bearer_secret", re.compile(r"(?i)(?:authorization\s*:\s*)?bearer\s+[A-Za-z0-9._\-+/=]{12,}")),
+    ("basic_auth_header", re.compile(r"(?i)authorization\s*:\s*basic\s+[A-Za-z0-9+/=]{8,}")),
 )
+DLP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _DLP_PATTERNS
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)?",
+    re.DOTALL,
+)
+_DLP_REDACTION_REPLACEHOLDERS: dict[str, str] = {
+    "private_key_block": "[REDACTED_PRIVATE_KEY]",
+    "aws_access_key": "[REDACTED_AWS_KEY]",
+    "ai_api_key": "[REDACTED_KEY]",
+    "gcp_api_key": "[REDACTED_KEY]",
+    "generic_bearer_secret": "Bearer [REDACTED]",
+    "basic_auth_header": "Authorization: Basic [REDACTED]",
+}
 _UNSAFE_CAPSULE_CHARS = frozenset({"|", "\r", "\n", "\x00"})
 
 
@@ -31,6 +54,17 @@ def scan_payload_for_dlp(text: str) -> list[dict[str, str]]:
         if pattern.search(text):
             findings.append({"rule": rule_name, "severity": "critical"})
     return findings
+
+
+def redact_dlp_secrets(text: str) -> str:
+    """Redact multi-line private key blocks and all known DLP secret patterns from ``text``."""
+    redacted = _PRIVATE_KEY_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    for rule_name, pattern in _DLP_PATTERNS:
+        if rule_name == "private_key_block":
+            continue
+        replacement = _DLP_REDACTION_REPLACEHOLDERS.get(rule_name, "[REDACTED_TOKEN]")
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
 
 
 class SessionTaintTracker:

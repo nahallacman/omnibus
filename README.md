@@ -55,11 +55,12 @@ flowchart LR
 | :--- | :--- |
 | **Hierarchical Override Precedence** | Compiles `company` (`1`) < `group` (`2`) < `personal` (`3`) < `project .ai/` (`4`) < `project_local .ai/local/` (`5`) deterministically—teams and individuals can override company defaults for their specific area while `non_overridable` security baselines stay pinned. |
 | **Bell-LaPadula MLS Lattice & Storage Isolation** | Enforces `(rank 0-50, compartments)` dominance across nodes and skills (`src/omnibus_engine/security/mls_lattice.py`). Central sync filters slices server-side, stores ranks `< 40` in AES-256-GCM HKDF envelopes (`cryptography`), and streams ranks `>= 40` in memory only. |
-| **System-1 Decision Tree Natural-Language Q&A** | Dynamically compiles a calibrated System-1 Decision Tree (`src/omnibus_engine/kg/system1_nl.py`) directly from your harvested sources, routing natural-language questions (`omnibus_ask`, `omnibus kg ask`, and `omnibus_query`) across blast radius, incident triage, runbooks, ownership, and governance overrides with logistic-sigmoid confidence + Shannon entropy `H(p)` at **`0` LLM tokens**, fail-closed System-2 escalation hints, a pluggable `register_predicate_scorer` hook, and automatic optional `meshworks` triage enrichment. |
-| **Extensible Multi-Source Harvesters & Vault Browser** | Unifies **4-layer Git repos** (`company` < `group` < `personal` < `project .ai/`), **Obsidian vaults** (`omnibus kg vaults`, `omnibus_browse_vault`), Markdown docs/ADRs, and ready-to-enable **Kubernetes / GitLab / Backstage** connectors behind one `HarvesterPlugin` contract + Python `omnibus.harvesters` entry points (`omnibus sources add\|sync`), tracking exact raw-corpus bytes indexed so `omnibus_metrics` proves >98% lookup token savings. |
-| **Zero-Lock-In Multi-Host Integration** | Core capabilities run standalone (with **Meshworks optional but recommended** via `pip install "omnibus-engine[meshworks]"`) over **open stdio MCP**, **SEP-1865 MCP App UI**, and **auto-detecting stdlib hooks** (`omnibus-hook --format auto\|generic\|claude-code\|cursor\|antigravity`). Thin adapters wire **VS Code, Cursor, Claude Code, Codex CLI, Antigravity (CLI & GUI), or standalone shells** in one command (`omnibus integrate <host>`). |
+| **Deterministic Natural-Language Router (`omnibus_ask`)** | Runs a **fast deterministic zero-LLM keyword + graph router** (`src/omnibus_engine/kg/system1_nl.py`) compiled directly from your harvested sources, routing natural-language questions (`omnibus_ask`, `omnibus kg ask`, and `omnibus_query`) across blast radius, incident triage, runbooks, ownership, and governance overrides at **`0` LLM tokens**, with fail-closed escalation hints, a pluggable `register_predicate_scorer` hook, and automatic optional `meshworks` triage enrichment. |
+| **Extensible Multi-Source Harvesters & Vault Browser** | Unifies **4-layer Git repos** (`company` < `group` < `personal` < `project .ai/`), **Obsidian vaults** (`omnibus kg vaults`, `omnibus_browse_vault`), Markdown docs/ADRs, and ready-to-enable **Kubernetes / GitLab / Backstage** connectors behind one `HarvesterPlugin` contract + Python `omnibus.harvesters` entry points (`omnibus sources add\|sync`), tracking raw-corpus bytes indexed so `omnibus_metrics` measures **bounded MCP query slices vs. loading full raw multi-tier KG JSON or raw skill corpora into context**. |
+| **Zero-Lock-In Multi-Host Integration** | Core capabilities run standalone (with **Meshworks optional but recommended** via `pip install "omnibus-engine[meshworks]"`) over **open stdio MCP**, **SEP-1865 MCP App UI**, and **auto-detecting stdlib hooks** (`omnibus-hook --format auto\|generic\|claude-code\|cursor\|antigravity`). Thin adapters wire **VS Code, Cursor, Claude Code, Codex CLI, Antigravity (CLI & GUI), or standalone shells** via `omnibus integrate <host>` (pinning your active Python interpreter by default via `--pin-python` with non-destructive JSON/TOML config merges) and remove cleanly via `omnibus uninstall <host>`. The optional side-task delegation hook (`delegation_guard`) is **OFF by default** (`enabled: false`, `mode: off`) and opt-in via `.ai/harness.yaml` (`delegation:`) or `OMNIBUS_HOME/config.json`. |
 | **Multi-Replica Ready & Air-Gap Verified** | Pluggable `SQLiteStore` (WAL) and `PostgresStore` (advisory locks), pluggable `K8s TokenReview` + `OIDC JWKS` + constant-time bearer auth, Backstage `v1alpha1` YAML export, and sub-second air-gapped unit tests (`meshworks.airgap.enforce_airgap_socket_trap()`). |
-| **Tool-Repo Data Separation** | Fails closed (`TOOL_REPO_KG_WRITE_BLOCKED`) if any mutation targets a code repository—keeping real organizational knowledge outside source repos under `OMNIBUS_HOME` (`~/.omnibus`). |
+| **Tool-Repo Data Separation & Least-Privilege MCP** | Fails closed (`TOOL_REPO_KG_WRITE_BLOCKED`) if any mutation targets a code repository—keeping real organizational knowledge outside source repos under `OMNIBUS_HOME` (`~/.omnibus`). MCP reads enforce cloud clearance `< 20`, MCP writes stay local to `personal` or enqueue proposals via `omnibus_queue(action="enqueue")`, and `group`/`company` queue approvals (`omnibus kg queue approve\|reject`) and `omnibus sources add\|sync` run via human CLI. |
+| **0-Token Weekly Usage & Complexity CLI** | Pure-stdlib `omnibus usage report` and `omnibus usage annotate` track weekly usage and task complexity at **`0` LLM tokens**, maintaining Tooling vs. Data separation under `~/.omnibus/data/` (or `$OMNIBUS_DATA_DIR`, `$OMNIBUS_HOME/data`, `$XDG_DATA_HOME/omnibus/`). |
 
 ---
 
@@ -77,7 +78,7 @@ In a single command, it bootstraps local tiers, proves legal skill overrides alo
 
 ### 1. Local Standalone Mode (Python `>= 3.11`)
 
-Core Omnibus installs standalone from standard PyPI dependencies alone (`meshworks` is **optional but recommended** via `.[meshworks]` for model casting, System 1 triage, and air-gap benchmark extras):
+Core Omnibus installs standalone from standard PyPI dependencies alone (`meshworks` is **optional but recommended** via `.[meshworks]` for model casting, triage enrichment, and air-gap benchmark extras):
 
 ```bash
 # Install Omnibus standalone (or `pip install -e ".[full]"` with recommended Meshworks + API server)
@@ -86,7 +87,7 @@ pip install -e .
 # Bootstrap isolated local workstation storage under ~/.omnibus
 omnibus init --mode local
 
-# Register & sync multiple sources (start with 4-layer Git repos + Obsidian; add K8s & GitLab anytime)
+# Register & sync multiple sources via human CLI (4-layer Git repos + Obsidian; add K8s & GitLab anytime)
 omnibus sources types
 omnibus sources add --id work-4layer --type git_layers \
   --company /path/to/company-repo --group /path/to/team-repo \
@@ -94,7 +95,7 @@ omnibus sources add --id work-4layer --type git_layers \
 omnibus sources add --id my-vault --type obsidian_vault --path examples/sample-vault
 omnibus sources sync
 
-# System-1 natural-language Ask, bounded queries, 2-hop relations, OpsCryer deep links, and tier validation
+# Fast deterministic zero-LLM Ask, bounded queries, 2-hop relations, OpsCryer deep links, and tier validation
 omnibus kg status
 omnibus kg ask "How do we rotate TLS certs for payments?"
 omnibus kg query "payments-api" --limit 8
@@ -124,7 +125,7 @@ GUI MCP hosts also expose an interactive **Vault Browser** inside the SEP-1865 I
 
 ### 3. Connect Any AI Client (Zero Vendor Lock-In)
 
-All Omnibus capabilities live in the **vendor-neutral core** (`omnibus` CLI, `omnibus-mcp` open stdio MCP server, `omnibus-hook` multi-host policy engine, and `ui://omnibus/app.html` SEP-1865 UI). Generate or install a thin adapter for whichever client you use:
+All Omnibus capabilities live in the **vendor-neutral core** (`omnibus` CLI, `omnibus-mcp` open stdio MCP server, `omnibus-hook` multi-host policy engine, and `ui://omnibus/app.html` SEP-1865 UI). Generate or install a thin adapter for whichever client you use—`omnibus integrate <host>` pins your active Python interpreter by default (`--pin-python`) to prevent `PATH` hijacking and performs non-destructive JSON/TOML config merges:
 
 ```bash
 pip install -e .
@@ -137,9 +138,19 @@ omnibus integrate claude-code   # Writes .mcp.json + .claude/settings.local.json
 omnibus integrate codex         # Emits Codex CLI [mcp_servers.omnibus] TOML
 omnibus integrate mcp-json      # Writes generic mcp.json (Claude Desktop, Windsurf, Zed, etc.)
 omnibus integrate antigravity   # Installs thin plugin/ bundle for agy CLI + GUI
+
+# Self-check & security audit (pinned Python, 0600 permissions, MCP handshake,
+# cloud-clamp < 20, blocked shared-tier MCP writes, zero-egress air-gap compliance):
+omnibus doctor
+omnibus doctor --security
+
+# Clean removal (removes only Omnibus entries, preserving sibling MCP servers/hooks):
+omnibus uninstall <host>
 ```
 
-Inspect real measured latency, context tokens saved, overrides resolved, and blocked violations anytime with `omnibus metrics` or `python scripts/benchmark_mcp_and_hooks.py`. See [plugin/README.md](plugin/README.md) for optional Antigravity plugin packaging details.
+The optional side-task delegation enforcer (`delegation_guard`) is **OFF by default** (`enabled: false`, `mode: off`). Opt in via `.ai/harness.yaml` (`delegation:`) or `OMNIBUS_HOME/config.json`; child subagents are exempt automatically and `"do it inline"` bypasses it for a single turn.
+
+Inspect live latency, bounded query slice counters, overrides resolved, and blocked violations anytime with `omnibus metrics` or `python scripts/benchmark_mcp_and_hooks.py`. See [plugin/README.md](plugin/README.md) for optional Antigravity plugin packaging details.
 
 ### 4. Run the Live API Server, Pair with OpsCryer, or Build Container
 
@@ -166,16 +177,25 @@ omnibus central sync
 omnibus kg query "runbook"
 ```
 
+### 6. 0-Token Weekly Usage & Complexity CLI
+
+Track weekly tool usage and annotate task complexity with zero LLM calls (pure stdlib, maintaining Tooling vs. Data separation under `~/.omnibus/data/` by default, or `$OMNIBUS_DATA_DIR`, `$OMNIBUS_HOME/data`, `$XDG_DATA_HOME/omnibus/`):
+
+```bash
+omnibus usage report
+omnibus usage annotate
+```
+
 ---
 
-## Measured Benchmark Metrics
+## Reproducible Local Measurements
 
 Reproduce live measurements locally via `python scripts/benchmark_mcp_and_hooks.py` or inspect live session counters with `omnibus metrics`:
 
-| Metric | Measured Performance | What It Proves |
+| Metric | Local Measurement | What It Demonstrates |
 | :--- | :--- | :--- |
-| **Context Reduction** | **`99.6%`** | Bounded MCP queries vs. reading full raw multi-tier KG JSON files into agent context. |
-| **MCP Query Latency (p50)** | **`3.7 ms`** | Persistent stdio JSON-RPC `omnibus_query` lookup across multi-tier graphs. |
+| **Bounded Context Slicing** | **Measured via `omnibus metrics`** | Bounded MCP query slices vs. loading full raw multi-tier KG JSON or raw skill corpora into context. |
+| **MCP Query Latency (p50)** | **`3.7 ms`** | Persistent stdio JSON-RPC `omnibus_query` lookup across multi-tier graphs (`benchmark_mcp_and_hooks.py`). |
 | **Lifecycle Hook Overhead (p50)** | **`~45 ms`** | Stdlib `python -S` `SessionStart` & `PreToolUse` mechanical guardrails across hosts. |
 
 ---

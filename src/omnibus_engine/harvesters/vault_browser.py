@@ -23,8 +23,9 @@ from omnibus_engine.harvesters.obsidian import (
     read_safe_markdown_text,
 )
 from omnibus_engine.kg.opscryer_view import build_opscryer_deep_link
-from omnibus_engine.platform.keystore import omnibus_home
-from omnibus_engine.store.factory import read_json_safe, write_json_atomic
+from omnibus_engine.platform.keystore import omnibus_home, write_private_bytes
+from omnibus_engine.security.mls_lattice import ClassificationPolicyRegistry, SecurityLabel
+from omnibus_engine.store.factory import read_json_safe
 
 _MAX_COUNT_SCAN = 500
 _MAX_DIRS_SCAN = 2000
@@ -126,7 +127,7 @@ def remember_obsidian_vault(vault_path: Path | str, *, home: Path | None = None)
     updated = [resolved] + [p for p in existing if p.lower() != resolved.lower()]
     cfg["obsidian_vaults"] = updated[:12]
     cfg["last_obsidian_vault"] = resolved
-    write_json_atomic(cfg_path, cfg)
+    write_private_bytes(cfg_path, (json.dumps(cfg, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return cfg["obsidian_vaults"]
 
 
@@ -206,21 +207,41 @@ def discover_obsidian_vaults(
 
 
 def _allowed_roots(*, home: Path | None = None, user_home: Path | None = None) -> list[Path]:
-    u_home = (Path(user_home) if user_home is not None else Path.home()).resolve()
-    roots: list[Path] = [u_home]
-    for v in discover_obsidian_vaults(home=home, user_home=u_home):
-        vp = Path(v["path"])
-        if not any(vp.is_relative_to(r) for r in roots):
-            roots.append(vp)
+    del user_home
+    eff_home = Path(home) if home is not None else omnibus_home()
+    cfg = read_json_safe(eff_home / "config.json", {})
+    if not isinstance(cfg, dict):
+        return []
+    candidates: list[str] = []
+    if cfg.get("last_obsidian_vault"):
+        candidates.append(str(cfg["last_obsidian_vault"]).strip())
+    for vp in cfg.get("obsidian_vaults", []) or []:
+        text = str(vp).strip()
+        if text:
+            candidates.append(text)
+    roots: list[Path] = []
+    for raw in candidates:
+        if not raw or "\x00" in raw:
+            continue
+        try:
+            resolved = Path(raw).resolve(strict=True)
+        except OSError:
+            continue
+        if not resolved.is_dir() or resolved == resolved.parent:
+            continue
+        if not any(resolved.is_relative_to(r) for r in roots):
+            roots.append(resolved)
     return roots
 
 
 def _resolve_within_allowed_roots(target: Path, roots: list[Path]) -> tuple[Path, Path]:
+    if not roots:
+        raise PermissionError("No Obsidian vaults are registered. Register a vault via CLI before browsing.")
     resolved = target.resolve(strict=True)
     for root in roots:
         if resolved.is_relative_to(root):
             return resolved, root
-    raise PermissionError(f"Path '{resolved}' is outside permitted user home and configured Obsidian vaults.")
+    raise PermissionError(f"Path '{resolved}' is outside explicitly registered Obsidian vault roots.")
 
 
 def browse_vault_directory(
@@ -229,23 +250,23 @@ def browse_vault_directory(
     home: Path | None = None,
     user_home: Path | None = None,
     limit: int = 120,
+    clearance: SecurityLabel | None = None,
 ) -> dict[str, Any]:
-    """List subdirectories and Markdown (.md) notes inside an allowed user directory or vault."""
+    """List subdirectories and Markdown (.md) notes inside an explicitly registered Obsidian vault."""
     u_home = (Path(user_home) if user_home is not None else Path.home()).resolve()
     vaults = discover_obsidian_vaults(home=home, user_home=u_home)
     roots = _allowed_roots(home=home, user_home=u_home)
+    eff_clearance = SecurityLabel(0) if clearance is None else clearance
 
     if path is not None and str(path).strip():
         raw_str = str(path).strip()
         if "\x00" in raw_str:
             raise ValueError("Browse path cannot contain NUL bytes.")
         target = Path(raw_str)
-    elif vaults:
-        target = Path(vaults[0]["path"])
-    elif (u_home / "Documents").is_dir():
-        target = u_home / "Documents"
+    elif roots:
+        target = roots[0]
     else:
-        target = u_home
+        raise PermissionError("No Obsidian vaults are registered. Register a vault via CLI before browsing.")
 
     if is_reserved_device_name(target.name):
         raise PermissionError(f"Refused reserved device path: '{target.name}'.")
@@ -280,6 +301,15 @@ def browse_vault_directory(
                 "excluded": excluded,
             })
         elif entry.is_file() and entry.suffix.lower() == ".md":
+            try:
+                rel_entry = entry_resolved.relative_to(matched_root).as_posix()
+                note_text = read_safe_markdown_text(entry_resolved, max_bytes=MAX_OBSIDIAN_NOTE_BYTES)
+                parsed_note = _parse_markdown_note(entry_resolved, rel_entry, text=note_text)
+                note_label = SecurityLabel.from_dict(parsed_note.get("security_label"))
+            except (OSError, ValueError):
+                continue
+            if not eff_clearance.dominates(note_label):
+                continue
             try:
                 size = entry.stat().st_size
             except OSError:
@@ -415,6 +445,7 @@ def preview_vault_markdown(
     home: Path | None = None,
     user_home: Path | None = None,
     max_note_bytes: int = MAX_OBSIDIAN_NOTE_BYTES,
+    clearance: SecurityLabel | None = None,
 ) -> dict[str, Any]:
     """Return a secret-redacted preview and metadata for one Markdown note inside an allowed root."""
     raw_file_str = str(file_path)
@@ -422,6 +453,7 @@ def preview_vault_markdown(
         raise ValueError("Preview path cannot contain NUL bytes.")
     u_home = (Path(user_home) if user_home is not None else Path.home()).resolve()
     roots = _allowed_roots(home=home, user_home=u_home)
+    eff_clearance = SecurityLabel(0) if clearance is None else clearance
     raw_target = Path(raw_file_str)
     if is_reserved_device_name(raw_target.name):
         raise PermissionError(f"Refused reserved device Markdown preview: '{raw_target.name}'.")
@@ -467,6 +499,11 @@ def preview_vault_markdown(
     rel_posix = (resolved.relative_to(eff_vault) if eff_vault else rel_from_root).as_posix()
     raw_text = read_safe_markdown_text(resolved, max_bytes=max_note_bytes).replace("\r\n", "\n")
     parsed = _parse_markdown_note(resolved, rel_posix, text=raw_text)
+    note_label = SecurityLabel.from_dict(parsed.get("security_label"))
+    if not eff_clearance.dominates(note_label):
+        raise PermissionError(
+            f"MLS_CLEARANCE_DENIED: Note security rank {note_label.rank} exceeds session clearance rank {eff_clearance.rank}."
+        )
     resolved_wikilinks = _resolve_vault_wikilinks(eff_vault, rel_posix, parsed["wikilinks"])
     excerpt = _redact_secrets(raw_text)[:_MAX_PREVIEW_CHARS]
 

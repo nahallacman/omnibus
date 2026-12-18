@@ -8,9 +8,11 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import ipaddress
+import json
+import os
 import re
 import secrets
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 from urllib.parse import urlparse
 
 _AWS_IMDS_V6_NET = ipaddress.ip_network("fd00:ec2::/32")
@@ -115,7 +117,7 @@ class RankBandPolicy:
 DEFAULT_RANK_BANDS: tuple[RankBandPolicy, ...] = (
     RankBandPolicy("public", 0, 9, "plain", allow_external_cloud=True),
     RankBandPolicy("internal", 10, 19, "plain", allow_external_cloud=True),
-    RankBandPolicy("confidential", 20, 29, "aead_envelope", allow_external_cloud=True),
+    RankBandPolicy("confidential", 20, 29, "aead_envelope", allow_external_cloud=False, require_human_quorum_to_lower=True),
     RankBandPolicy("restricted", 30, 39, "aead_envelope", allow_external_cloud=False, require_human_quorum_to_lower=True),
     RankBandPolicy("secret", 40, 49, "remote_only_enclave", allow_external_cloud=False, require_human_quorum_to_lower=True),
     RankBandPolicy("top_secret", 50, 100, "remote_only_enclave", allow_external_cloud=False, require_human_quorum_to_lower=True),
@@ -323,6 +325,109 @@ def verify_access_lease(lease: AccessLease, signing_key: bytes, *, now: datetime
     if not hmac.compare_digest(expected, lease.signature):
         return False
     return not lease.is_expired(now=now)
+
+
+def resolve_mcp_session_clearance(
+    env: Mapping[str, str] | None = None,
+    *,
+    is_cloud_host: bool = True,
+) -> SecurityLabel:
+    """Resolve effective MCP session MLS clearance from environment, failing closed on errors."""
+    src: Mapping[str, str] = os.environ if env is None else env
+    cloud_host = bool(is_cloud_host)
+    cloud_flag = str(src.get("OMNIBUS_MCP_CLOUD_HOST") or "").strip().lower()
+    if cloud_flag in {"1", "true", "yes", "on"}:
+        cloud_host = True
+    elif cloud_flag in {"0", "false", "no", "off"}:
+        cloud_host = False
+
+    reg = ClassificationPolicyRegistry()
+    resolved_labels: list[SecurityLabel] = []
+
+    raw_lease: str | None = None
+    for lease_key in ("OMNIBUS_MCP_LEASE", "OMNIBUS_ACCESS_LEASE"):
+        candidate = src.get(lease_key)
+        if candidate is not None and str(candidate).strip():
+            raw_lease = str(candidate).strip()
+            break
+
+    if raw_lease is not None:
+        try:
+            lease_data = json.loads(raw_lease)
+            if not isinstance(lease_data, dict):
+                return SecurityLabel(0)
+            raw_eff = lease_data.get("effective_label")
+            if not isinstance(raw_eff, (dict, str)):
+                return SecurityLabel(0)
+            eff_label = reg.resolve_label(raw_eff)
+            raw_expires = lease_data.get("expires_at")
+            if not isinstance(raw_expires, str) or not raw_expires.strip():
+                return SecurityLabel(0)
+            lease_obj = AccessLease(
+                lease_id=str(lease_data.get("lease_id") or ""),
+                subject=str(lease_data.get("subject") or ""),
+                host_id=str(lease_data.get("host_id") or ""),
+                effective_label=eff_label,
+                issued_at=str(lease_data.get("issued_at") or ""),
+                expires_at=raw_expires,
+                signature=str(lease_data.get("signature") or ""),
+            )
+            signing_key_raw = src.get("OMNIBUS_LEASE_SIGNING_KEY")
+            if signing_key_raw is not None and str(signing_key_raw).strip():
+                key_bytes = (
+                    bytes(signing_key_raw)
+                    if isinstance(signing_key_raw, (bytes, bytearray))
+                    else str(signing_key_raw).encode("utf-8")
+                )
+                if not verify_access_lease(lease_obj, key_bytes):
+                    return SecurityLabel(0)
+            elif lease_obj.is_expired():
+                return SecurityLabel(0)
+            resolved_labels.append(eff_label)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return SecurityLabel(0)
+
+    raw_clearance: str | None = None
+    for clearance_key in (
+        "OMNIBUS_MCP_CLEARANCE",
+        "OMNIBUS_MCP_CLEARANCE_RANK",
+        "OMNIBUS_CLEARANCE",
+        "OMNIBUS_CLEARANCE_RANK",
+    ):
+        candidate = src.get(clearance_key)
+        if candidate is not None and str(candidate).strip():
+            raw_clearance = str(candidate).strip()
+            break
+
+    if raw_clearance is not None:
+        try:
+            clearance_label = reg.resolve_label(raw_clearance)
+            raw_comps: str | None = None
+            for comp_key in ("OMNIBUS_MCP_CLEARANCE_COMPARTMENTS", "OMNIBUS_CLEARANCE_COMPARTMENTS"):
+                candidate = src.get(comp_key)
+                if candidate is not None and str(candidate).strip():
+                    raw_comps = str(candidate).strip()
+                    break
+            if raw_comps is not None:
+                extra_comps = [part.strip() for part in raw_comps.split(",") if part.strip()]
+                clearance_label = SecurityLabel(
+                    rank=clearance_label.rank,
+                    compartments=clearance_label.compartments | frozenset(extra_comps),
+                )
+            resolved_labels.append(clearance_label)
+        except (ValueError, TypeError):
+            return SecurityLabel(0)
+
+    if not resolved_labels:
+        label = SecurityLabel(rank=19)
+    else:
+        label = resolved_labels[0]
+        for other in resolved_labels[1:]:
+            label = label.meet(other)
+
+    if cloud_host and label.rank >= 20:
+        label = SecurityLabel(rank=19, compartments=label.compartments)
+    return label
 
 
 def apply_visibility_filter(

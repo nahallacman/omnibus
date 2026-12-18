@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "default_tier": "T1",
+  "tiers": {
+    "T0": {
+      "label": "local-free",
+      "engine": "local",
+      "model": "local-free-model",
+      "gated": false,
+      "cost_class": "free",
+      "description": "Zero-cost local model tier for documentation, config, and small boilerplate tasks."
+    },
+    "T1": {
+      "label": "default-coding",
+      "engine": "default",
+      "model": "default-coding-model",
+      "gated": false,
+      "cost_class": "standard",
+      "description": "Default coding tier for normal feature implementation, bug fixes, and unit tests."
+    },
+    "T2": {
+      "label": "refactor-and-architecture",
+      "engine": "default",
+      "model": "refactor-model",
+      "gated": false,
+      "cost_class": "elevated",
+      "description": "Elevated reasoning tier for multi-file refactors and structural migrations."
+    },
+    "T3": {
+      "label": "frontier-escalated",
+      "engine": "default",
+      "model": "frontier-model",
+      "gated": true,
+      "cost_class": "frontier",
+      "description": "Gated frontier tier unlocked only via explicit escalate reason, P0 security/architecture/kg scope, or prior Phase-1 failure."
+    }
+  },
+  "routing_rules": {
+    "t0_docs_config": {
+      "target_tier": "T0",
+      "evaluated_before": ["T2"],
+      "scope_prefixes": ["docs/", "config/", ".ai/"],
+      "scope_extensions": [".md", ".markdown", ".rst", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg"],
+      "keywords": ["docs", "documentation", "readme", "changelog", "markdown", "config", "typo"],
+      "excluded_keywords": ["security", "auth", "refactor", "architecture", "migration", "kg", "knowledge graph", "mls"]
+    },
+    "t2_refactor": {
+      "target_tier": "T2",
+      "min_scope_paths": 5,
+      "keywords": ["refactor", "architecture", "redesign", "migration", "multi-file", "cross-module", "schema"]
+    },
+    "t3_gate": {
+      "target_tier": "T3",
+      "gated": true,
+      "allowed_priorities": ["P0"],
+      "unlock_scope_keywords": ["security", "architecture", "kg", "knowledge graph", "mls", "auth"],
+      "unlock_on_prior_phase1_failure": true,
+      "require_explicit_escalate_reason": true
+    }
+  }
+}

@@ -10,15 +10,46 @@ from pathlib import Path
 import ssl
 import sys
 from typing import Any, Mapping
+from urllib.parse import urlparse
 from urllib.request import Request
 
 from omnibus_engine.platform.keystore import ensure_private_dir, load_local_key, omnibus_home
-from omnibus_engine.security.mls_lattice import SecurityLabel
+from omnibus_engine.security.mls_lattice import ClassificationPolicyRegistry, SecurityLabel
 from omnibus_engine.store.factory import read_json_safe
 
 DEFAULT_SCOPE = "openid profile offline_access"
 DEFAULT_TOKEN_ENV = "OMNIBUS_OIDC_TOKEN"
 LOCAL_CACHE_KEY_ENV = "OMNIBUS_LOCAL_CACHE_KEY"
+_POLICY_REGISTRY = ClassificationPolicyRegistry()
+_MLS_CARRIER_KEYS: tuple[str, ...] = ("security_label", "mls_label", "mls", "classification")
+_CLOUD_ENCLAVE_MIN_RANK = 20
+
+
+def _is_loopback_url(url: str) -> bool:
+    parsed = urlparse(str(url or "").strip())
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    return host in {"127.0.0.1", "::1", "localhost"}
+
+
+def _assert_insecure_http_loopback_only(url: str, allow_insecure_http: bool) -> None:
+    if allow_insecure_http and not _is_loopback_url(url):
+        raise ValueError(
+            "INSECURE_HTTP_NON_LOOPBACK_DENIED: allow_insecure_http=True is only permitted "
+            f"for loopback hosts (127.0.0.1, ::1, localhost), got '{url}'."
+        )
+
+
+def _resolve_item_rank_fail_closed(item: Mapping[str, Any]) -> int:
+    label = SecurityLabel(0)
+    for key in _MLS_CARRIER_KEYS:
+        if key not in item or item.get(key) is None:
+            continue
+        try:
+            label = label.join(_POLICY_REGISTRY.resolve_label(item.get(key)))
+        except (ValueError, TypeError):
+            # Fail closed on malformed MLS carrier values so they are stripped on cloud hosts.
+            return 100
+    return label.rank
 
 
 @dataclass(frozen=True)
@@ -34,6 +65,10 @@ class CentralModeSettings:
     oidc_client_id: str = ""
     oidc_scope: str = DEFAULT_SCOPE
     home: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.allow_insecure_http:
+            _assert_insecure_http_loopback_only(self.url, self.allow_insecure_http)
 
     def ssl_context(self) -> ssl.SSLContext | None:
         return ssl.create_default_context(cafile=self.ca_file) if self.ca_file else None
@@ -139,6 +174,8 @@ def fetch_central_public_config(
     """Fetch public OIDC client discovery settings from ``<central_url>/api/v1/config``."""
     from omnibus_engine.api.central_sync import build_no_redirect_opener, require_secure_url
 
+    if allow_insecure_http:
+        _assert_insecure_http_loopback_only(central_url, allow_insecure_http)
     base = require_secure_url(central_url, allow_insecure_http).rstrip("/")
     ctx = ssl.create_default_context(cafile=ca_file) if ca_file else None
     req = Request(f"{base}/api/v1/config", headers={"Accept": "application/json"})
@@ -204,7 +241,12 @@ def _build_client(cfg: CentralModeSettings, *, token: str | None = None) -> Any:
     )
 
 
-def load_central_graph_view(cfg: CentralModeSettings, *, include_live: bool = True) -> dict[str, Any]:
+def load_central_graph_view(
+    cfg: CentralModeSettings,
+    *,
+    include_live: bool = True,
+    is_cloud_host: bool = False,
+) -> dict[str, Any]:
     """Load AEAD-encrypted local cache and optionally overlay live stream-only enclave nodes in memory."""
     from omnibus_engine.api.central_sync import (
         CentralSyncError,
@@ -216,15 +258,32 @@ def load_central_graph_view(cfg: CentralModeSettings, *, include_live: bool = Tr
     key = resolve_local_cache_key(cfg)
     cached = load_aead_local_cache(cfg.cache_dir, key)
     nodes: dict[str, dict[str, Any]] = {}
+    stripped_ids: set[str] = set()
     for nid, attrs in (cached.get("nodes") or {}).items():
         if isinstance(attrs, dict):
             entry = dict(attrs)
             entry["id"] = str(nid)
+            if is_cloud_host and _resolve_item_rank_fail_closed(entry) >= _CLOUD_ENCLAVE_MIN_RANK:
+                stripped_ids.add(str(nid))
+                continue
             nodes[str(nid)] = entry
-    edges: list[dict[str, Any]] = [dict(e) for e in (cached.get("edges") or []) if isinstance(e, dict)]
+    edges: list[dict[str, Any]] = []
+    for edge in cached.get("edges") or []:
+        if not isinstance(edge, dict):
+            continue
+        if is_cloud_host:
+            src = str(edge.get("source") or edge.get("from") or "")
+            dst = str(edge.get("target") or edge.get("to") or "")
+            if (
+                src in stripped_ids
+                or dst in stripped_ids
+                or _resolve_item_rank_fail_closed(edge) >= _CLOUD_ENCLAVE_MIN_RANK
+            ):
+                continue
+        edges.append(dict(edge))
 
     stream_only_included = False
-    if include_live:
+    if include_live and not is_cloud_host:
         tok = resolve_id_token(cfg)
         if tok:
             client = _build_client(cfg, token=tok)

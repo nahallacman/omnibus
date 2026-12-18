@@ -145,10 +145,12 @@ class TestBrowseVaultDirectory(unittest.TestCase):
             (vault / "key.pem").write_text("placeholder\n", encoding="utf-8")
             (vault / "Guides" / "deploy.md").write_text("# Deploy\n", encoding="utf-8")
 
+            remember_obsidian_vault(vault, home=omnibus_dir)
             with mock.patch.dict(os.environ, {"APPDATA": ""}, clear=False):
                 res = browse_vault_directory(vault, home=omnibus_dir, user_home=user_home)
                 sub = browse_vault_directory(vault / "Guides", home=omnibus_dir, user_home=user_home)
-                top = browse_vault_directory(user_home, home=omnibus_dir, user_home=user_home)
+                with self.assertRaises(PermissionError):
+                    browse_vault_directory(user_home, home=omnibus_dir, user_home=user_home)
 
             self.assertTrue(res["ok"])
             self.assertTrue(res["has_obsidian_dir"])
@@ -160,14 +162,14 @@ class TestBrowseVaultDirectory(unittest.TestCase):
             self.assertFalse(dirs_by_name["Guides"]["excluded"])
             self.assertTrue(dirs_by_name["Private"]["excluded"])
 
+            self.assertIsNone(res["parent_path"])
             self.assertEqual(sub["parent_path"], str(vault))
             self.assertEqual(
                 [c["name"] for c in sub["breadcrumbs"]],
-                [user_home.name, "Documents", "TestVault", "Guides"],
+                ["TestVault", "Guides"],
             )
-            self.assertEqual(sub["breadcrumbs"][0]["path"], str(user_home))
+            self.assertEqual(sub["breadcrumbs"][0]["path"], str(vault))
             self.assertEqual(sub["breadcrumbs"][-1]["path"], str(vault / "Guides"))
-            self.assertIsNone(top["parent_path"])
 
 
 class TestPreviewVaultMarkdown(unittest.TestCase):
@@ -208,6 +210,7 @@ class TestPreviewVaultMarkdown(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            remember_obsidian_vault(vault, home=omnibus_dir)
             with mock.patch.dict(os.environ, {"APPDATA": "", "OMNIBUS_OPSCRYER_URL": ""}, clear=False):
                 res = preview_vault_markdown(index_note, vault_root=vault, home=omnibus_dir, user_home=user_home)
 
@@ -257,6 +260,7 @@ class TestPreviewVaultMarkdown(unittest.TestCase):
             outside_note = root / "outside.md"
             outside_note.write_text("# Outside\n", encoding="utf-8")
 
+            remember_obsidian_vault(vault, home=omnibus_dir)
             with mock.patch.dict(os.environ, {"APPDATA": ""}, clear=False):
                 with self.assertRaises(PermissionError):
                     preview_vault_markdown(private_note, vault_root=vault, home=omnibus_dir, user_home=user_home)
@@ -295,6 +299,7 @@ class TestPreviewVaultMarkdown(unittest.TestCase):
                     return True
                 return orig_is_symlink(self_path)
 
+            remember_obsidian_vault(vault, home=omnibus_dir)
             with mock.patch.dict(os.environ, {"APPDATA": "", "OMNIBUS_OPSCRYER_URL": ""}, clear=False):
                 if mocked_symlink:
                     with mock.patch.object(Path, "is_symlink", _fake_is_symlink):

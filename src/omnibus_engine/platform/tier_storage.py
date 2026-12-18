@@ -15,6 +15,7 @@ import subprocess
 from typing import Any, Dict, Optional, Tuple
 
 from omnibus_engine.platform.keystore import omnibus_home, ensure_private_dir, load_local_key, write_private_bytes
+from omnibus_engine.security.harness_guard import resolve_harness_environment
 from omnibus_engine.store.factory import OMNIBUS_ROOT, DATA_DIR, read_json_safe, write_json_atomic
 
 TIERS_DIR_ENV = "OMNIBUS_TIERS_DIR"
@@ -77,6 +78,21 @@ def find_enclosing_tool_repo(path: Path, engine_root: Path = OMNIBUS_ROOT) -> Op
     return None
 
 
+def find_enclosing_git_repo(path: Path) -> Optional[Path]:
+    """Return the enclosing Git repository root when ``path`` sits inside any Git repository."""
+    try:
+        cand_resolved = Path(path).resolve()
+    except OSError:
+        return None
+    for ancestor in (cand_resolved, *cand_resolved.parents):
+        try:
+            os.lstat(ancestor / ".git")
+            return ancestor
+        except OSError:
+            continue
+    return None
+
+
 def is_inside_tool_repository(path: Path, engine_root: Path = OMNIBUS_ROOT) -> bool:
     """Return True iff ``path`` resides inside a tracked tool/code repository."""
     return find_enclosing_tool_repo(path, engine_root=engine_root) is not None
@@ -86,8 +102,11 @@ def assert_external_kg_write_target(
     target_path: Path,
     allow_engine_repo_write: bool = False,
     engine_root: Path = OMNIBUS_ROOT,
+    *,
+    allow_worktree_staging: bool = False,
+    home: Optional[Path] = None,
 ) -> Path:
-    """Fail closed when a Knowledge Graph mutation targets a tool repository or symlink."""
+    """Fail closed when a Knowledge Graph mutation targets a tool repo, arbitrary git repo, or symlink."""
     candidate = Path(target_path)
     if _has_symlink_component(candidate):
         raise ToolRepoWriteBlockedError(
@@ -100,7 +119,23 @@ def assert_external_kg_write_target(
                 f"TOOL_REPO_KG_WRITE_BLOCKED: Refusing to write or stage Knowledge Graph data inside tool repository "
                 f"'{repo}'. Run 'omnibus init' or 'omnibus kg bind-repo' to use an external tier directory."
             )
-    return candidate.resolve()
+    cand_resolved = candidate.resolve()
+    if not allow_engine_repo_write and not allow_worktree_staging:
+        inside_omnibus_home = False
+        try:
+            eff_home_resolved = _effective_omnibus_home(home).resolve()
+            inside_omnibus_home = cand_resolved == eff_home_resolved or cand_resolved.is_relative_to(eff_home_resolved)
+        except (ValueError, OSError):
+            inside_omnibus_home = False
+        inside_worktree_staging = any(p.name == ".kg-worktrees" for p in cand_resolved.parents)
+        if not inside_omnibus_home and not inside_worktree_staging:
+            git_repo = find_enclosing_git_repo(cand_resolved)
+            if git_repo is not None:
+                raise ToolRepoWriteBlockedError(
+                    f"GIT_REPO_KG_WRITE_BLOCKED: Refusing direct Knowledge Graph write inside Git repository "
+                    f"'{git_repo}' outside OMNIBUS_HOME. Stage via mr_stager worktree or store tiers under OMNIBUS_HOME."
+                )
+    return cand_resolved
 
 
 def _effective_omnibus_home(home: Optional[Path] = None) -> Path:
@@ -172,9 +207,9 @@ def resolve_workstation_tier_dirs(home: Optional[Path] = None) -> Dict[str, Path
 
 
 def _run_git_local(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = {**resolve_harness_environment(), "GIT_TERMINAL_PROMPT": "0"}
     return subprocess.run(
-        ["git", "-c", "commit.gpgsign=false", *args],
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -198,7 +233,7 @@ def _init_external_tier_git(tier_dir: Path, tier_name: str) -> None:
     _run_git_local(["config", "core.autocrlf", "false"], cwd=tier_dir)
     _run_git_local(["config", "commit.gpgsign", "false"], cwd=tier_dir)
     if not _run_git_local(["config", "--get", "user.name"], cwd=tier_dir).stdout.strip():
-        _run_git_local(["config", "user.name", "Brain Tier Bootstrap"], cwd=tier_dir)
+        _run_git_local(["config", "user.name", "Omnibus Tier Bootstrap"], cwd=tier_dir)
     if not _run_git_local(["config", "--get", "user.email"], cwd=tier_dir).stdout.strip():
         _run_git_local(["config", "user.email", "omnibus-kg@localhost"], cwd=tier_dir)
     _run_git_local(["add", "-A"], cwd=tier_dir)
@@ -267,7 +302,13 @@ def bind_external_tier_repo(
     tier_name = str(tier or "").strip().lower()
     if tier_name not in VALID_TIERS:
         raise ValueError(f"Unsupported tier '{tier}'. Expected one of {VALID_TIERS}.")
-    safe_repo = assert_external_kg_write_target(Path(repo_dir), allow_engine_repo_write=False, engine_root=engine_root)
+    safe_repo = assert_external_kg_write_target(
+        Path(repo_dir),
+        allow_engine_repo_write=False,
+        engine_root=engine_root,
+        allow_worktree_staging=True,
+        home=home,
+    )
     if create_if_missing:
         safe_repo.mkdir(parents=True, exist_ok=True)
     elif not safe_repo.is_dir():

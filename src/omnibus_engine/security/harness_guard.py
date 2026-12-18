@@ -9,19 +9,26 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 from typing import Any, Sequence
 from urllib.parse import urlparse
 
-from omnibus_engine.security.mls_lattice import is_forbidden_ssrf_ip
+from omnibus_engine.security.mls_lattice import is_forbidden_ssrf_ip, unwrap_ip_address
+from omnibus_engine.store.factory import append_private_line
 
 _FORBIDDEN_KUBECTL_VERBS = frozenset({
     "delete", "drain", "cordon", "uncordon", "taint", "replace", "patch", "exec",
     "apply", "create", "edit", "scale", "rollout", "label", "annotate", "set",
     "run", "cp", "attach", "debug", "port-forward", "proxy", "expose", "autoscale",
 })
-_FORBIDDEN_KUBECTL_RESOURCES = frozenset({"secret", "secrets", "clusterrolebinding", "clusterrolebindings"})
-_FORBIDDEN_HELM_VERBS = frozenset({"uninstall", "delete", "rollback"})
+_FORBIDDEN_KUBECTL_RESOURCES = frozenset({
+    "secret", "secrets", "sec",
+    "cm", "configmap", "configmaps",
+    "sa", "serviceaccount", "serviceaccounts",
+    "clusterrolebinding", "clusterrolebindings",
+})
+_FORBIDDEN_HELM_VERBS = frozenset({"uninstall", "delete", "rollback", "install", "upgrade"})
 _KUBECTL_VALUE_FLAGS = frozenset({
     "-n", "--namespace", "--context", "--kubeconfig", "-s", "--server", "--token",
     "--user", "--cluster", "--as", "--as-group", "--as-uid", "-o", "--output",
@@ -248,6 +255,9 @@ class GitAndEgressGuard:
     protected_branches: frozenset[str] = field(default_factory=lambda: frozenset({"main", "master", "production"}))
     allowed_egress_hosts: frozenset[str] = field(default_factory=frozenset)
     allow_remote_push: bool = True
+    allow_all_when_empty: bool = False
+    allow_private_ips: bool = False
+    resolve_dns: bool = True
 
     def validate_git(self, argv: Sequence[str]) -> dict[str, Any]:
         args = [str(a) for a in argv]
@@ -314,8 +324,48 @@ class GitAndEgressGuard:
         }:
             raise HarnessBoundaryError(f"EGRESS_SSRF_BLOCKED: Host '{host}' is blocked by SSRF policy.")
         allowed_norm = {h.strip().lower().rstrip(".") for h in self.allowed_egress_hosts if h.strip()}
+        if not allowed_norm and not self.allow_all_when_empty:
+            raise HarnessBoundaryError(
+                f"EGRESS_ALLOWLIST_EMPTY: Outbound host '{host}' blocked because allowed_egress_hosts is empty."
+            )
         if allowed_norm and host not in allowed_norm:
             raise HarnessBoundaryError(f"EGRESS_HOST_DENIED: Host '{host}' is not in allowed egress hosts.")
+        explicitly_allowlisted = host in allowed_norm
+        literal_addr = unwrap_ip_address(host)
+        if not self.allow_private_ips and not explicitly_allowlisted:
+            if host == "localhost" or (
+                literal_addr is not None
+                and (literal_addr.is_private or literal_addr.is_loopback or literal_addr.is_reserved)
+            ):
+                raise HarnessBoundaryError(
+                    f"EGRESS_PRIVATE_IP_BLOCKED: Host '{host}' targets a private, loopback, or reserved address."
+                )
+        if self.resolve_dns and literal_addr is None:
+            try:
+                infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            except (socket.gaierror, OSError):
+                infos = []
+            except RuntimeError as exc:
+                if type(exc).__name__ == "AirGapViolationError":
+                    infos = []
+                else:
+                    raise
+            for info in infos:
+                resolved_ip = str(info[4][0]) if info and len(info) >= 5 and info[4] else ""
+                if not resolved_ip:
+                    continue
+                if is_forbidden_ssrf_ip(resolved_ip):
+                    raise HarnessBoundaryError(
+                        f"EGRESS_DNS_SSRF_BLOCKED: Host '{host}' resolved to forbidden SSRF IP '{resolved_ip}'."
+                    )
+                if not self.allow_private_ips and not explicitly_allowlisted:
+                    resolved_addr = unwrap_ip_address(resolved_ip)
+                    if resolved_addr is not None and (
+                        resolved_addr.is_private or resolved_addr.is_loopback or resolved_addr.is_reserved
+                    ):
+                        raise HarnessBoundaryError(
+                            f"EGRESS_DNS_PRIVATE_IP_BLOCKED: Host '{host}' resolved to private/loopback IP '{resolved_ip}'."
+                        )
         return {"ok": True, "scheme": parsed.scheme, "host": host}
 
 
@@ -335,15 +385,12 @@ def resolve_harness_environment(base_env: dict[str, str] | None = None) -> dict[
 
 
 def append_harness_audit_log(audit_path: Path, event: dict[str, Any]) -> Path:
-    """Append a single NDJSON audit record with strict LF newline."""
+    """Append a single NDJSON audit record with strict 0600 permissions and LF newline."""
     target = Path(audit_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     record = dict(event)
     record.setdefault("timestamp", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
-    with open(target, "a", encoding="utf-8", newline="\n") as fh:
-        fh.write(line)
-    return target
+    return append_private_line(target, line)
 
 
 def run_guarded_kubectl(

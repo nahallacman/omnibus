@@ -141,6 +141,11 @@ def validate_ai_foundations_graph(payload: dict[str, Any] | None = None) -> dict
     return validate_external_graph(payload if payload is not None else build_ai_foundations_graph())
 
 
+def _host_allowlist(url: str) -> frozenset[str]:
+    host = (urlparse(str(url or "").strip()).hostname or "").strip().lower().rstrip(".")
+    return frozenset({host}) if host else frozenset()
+
+
 class ExternalGraphRegistry:
     """Manages registered external read-only graph sources with ETag caching and SSRF checks."""
 
@@ -153,7 +158,13 @@ class ExternalGraphRegistry:
         allow_loopback: bool = False,
     ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self._explicit_egress_guard = egress_guard is not None
         self._egress_guard = egress_guard or GitAndEgressGuard()
+        self._explicit_allowed_hosts = frozenset(
+            h.strip().lower().rstrip(".")
+            for h in (egress_guard.allowed_egress_hosts if egress_guard is not None else ())
+            if h.strip()
+        )
         self._max_remote_bytes = max(1024, int(max_remote_bytes))
         self._allow_loopback = bool(allow_loopback)
         self._specs: dict[str, ExternalGraphSourceSpec] = {
@@ -179,15 +190,36 @@ class ExternalGraphRegistry:
             for spec in self._specs.values()
         ]
 
-    def _validate_http_target(self, url: str) -> dict[str, Any]:
+    def _effective_egress_guard(self, allowed_hosts: frozenset[str] | None = None) -> GitAndEgressGuard:
+        if self._explicit_egress_guard:
+            return self._egress_guard
+        if allowed_hosts is not None:
+            hosts = allowed_hosts
+        else:
+            hosts = frozenset(
+                h for s in self._specs.values() if s.kind == "http" for h in _host_allowlist(s.location)
+            )
+        return GitAndEgressGuard(
+            allowed_egress_hosts=hosts,
+            allow_private_ips=self._allow_loopback,
+            resolve_dns=False,
+        )
+
+    def _validate_http_target(
+        self,
+        url: str,
+        *,
+        allowed_hosts: frozenset[str] | None = None,
+    ) -> dict[str, Any]:
         raw = str(url or "").strip()
         if any(ch in raw for ch in ("\r", "\n", "\x00")):
             raise HarnessBoundaryError("EGRESS_URL_INVALID: Outbound URL contains control characters.")
-        verdict = self._egress_guard.validate_outbound_url(raw)
+        verdict = self._effective_egress_guard(allowed_hosts).validate_outbound_url(raw)
         parsed = urlparse(raw)
         host = verdict["host"]
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        allowed_norm = {h.strip().lower().rstrip(".") for h in self._egress_guard.allowed_egress_hosts if h.strip()}
+        # Only explicitly caller-supplied allowlisted hosts bypass private/loopback DNS checks.
+        allowed_norm = self._explicit_allowed_hosts
         try:
             addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError as exc:
@@ -255,7 +287,9 @@ class ExternalGraphRegistry:
                 raise ValueError(f"Invalid external graph '{sid}': {verdict['errors']}")
             return doc
         if spec.kind == "http":
-            self._validate_http_target(spec.location)
+            spec_hosts = _host_allowlist(spec.location)
+            validate_for_spec = lambda target: self._validate_http_target(target, allowed_hosts=spec_hosts)
+            validate_for_spec(spec.location)
             headers = {"Accept": "application/json"}
             if not force_refresh and sid in self._etags:
                 headers["If-None-Match"] = self._etags[sid]
@@ -264,7 +298,7 @@ class ExternalGraphRegistry:
                 if urlopen is not _DEFAULT_URLOPEN:
                     ctx_mgr = urlopen(req, timeout=15)  # noqa: S310
                 else:
-                    opener = build_opener(_SafeRedirectHandler(self._validate_http_target))
+                    opener = build_opener(_SafeRedirectHandler(validate_for_spec))
                     ctx_mgr = opener.open(req, timeout=15)
                 with ctx_mgr as resp:
                     if getattr(resp, "status", 200) == 304:

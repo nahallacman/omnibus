@@ -271,7 +271,26 @@ class ExtensibleSourcesAndOptionalMeshworksTest(unittest.TestCase):
                 "OMNIBUS_DATA_DIR": str(data_dir),
             }
             with mock.patch.dict(os.environ, env_patch, clear=False):
+                # Register and sync sources via Python/CLI API (MCP omnibus_sources is read-only).
+                register_source(
+                    source_id="work-4layer",
+                    source_type="git_layers",
+                    config={k: str(v) for k, v in layers.items()},
+                    home=home,
+                )
+                register_source(
+                    source_id="my-vault",
+                    source_type="obsidian_vault",
+                    config={"vault": str(vault)},
+                    home=home,
+                )
+                sc = sync_sources(home=home)
+                self.assertTrue(sc["ok"])
+                self.assertEqual(sc["corpus"]["sources_synced"], 2)
+                self.assertGreater(sc["corpus"]["corpus_bytes_indexed"], 2500)
+
                 srv = OmnibusMCPServer(data_dir=data_dir)
+                # Verify MCP omnibus_sources rejects mutating actions fail-closed and permits list/types.
                 add_git = srv.handle_request({
                     "jsonrpc": "2.0",
                     "id": 1,
@@ -280,43 +299,24 @@ class ExtensibleSourcesAndOptionalMeshworksTest(unittest.TestCase):
                         "name": "omnibus_sources",
                         "arguments": {
                             "action": "add",
-                            "id": "work-4layer",
+                            "id": "blocked-via-mcp",
                             "type": "git_layers",
                             "config": {k: str(v) for k, v in layers.items()},
                         },
                     },
                 })
                 assert add_git is not None
-                self.assertFalse(add_git["result"]["isError"])
+                self.assertTrue(add_git["result"]["isError"])
 
-                add_obs = srv.handle_request({
+                listed = srv.handle_request({
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "tools/call",
-                    "params": {
-                        "name": "omnibus_sources",
-                        "arguments": {
-                            "action": "add",
-                            "id": "my-vault",
-                            "type": "obsidian_vault",
-                            "config": {"vault": str(vault)},
-                        },
-                    },
+                    "params": {"name": "omnibus_sources", "arguments": {"action": "list"}},
                 })
-                assert add_obs is not None
-                self.assertFalse(add_obs["result"]["isError"])
-
-                synced = srv.handle_request({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {"name": "omnibus_sources", "arguments": {"action": "sync"}},
-                })
-                assert synced is not None
-                sc = synced["result"]["structuredContent"]
-                self.assertTrue(sc["ok"])
-                self.assertEqual(sc["corpus"]["sources_synced"], 2)
-                self.assertGreater(sc["corpus"]["corpus_bytes_indexed"], 2500)
+                assert listed is not None
+                self.assertFalse(listed["result"]["isError"])
+                self.assertEqual(len(listed["result"]["structuredContent"]["sources"]), 2)
 
                 # Add a node with primary_url + control_plane_urls via MCP.
                 up = srv.handle_request({

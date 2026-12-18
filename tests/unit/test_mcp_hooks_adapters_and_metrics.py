@@ -176,6 +176,9 @@ class McpHooksAdaptersAndMetricsTest(unittest.TestCase):
                 self.assertFalse(q_resp["result"]["isError"])
                 self.assertIn("svc:service-042", q_resp["result"]["content"][0]["text"])
 
+                from omnibus_engine.harvesters.vault_browser import remember_obsidian_vault
+
+                remember_obsidian_vault(vault, home=home)
                 obs_resp = srv.handle_request({
                     "jsonrpc": "2.0",
                     "id": 12,
@@ -266,7 +269,28 @@ class McpHooksAdaptersAndMetricsTest(unittest.TestCase):
                 assert priv_resp is not None
                 self.assertTrue(priv_resp["result"]["isError"])
 
-                obs_rec = srv.handle_request({
+                # Tainted session (read mls_rank=10 note) enforces Bell-LaPadula no-write-down to rank-0 personal sink.
+                tainted_obs = srv.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 130,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "omnibus_observe",
+                        "arguments": {
+                            "subject": "svc:service-042",
+                            "symptom": "Cold start 502",
+                            "resolution": "Raise readiness initialDelaySeconds",
+                            "tier": "personal",
+                        },
+                    },
+                })
+                assert tainted_obs is not None
+                self.assertTrue(tainted_obs["result"]["isError"])
+                self.assertIn("MLS_NO_WRITE_DOWN", tainted_obs["result"]["structuredContent"]["error"])
+
+                # Fresh untainted MCP session records personal observation cleanly.
+                fresh_srv = OmnibusMCPServer(data_dir=home / "data")
+                obs_rec = fresh_srv.handle_request({
                     "jsonrpc": "2.0",
                     "id": 13,
                     "method": "tools/call",

@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "default_profile": "worker_code",
+  "profiles": {
+    "orchestrator": {
+      "description": "Coordinator profile with read/write access to shared Omnibus tiers and offline MR review bundles.",
+      "add_dirs": [
+        "~/.omnibus",
+        "~/.omnibus/tiers",
+        "/tmp/mr-reviews"
+      ],
+      "unset_env": []
+    },
+    "worker_code": {
+      "description": "Isolated code worker profile with decoupled runtime state environment.",
+      "add_dirs": [
+        "~/.omnibus"
+      ],
+      "unset_env": [
+        "OMNIBUS_DATA_DIR",
+        "OMNIBUS_STATE_ROOT"
+      ]
+    },
+    "worker_review": {
+      "description": "Read-only MR review worker profile mounted to offline review bundles.",
+      "add_dirs": [
+        "/tmp/mr-reviews"
+      ],
+      "unset_env": [
+        "OMNIBUS_DATA_DIR",
+        "OMNIBUS_STATE_ROOT"
+      ]
+    },
+    "worker_kg": {
+      "description": "Knowledge Graph curation worker profile mounted to Omnibus tiers.",
+      "add_dirs": [
+        "~/.omnibus",
+        "~/.omnibus/tiers"
+      ],
+      "unset_env": [
+        "OMNIBUS_DATA_DIR",
+        "OMNIBUS_STATE_ROOT"
+      ]
+    }
+  }
+}

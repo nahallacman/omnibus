@@ -13,7 +13,7 @@ from pathlib import Path
 import ssl
 from typing import Any, Callable, Sequence
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 import yaml
 
@@ -93,7 +93,7 @@ class OmnibusCuratedKGHarvester(HarvesterPlugin):
     def harvest(self, ctx: HarvestContext) -> HarvestResult:
         tier_paths = ctx.options.get("tier_paths")
         home = ctx.options.get("home")
-        res = query_unified_knowledge("", tier_paths=tier_paths, home=home, limit=500)
+        res = query_unified_knowledge("", tier_paths=tier_paths, home=home, limit=500, clearance=ctx.clearance)
         return HarvestResult(
             plugin_id=self.plugin_id,
             nodes=list(res.get("matched_nodes", [])),
@@ -172,12 +172,38 @@ class HttpProbesHarvester(HarvesterPlugin):
     plugin_id = "http_probes"
     description = "Checks HTTP health endpoints with SSRF egress validation."
 
-    def __init__(self, endpoints: Sequence[dict[str, str]] | None = None) -> None:
+    def __init__(
+        self,
+        endpoints: Sequence[dict[str, str]] | None = None,
+        allowed_egress_hosts: Sequence[str] | None = None,
+        allow_private_ips: bool = False,
+    ) -> None:
         self._endpoints = list(endpoints or [])
-        self._guard = GitAndEgressGuard()
+        self._allowed_egress_hosts = frozenset(
+            str(h).strip().lower() for h in (allowed_egress_hosts or ()) if str(h).strip()
+        )
+        self._allow_private_ips = bool(allow_private_ips)
+        self._guard = GitAndEgressGuard(
+            allowed_egress_hosts=self._allowed_egress_hosts,
+            allow_all_when_empty=False,
+            allow_private_ips=self._allow_private_ips,
+        )
 
     def harvest(self, ctx: HarvestContext) -> HarvestResult:
+        from omnibus_engine.api.central_sync import build_no_redirect_opener
+
         targets = list(ctx.options.get("http_probes") or self._endpoints)
+        raw_hosts = ctx.options.get("allowed_egress_hosts")
+        if raw_hosts is not None:
+            host_items = [raw_hosts] if isinstance(raw_hosts, str) else list(raw_hosts)
+            eff_hosts = frozenset(str(h).strip().lower() for h in host_items if str(h).strip())
+        else:
+            eff_hosts = self._allowed_egress_hosts
+        guard = GitAndEgressGuard(
+            allowed_egress_hosts=eff_hosts,
+            allow_all_when_empty=False,
+            allow_private_ips=bool(ctx.options.get("allow_private_ips", self._allow_private_ips)),
+        )
         nodes: list[dict[str, Any]] = []
         warnings: list[str] = []
         for item in targets:
@@ -186,12 +212,12 @@ class HttpProbesHarvester(HarvesterPlugin):
             if not url:
                 continue
             try:
-                self._guard.validate_outbound_url(url)
+                guard.validate_outbound_url(url)
                 if ctx.http_fetcher is not None:
                     code, _ = ctx.http_fetcher(url, {})
                 else:
                     req = Request(url, headers={"User-Agent": "omnibus-engine/2.0"})
-                    with urlopen(req, timeout=5, context=build_harvester_ssl_context()) as resp:  # noqa: S310
+                    with build_no_redirect_opener(build_harvester_ssl_context()).open(req, timeout=5) as resp:  # noqa: S310
                         code = int(getattr(resp, "status", 200))
                 status = "healthy" if 200 <= code < 400 else "degraded"
             except (URLError, OSError, PermissionError) as exc:
@@ -321,7 +347,7 @@ def load_harvester_pipeline(
     extra_plugins: Sequence[HarvesterPlugin] | None = None,
     *,
     include_connectors: bool = True,
-    include_entry_points: bool = True,
+    include_entry_points: bool = False,
 ) -> HarvesterRegistry:
     """Create a HarvesterRegistry preloaded with core, connector, and entry-point plugins."""
     from omnibus_engine.harvesters.git_layers import GitLayersHarvester, GitRepoHarvester

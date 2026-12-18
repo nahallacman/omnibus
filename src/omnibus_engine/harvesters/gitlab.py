@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request
 
 from omnibus_engine.harvesters._http import guarded_urlopen
@@ -16,6 +17,11 @@ from omnibus_engine.harvesters.registry import (
     build_harvester_ssl_context,
 )
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
+
+
+def _host_allowlist(url: str) -> frozenset[str]:
+    host = (urlparse(str(url or "").strip()).hostname or "").strip().lower().rstrip(".")
+    return frozenset({host}) if host else frozenset()
 
 
 class _BaseGitLabHarvester(HarvesterPlugin):
@@ -31,7 +37,7 @@ class _BaseGitLabHarvester(HarvesterPlugin):
 
     def __init__(self, base_url: str = "") -> None:
         self.base_url = base_url.rstrip("/")
-        self._guard = GitAndEgressGuard()
+        self._guard = GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(self.base_url))
 
     def _resolve_base_url(self, ctx: HarvestContext) -> str:
         return str(ctx.options.get("gitlab_url") or self.base_url).rstrip("/")
@@ -43,7 +49,8 @@ class _BaseGitLabHarvester(HarvesterPlugin):
         base = self._resolve_base_url(ctx)
         token = self._resolve_token(ctx)
         url = f"{base}{path}"
-        self._guard.validate_outbound_url(url)
+        guard = GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(base))
+        guard.validate_outbound_url(url)
         headers = {"Accept": "application/json", "PRIVATE-TOKEN": token}
         if ctx.http_fetcher is not None:
             status, body = ctx.http_fetcher(url, headers)
@@ -52,7 +59,7 @@ class _BaseGitLabHarvester(HarvesterPlugin):
         try:
             status, body = guarded_urlopen(
                 req,
-                guard=self._guard,
+                guard=guard,
                 timeout=10.0,
                 ssl_context=build_harvester_ssl_context(),
             )

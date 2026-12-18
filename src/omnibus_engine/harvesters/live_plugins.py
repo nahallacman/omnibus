@@ -8,9 +8,14 @@ import re
 import ssl
 from typing import Any, Callable, Mapping
 from urllib.error import URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
+
+
+def _host_allowlist(url: str) -> frozenset[str]:
+    host = (urlparse(str(url or "").strip()).hostname or "").strip().lower().rstrip(".")
+    return frozenset({host}) if host else frozenset()
 
 HttpFetcher = Callable[[str, dict[str, str], ssl.SSLContext | None, float], tuple[int, bytes]]
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
@@ -62,7 +67,6 @@ def harvest_prometheus_live(
     delegated_tokens: Mapping[str, str] = (),  # type: ignore[assignment]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], list[str]]:
     """Harvest Prometheus host CPU/RAM/GPU/VRAM/Temp (DCGM + nvidia-smi fallback) and firing alerts."""
-    guard = GitAndEgressGuard()
     api_url = str(
         cfg.get("api_url") or env.get("OMNIBUS_PROMETHEUS_API_URL") or env.get("BRAIN_PROMETHEUS_API_URL") or ""
     ).strip().rstrip("/")
@@ -71,6 +75,7 @@ def harvest_prometheus_live(
         api_url = f"{str(cfg['base_url']).rstrip('/')}/{proxy.lstrip('/')}"
     if not api_url:
         return [], [], {"hosts_measured": 0, "gpu_hosts_measured": 0, "firing_alerts_count": 0}, []
+    guard = GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(api_url))
 
     tok = _resolve_tok(delegated_tokens, "prometheus_metrics", "prometheus", "default") or str(
         env.get(str(cfg.get("token_env") or "OMNIBUS_PROMETHEUS_TOKEN")) or ""
@@ -256,12 +261,12 @@ def harvest_gitlab_live(
     delegated_tokens: Mapping[str, str] = (),  # type: ignore[assignment]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], list[str]]:
     """Harvest GitLab v4 repositories, latest CI pipeline gates, and open MRs (suppresses 401/403 skeletons)."""
-    guard = GitAndEgressGuard()
     api_url = str(
         cfg.get("api_url") or env.get("OMNIBUS_GITLAB_API_URL") or env.get("BRAIN_GITLAB_API_URL") or ""
     ).strip().rstrip("/")
     if not api_url:
         return [], [], {"open_mrs_count": 0, "tracked_projects": 0}, []
+    guard = GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(api_url))
     tok = _resolve_tok(delegated_tokens, "gitlab_direct", "gitlab", "default") or str(
         env.get(str(cfg.get("token_env") or "GITLAB_TOKEN")) or env.get("GITLAB_READ_TOKEN") or ""
     ).strip()
@@ -337,12 +342,12 @@ def harvest_harbor_live(
     delegated_tokens: Mapping[str, str] = (),  # type: ignore[assignment]
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Harvest Harbor / OCI v2 ``/health`` and project repository counts with offline fallback."""
-    guard = GitAndEgressGuard()
     api_url = str(
         cfg.get("api_url") or env.get("OMNIBUS_REGISTRY_API_URL") or env.get("BRAIN_REGISTRY_API_URL") or ""
     ).strip().rstrip("/")
     if not api_url:
         return [], []
+    guard = GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(api_url))
     tok = _resolve_tok(delegated_tokens, "harbor_registry", "harbor", "default")
     headers = {"Accept": "application/json", **({"Authorization": f"Bearer {tok}"} if tok else {})}
     projects = [str(p).strip() for p in (cfg.get("projects") or ("platform",)) if str(p).strip()]
@@ -381,10 +386,10 @@ def harvest_backstage_live(
     delegated_tokens: Mapping[str, str] = (),  # type: ignore[assignment]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     """Harvest Backstage Software Catalog HTTP entities and relations."""
-    guard = GitAndEgressGuard()
     base_url = str(cfg.get("base_url") or env.get("OMNIBUS_BACKSTAGE_URL") or env.get("BRAIN_BACKSTAGE_URL") or "").strip().rstrip("/")
     if not base_url:
         return [], [], []
+    guard = GitAndEgressGuard(allowed_egress_hosts=_host_allowlist(base_url))
     tok = _resolve_tok(delegated_tokens, "backstage_catalog", "backstage", "default") or str(
         env.get(str(cfg.get("token_env") or "OMNIBUS_BACKSTAGE_TOKEN")) or ""
     ).strip()

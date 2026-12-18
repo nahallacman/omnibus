@@ -25,6 +25,7 @@ from omnibus_engine.kg.staged_preview import (
 )
 from omnibus_engine.platform.tier_storage import assert_external_kg_write_target
 from omnibus_engine.security.boundary_linter import enforce_graph_boundary_gate, sanitize_git_url
+from omnibus_engine.security.harness_guard import resolve_harness_environment
 from omnibus_engine.security.harness_invariants import verify_git_worktree_isolation
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 
@@ -129,11 +130,12 @@ def verify_passive_mr_diff(changed_paths: Sequence[str]) -> dict[str, Any]:
 
 
 def _git(repo_dir: Path, *args: str, extra_config: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    cmd = ["git", "-C", str(repo_dir)]
+    cmd = ["git", "-C", str(repo_dir), "-c", "core.hooksPath=/dev/null"]
     for k, v in (extra_config or {}).items():
         cmd.extend(["-c", f"{k}={v}"])
     cmd.extend(args)
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    env = {**resolve_harness_environment(), "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False, env=env)
 
 
 def _slugify(value: str) -> str:
@@ -364,7 +366,12 @@ def stage_curated_mutation_mr(
         target_rel = target_rel[2:]
 
     safe_base = _validate_git_ref_name(base_branch, allow_protected=True)
-    assert_external_kg_write_target(repo / target_rel, allow_engine_repo_write=allow_engine_repo_write)
+    assert_external_kg_write_target(
+        repo / target_rel,
+        allow_engine_repo_write=allow_engine_repo_write,
+        allow_worktree_staging=True,
+        home=home,
+    )
     enforce_graph_boundary_gate(payload, target_tier=tier)
 
     subject = commit_subject.strip()

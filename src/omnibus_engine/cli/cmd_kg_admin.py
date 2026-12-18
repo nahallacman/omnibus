@@ -61,7 +61,7 @@ def register_kg_admin_commands(kg_sub: Any) -> None:
 
     p_ql = q_sub.add_parser("list", help="List queued KG candidate writes.")
     p_ql.add_argument("--status", default="pending", choices=("pending", "applied", "rejected", "all"))
-    p_ql.add_argument("--tier", default="all", choices=("all", "personal", "group", "company", "graphify", "jev"))
+    p_ql.add_argument("--tier", default="all", choices=("all", "personal", "group", "company", "graphify", "workspace"))
     p_ql.add_argument("--queue-file", default=None)
     p_ql.set_defaults(handler=_cmd_queue_list)
 
@@ -113,7 +113,7 @@ def register_kg_admin_commands(kg_sub: Any) -> None:
     p_pr.add_argument("--nodes", type=int, default=150)
     p_pr.set_defaults(handler=_cmd_profile)
 
-    for alias in ("graphify-record", "jev-record"):
+    for alias in ("graphify-record", "record"):
         p_gr = kg_sub.add_parser(alias, help="Record an observation into .ai/graphify/ and optionally mirror to KG.")
         p_gr.add_argument("--id", required=True, help="Observation ID.")
         p_gr.add_argument("--service", required=True, help="Implicated service or component.")
@@ -121,13 +121,14 @@ def register_kg_admin_commands(kg_sub: Any) -> None:
         p_gr.add_argument("--symptom", default="")
         p_gr.add_argument("--root-cause", default="")
         p_gr.add_argument("--mirror-tier", default="personal", choices=("personal", "group", "company", "none"))
-        p_gr.add_argument("--workspace", "--jev-workspace", dest="workspace", default=None)
+        p_gr.add_argument("--workspace", dest="workspace", default=None, help="Target workspace path.")
         p_gr.set_defaults(handler=_cmd_graphify_record)
 
 
 def _cmd_queue_list(args: argparse.Namespace) -> int:
     qfile = Path(args.queue_file) if args.queue_file else None
-    return _emit(list_queued_writes(status=args.status, tier=args.tier, queue_path=qfile))
+    tier = "graphify" if args.tier == "workspace" else args.tier
+    return _emit(list_queued_writes(status=args.status, tier=tier, queue_path=qfile))
 
 
 def _cmd_queue_approve(args: argparse.Namespace) -> int:

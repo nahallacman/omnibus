@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from omnibus_engine.store.factory import append_private_line
+
 METRICS_FILENAME = "omnibus_metrics.jsonl"
 DEFAULT_MAX_EVENTS = 5000
 
@@ -48,10 +50,8 @@ class MetricsLedger:
             "event": str(event_type),
         }
         entry.update(fields)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n"
-        with open(self.path, "a", encoding="utf-8", newline="\n") as fh:
-            fh.write(line)
+        append_private_line(self.path, line)
         return entry
 
     def read_events(self, limit: int = DEFAULT_MAX_EVENTS) -> list[dict[str, Any]]:

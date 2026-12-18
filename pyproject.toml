@@ -81,3 +81,16 @@ include = ["omnibus_engine*"]
 
 [tool.setuptools.package-data]
 "omnibus_engine.mcp" = ["assets/*.html"]
+
+[tool.setuptools.data-files]
+"share/omnibus-engine/plugin" = [
+    "plugin/plugin.json",
+    "plugin/README.md",
+    "plugin/mcp_config.json",
+    "plugin/hooks.template.json",
+]
+"share/omnibus-engine/plugin/assets" = ["plugin/assets/logo.svg"]
+"share/omnibus-engine/plugin/rules" = ["plugin/rules/AGENTS.md"]
+"share/omnibus-engine/plugin/agents" = ["plugin/agents/omnibus-curator.md"]
+"share/omnibus-engine/plugin/skills/omnibus-kg" = ["plugin/skills/omnibus-kg/SKILL.md"]
+"share/omnibus-engine/plugin/skills/omnibus-obsidian" = ["plugin/skills/omnibus-obsidian/SKILL.md"]

@@ -12,6 +12,7 @@ import re
 import socket
 import sys
 import time
+import tomllib
 from typing import Iterator
 import unittest
 
@@ -30,6 +31,39 @@ _OPSEC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gitlab_pat", re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}\b")),
     ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    (
+        "personal_home_path",
+        re.compile(
+            r"(?:/home|/Users)/(?!(?:dev|omnibus|linuxbrew|user|runner|ubuntu|alice|bob)(?:/|$))[A-Za-z0-9._-]+/"
+        ),
+    ),
+    ("pem_private_key", re.compile(r"-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----")),
+    (
+        "gcp_sa_private_key",
+        re.compile(r'"private_key"\s*:\s*"-----BEGIN\b|"private_key_id"\s*:\s*"[0-9a-fA-F]{16,}"'),
+    ),
+)
+_COMMON_SCAN_ROOTS: tuple[Path, ...] = (
+    SRC_DIR,
+    REPO_ROOT / "config",
+    REPO_ROOT / "containers",
+    REPO_ROOT / "devcontainer",
+    REPO_ROOT / "docs",
+    REPO_ROOT / "example-repos",
+    REPO_ROOT / "examples",
+    REPO_ROOT / "harness",
+    REPO_ROOT / "plugin",
+    REPO_ROOT / "scripts",
+    REPO_ROOT / "tests",
+    REPO_ROOT / ".github",
+    REPO_ROOT / "pyproject.toml",
+    REPO_ROOT / "requirements.txt",
+    REPO_ROOT / "requirements-lock.txt",
+    REPO_ROOT / "README.md",
+    REPO_ROOT / "CHANGELOG.md",
+    REPO_ROOT / "CONTRIBUTING.md",
+    REPO_ROOT / "SECURITY.md",
+    REPO_ROOT / "NOTICE.md",
 )
 _ZOMBIE_TOKENS = ("sub_hydrogen", "hydrogen_local", "hydrogen_cast")
 _ALLOWED_PLUGIN_KEYS = frozenset({
@@ -105,27 +139,14 @@ def _iter_repo_files(roots: tuple[Path, ...]) -> list[Path]:
 
 
 def verify_lf_endings() -> list[str]:
-    targets = _iter_repo_files((
-        SRC_DIR,
-        REPO_ROOT / "config",
-        REPO_ROOT / "containers",
-        REPO_ROOT / "docs",
-        REPO_ROOT / "example-repos",
-        REPO_ROOT / "plugin",
-        REPO_ROOT / "scripts",
-        REPO_ROOT / "tests",
-        REPO_ROOT / ".github",
-        REPO_ROOT / "pyproject.toml",
-        REPO_ROOT / "requirements.txt",
-        REPO_ROOT / "MANIFEST.in",
-        REPO_ROOT / ".gitignore",
-        REPO_ROOT / "README.md",
-        REPO_ROOT / "CHANGELOG.md",
-        REPO_ROOT / "CONTRIBUTING.md",
-        REPO_ROOT / "SECURITY.md",
-        REPO_ROOT / "NOTICE.md",
-        REPO_ROOT / "omnibus",
-    ))
+    targets = _iter_repo_files(
+        _COMMON_SCAN_ROOTS
+        + (
+            REPO_ROOT / "MANIFEST.in",
+            REPO_ROOT / ".gitignore",
+            REPO_ROOT / "omnibus",
+        )
+    )
     crlf_files: list[str] = []
     for path in targets:
         if path.suffix.lower() in _TEXT_SUFFIXES or path.name in {"omnibus", "Dockerfile.api", ".gitignore"}:
@@ -134,32 +155,64 @@ def verify_lf_endings() -> list[str]:
     return crlf_files
 
 
-def verify_opsec_and_zero_leaks() -> list[str]:
-    scan_targets = _iter_repo_files((
-        SRC_DIR,
-        REPO_ROOT / "config",
-        REPO_ROOT / "containers",
-        REPO_ROOT / "docs",
-        REPO_ROOT / "example-repos",
-        REPO_ROOT / "plugin",
-        REPO_ROOT / "scripts",
-        REPO_ROOT / ".github",
-        REPO_ROOT / "pyproject.toml",
-        REPO_ROOT / "requirements.txt",
-        REPO_ROOT / "README.md",
-        REPO_ROOT / "CHANGELOG.md",
-        REPO_ROOT / "CONTRIBUTING.md",
-        REPO_ROOT / "SECURITY.md",
-        REPO_ROOT / "NOTICE.md",
-        REPO_ROOT / "tests",
-    ))
+def _resolve_external_denylist_path(denylist_path: Path | str | None = None) -> Path:
+    if denylist_path is not None:
+        return Path(denylist_path).expanduser()
+    env_path = os.environ.get("OMNIBUS_OPSEC_DENYLIST", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return Path.home() / ".omnibus" / "opsec-denylist.txt"
+
+
+def load_external_opsec_denylist(
+    denylist_path: Path | str | None = None,
+) -> tuple[tuple[str, re.Pattern[str]], ...]:
+    """Load optional local OPSEC denylist rules without exposing private pattern literals."""
+    candidate = _resolve_external_denylist_path(denylist_path)
+    if not candidate.is_file():
+        return ()
+
+    rules: list[tuple[str, re.Pattern[str]]] = []
+    for line_no, raw_line in enumerate(
+        candidate.read_text(encoding="utf-8", errors="replace").splitlines(),
+        start=1,
+    ):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        rule_name = f"external_denylist:line_{line_no}"
+        if line.startswith("re:"):
+            expr = line[3:].strip()
+            if not expr:
+                continue
+            try:
+                compiled = re.compile(expr)
+            except re.error:
+                raise ValueError(f"Invalid regex in external OPSEC denylist at line {line_no}") from None
+        else:
+            compiled = re.compile(re.escape(line), re.IGNORECASE)
+        rules.append((rule_name, compiled))
+    return tuple(rules)
+
+
+def verify_opsec_and_zero_leaks(
+    scan_roots: tuple[Path, ...] | None = None,
+    *,
+    denylist_path: Path | str | None = None,
+) -> list[str]:
+    roots = _COMMON_SCAN_ROOTS if scan_roots is None else scan_roots
+    scan_targets = _iter_repo_files(roots)
+    patterns = _OPSEC_PATTERNS + load_external_opsec_denylist(denylist_path)
+    repo_resolved = REPO_ROOT.resolve()
+    self_resolved = Path(__file__).resolve()
     findings: list[str] = []
     for path in scan_targets:
-        if path.resolve() == Path(__file__).resolve():
+        resolved = path.resolve()
+        if resolved == self_resolved:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        for rule_name, pattern in _OPSEC_PATTERNS:
+        rel = path.relative_to(REPO_ROOT).as_posix() if resolved.is_relative_to(repo_resolved) else path.as_posix()
+        for rule_name, pattern in patterns:
             if pattern.search(text):
                 findings.append(f"{rel}: matched {rule_name}")
     return findings
@@ -217,6 +270,91 @@ def verify_v2_module_constraints() -> dict[str, object]:
         "module_count": len(py_files),
         "max_loc": max_loc,
         "max_loc_file": max_loc_file,
+        "errors": errors,
+    }
+
+
+_APP_HTML_VERSION_RE = re.compile(r"""appInfo\s*:\s*\{[^}]*\bversion\s*:\s*["']([^"']+)["']""")
+
+
+def _extract_init_version(init_path: Path) -> str | None:
+    tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "__version__":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        return node.value.value.strip()
+    return None
+
+
+def verify_version_parity() -> dict[str, object]:
+    """Assert that version declarations match across package, plugin, Python module, and MCP App HTML."""
+    errors: list[str] = []
+    versions: dict[str, str | None] = {}
+
+    pyproject_path = REPO_ROOT / "pyproject.toml"
+    plugin_json_path = REPO_ROOT / "plugin" / "plugin.json"
+    init_py_path = SRC_DIR / "omnibus_engine" / "__init__.py"
+    app_html_path = SRC_DIR / "omnibus_engine" / "mcp" / "assets" / "omnibus-app.html"
+
+    # 1. pyproject.toml
+    rel_py = "pyproject.toml"
+    if not pyproject_path.is_file():
+        versions[rel_py] = None
+        errors.append(f"Missing {rel_py}")
+    else:
+        parsed_toml = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        ver = str((parsed_toml.get("project") or {}).get("version") or "").strip() or None
+        versions[rel_py] = ver
+        if not ver:
+            errors.append(f"Could not extract [project].version from {rel_py}")
+
+    # 2. plugin/plugin.json
+    rel_plug = "plugin/plugin.json"
+    if not plugin_json_path.is_file():
+        versions[rel_plug] = None
+        errors.append(f"Missing {rel_plug}")
+    else:
+        parsed_json = json.loads(plugin_json_path.read_text(encoding="utf-8"))
+        ver = str(parsed_json.get("version") or "").strip() or None
+        versions[rel_plug] = ver
+        if not ver:
+            errors.append(f"Could not extract version from {rel_plug}")
+
+    # 3. src/omnibus_engine/__init__.py
+    rel_init = "src/omnibus_engine/__init__.py"
+    if not init_py_path.is_file():
+        versions[rel_init] = None
+        errors.append(f"Missing {rel_init}")
+    else:
+        ver = _extract_init_version(init_py_path)
+        versions[rel_init] = ver
+        if not ver:
+            errors.append(f"Could not extract __version__ from {rel_init}")
+
+    # 4. src/omnibus_engine/mcp/assets/omnibus-app.html
+    rel_html = "src/omnibus_engine/mcp/assets/omnibus-app.html"
+    if not app_html_path.is_file():
+        versions[rel_html] = None
+        errors.append(f"Missing {rel_html}")
+    else:
+        match = _APP_HTML_VERSION_RE.search(app_html_path.read_text(encoding="utf-8"))
+        ver = match.group(1).strip() if match else None
+        versions[rel_html] = ver
+        if not ver:
+            errors.append(f"Could not extract appInfo.version from {rel_html}")
+
+    distinct = sorted({v for v in versions.values() if v})
+    if len(distinct) > 1:
+        diff_lines = ", ".join(f"{k}={v!r}" for k, v in versions.items())
+        errors.append(f"Version drift detected across manifests/assets ({distinct}): {diff_lines}")
+
+    canonical = distinct[0] if len(distinct) == 1 and all(versions.values()) else None
+    return {
+        "ok": len(errors) == 0,
+        "version": canonical,
+        "versions": versions,
         "errors": errors,
     }
 
@@ -383,6 +521,7 @@ def main() -> int:
     opsec = verify_opsec_and_zero_leaks()
     constraints = verify_v2_module_constraints()
     plugin_hygiene = verify_plugin_and_public_hygiene()
+    version_parity = verify_version_parity()
     unit_res = run_unittest_dir(REPO_ROOT / "tests" / "unit", airgap_trap=True)
     integ_res = run_unittest_dir(REPO_ROOT / "tests" / "integration", airgap_trap=False)
 
@@ -392,6 +531,7 @@ def main() -> int:
         "opsec_findings": opsec,
         "module_constraints": constraints,
         "plugin_public_hygiene": plugin_hygiene,
+        "version_parity": version_parity,
         "unit_tests": unit_res,
         "integration_tests": integ_res,
     }
@@ -406,10 +546,14 @@ def main() -> int:
         and not opsec
         and bool(constraints["ok"])
         and bool(plugin_hygiene["ok"])
+        and bool(version_parity["ok"])
         and bool(unit_res["ok"])
         and bool(integ_res["ok"])
         and unit_fast_ok
     )
+    if not version_parity["ok"]:
+        for err in version_parity["errors"]:
+            print(f"FAIL: version_parity: {err}", file=sys.stderr)
     if not unit_fast_ok:
         print(f"FAIL: unit suite took {unit_res['elapsed_seconds']}s (>= {unit_budget}s budget)", file=sys.stderr)
     return 0 if all_ok else 1
