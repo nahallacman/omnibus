@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 from typing import Any, Dict, Optional, Tuple
 
+from omnibus_engine.platform.adapter import get_platform_adapter
 from omnibus_engine.platform.keystore import (
     OmnibusHomeSecurityError,
     ensure_private_dir,
@@ -54,10 +55,11 @@ class ToolRepoWriteBlockedError(ValueError):
 
 
 def _has_symlink_component(path: Path) -> bool:
+    adapter = get_platform_adapter()
     cur = Path(path)
     while True:
         try:
-            if cur.is_symlink() or is_junction_path_compat(cur):
+            if (cur.is_symlink() and not adapter.is_trusted_os_root_symlink(cur)) or is_junction_path_compat(cur):
                 return True
         except OSError:
             return True

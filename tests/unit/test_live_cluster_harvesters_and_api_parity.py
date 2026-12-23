@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -256,6 +257,9 @@ class TestLiveClusterHarvestersAndApiParity(unittest.TestCase):
         self.assertEqual(toks["gitlab"], "gl-1")
         self.assertEqual(toks["prometheus"], "pr-1")
         self.assertEqual(toks["backstage"], "bs-1")
+
+        if importlib.util.find_spec("fastapi") is None:
+            self.skipTest("fastapi optional [server] extra not installed")
 
         with tempfile.TemporaryDirectory() as tmp:
             store = create_store(str(Path(tmp) / "state"))

@@ -1172,6 +1172,39 @@ class TestSecurityTighteningAudit(unittest.TestCase):
             self.assertNotIn("creationflags", boot_seen_kw)
             self.assertIsInstance(boot_seen_kw.get("startupinfo"), _FakeStartupInfo)
 
+    def test_trusted_macos_root_symlink_allows_only_root_owned_system_links(self) -> None:
+        from pathlib import PurePosixPath
+        from omnibus_engine.platform.adapter import PosixPlatformAdapter
+
+        adapter = PosixPlatformAdapter()
+        sym_root = SimpleNamespace(st_mode=0o120755, st_uid=0)
+        sym_nonroot = SimpleNamespace(st_mode=0o120755, st_uid=501)
+        with (
+            mock.patch("omnibus_engine.platform.adapter.sys.platform", "darwin"),
+            mock.patch("omnibus_engine.platform.adapter.os.lstat", return_value=sym_root),
+            mock.patch("omnibus_engine.platform.adapter.os.readlink", return_value="private/var"),
+        ):
+            self.assertTrue(adapter.is_trusted_os_root_symlink(PurePosixPath("/var")))  # type: ignore[arg-type]
+            self.assertFalse(adapter.is_trusted_os_root_symlink(PurePosixPath("/var/folders/evil")))  # type: ignore[arg-type]
+        with (
+            mock.patch("omnibus_engine.platform.adapter.sys.platform", "linux"),
+            mock.patch("omnibus_engine.platform.adapter.os.lstat", return_value=sym_root),
+            mock.patch("omnibus_engine.platform.adapter.os.readlink", return_value="private/var"),
+        ):
+            self.assertFalse(adapter.is_trusted_os_root_symlink(PurePosixPath("/var")))  # type: ignore[arg-type]
+        with (
+            mock.patch("omnibus_engine.platform.adapter.sys.platform", "darwin"),
+            mock.patch("omnibus_engine.platform.adapter.os.lstat", return_value=sym_nonroot),
+            mock.patch("omnibus_engine.platform.adapter.os.readlink", return_value="private/var"),
+        ):
+            self.assertFalse(adapter.is_trusted_os_root_symlink(PurePosixPath("/var")))  # type: ignore[arg-type]
+        with (
+            mock.patch("omnibus_engine.platform.adapter.sys.platform", "darwin"),
+            mock.patch("omnibus_engine.platform.adapter.os.lstat", return_value=sym_root),
+            mock.patch("omnibus_engine.platform.adapter.os.readlink", return_value="/tmp/attacker"),
+        ):
+            self.assertFalse(adapter.is_trusted_os_root_symlink(PurePosixPath("/var")))  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

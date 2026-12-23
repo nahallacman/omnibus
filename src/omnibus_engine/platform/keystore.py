@@ -60,7 +60,7 @@ def validate_omnibus_home_path(path: Union[Path, str], *, check_git_repo: bool =
             except OSError as exc:
                 raise OmnibusHomeSecurityError(f"Cannot inspect OMNIBUS_HOME component '{cur}': {exc}") from exc
             if comp_st is not None:
-                if stat.S_ISLNK(comp_st.st_mode):
+                if stat.S_ISLNK(comp_st.st_mode) and not get_platform_adapter().is_trusted_os_root_symlink(cur):
                     raise OmnibusHomeSecurityError(f"OMNIBUS_HOME path component '{cur}' must not be a symlink")
                 if cur != candidate and not stat.S_ISDIR(comp_st.st_mode):
                     raise OmnibusHomeSecurityError(f"OMNIBUS_HOME ancestor '{cur}' is not a directory")
@@ -106,7 +106,7 @@ def ensure_private_dir(path: Path) -> Path:
     missing: list[Path] = []
     cur = validated
     while cur.parent != cur and not cur.exists():
-        if cur.is_symlink():
+        if cur.is_symlink() and not adapter.is_trusted_os_root_symlink(cur):
             raise OmnibusHomeSecurityError(f"Refusing to traverse symlink directory '{cur}'")
         missing.append(cur)
         cur = cur.parent

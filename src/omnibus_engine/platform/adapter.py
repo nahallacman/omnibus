@@ -79,6 +79,10 @@ class PlatformAdapter(ABC):
         except OSError:
             return False
 
+    def is_trusted_os_root_symlink(self, path: Path) -> bool:
+        """Return True only for immutable root-owned OS compatibility symlinks."""
+        return False
+
     @abstractmethod
     def chmod_if_supported(self, path: Union[Path, str], mode: int) -> None: ...
 
@@ -153,6 +157,19 @@ class PosixPlatformAdapter(PlatformAdapter):
     @property
     def family(self) -> str:
         return "posix"
+
+    def is_trusted_os_root_symlink(self, path: Path) -> bool:
+        # macOS SIP ships root-owned compatibility symlinks (/var, /tmp, /etc -> private/*).
+        if sys.platform != "darwin":
+            return False
+        raw = os.fspath(path)
+        if raw not in {"/var", "/tmp", "/etc"}:
+            return False
+        try:
+            st, target = os.lstat(raw), os.readlink(raw)
+        except OSError:
+            return False
+        return stat.S_ISLNK(st.st_mode) and st.st_uid == 0 and target in {f"private{raw}", f"/private{raw}"}
 
     def chmod_if_supported(self, path: Union[Path, str], mode: int) -> None:
         os.chmod(path, mode)

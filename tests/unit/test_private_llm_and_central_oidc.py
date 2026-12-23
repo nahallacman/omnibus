@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -199,6 +200,8 @@ class TrailingSlashOidcAndCentralModeTests(unittest.TestCase):
         self.assertEqual(len(stream_only["edges"]), 1)
 
     def test_fastapi_central_config_lease_slice_and_aead_roundtrip(self) -> None:
+        if importlib.util.find_spec("fastapi") is None:
+            self.skipTest("fastapi optional [server] extra not installed")
         from tests._asgi_client import ASGIClient
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -353,6 +356,8 @@ class TrailingSlashOidcAndCentralModeTests(unittest.TestCase):
             load_authz_policy_from_env({"OMNIBUS_AUTHZ_POLICY_JSON": "{" + " " * 66000 + "}"})
 
     def test_central_get_slice_merges_live_graph_with_mls_filtering_and_oidc_policy(self) -> None:
+        if importlib.util.find_spec("fastapi") is None:
+            self.skipTest("fastapi optional [server] extra not installed")
         from tests._asgi_client import ASGIClient
 
         priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
