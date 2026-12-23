@@ -15,6 +15,7 @@ import secrets
 import threading
 from typing import Any, Mapping
 
+from omnibus_engine import get_runtime_version
 from omnibus_engine.api.auth import is_truthy_env
 from omnibus_engine.api.central_sync import CentralOmnibusService, CentralPolicy
 from omnibus_engine.harvesters.ask_engine import answer_graph_question
@@ -102,7 +103,7 @@ class OmnibusAPIService:
         payload: dict[str, Any] = {
             "status": "ok",
             "service": "omnibus-engine",
-            "version": "2.0.0",
+            "version": get_runtime_version(),
             "replica_id": self.replica_id,
             "backend": self.store.backend_name,
         }
@@ -125,7 +126,7 @@ class OmnibusAPIService:
         edges = self.store.list_kg_edges()
         return {
             "status": "ok",
-            "version": "2.0.0",
+            "version": get_runtime_version(),
             "replica_id": self.replica_id,
             "backend": self.store.backend_name,
             "counts": {
@@ -517,7 +518,59 @@ class OmnibusAPIService:
         tier: str | None = None,
     ) -> dict[str, Any]:
         clearance = SecurityLabel(rank, frozenset(compartments or ()))
-        return self.central.get_slice(clearance, tier=tier)
+        base = self.central.get_slice(clearance, tier=tier)
+        norm_tier = str(tier).strip().lower() if tier is not None else ""
+        # Merge live harvested + curated company nodes into central slices when no non-company tier is requested.
+        if norm_tier in {"", "company"} and has_live_harvester_config():
+            live_doc = self._load_live_cluster_graph(force_refresh=False)
+            raw_live_nodes = live_doc.get("nodes") if isinstance(live_doc, dict) else None
+            if raw_live_nodes:
+                if isinstance(raw_live_nodes, Mapping):
+                    live_list = [
+                        {**dict(v), "id": str(k)}
+                        for k, v in raw_live_nodes.items()
+                        if isinstance(v, Mapping)
+                    ]
+                else:
+                    live_list = [dict(n) for n in raw_live_nodes if isinstance(n, Mapping) and n.get("id")]
+                visible_live = apply_visibility_filter(live_list, clearance)
+                merged_by_id: dict[str, dict[str, Any]] = {}
+                for node in base.get("nodes") or []:
+                    if isinstance(node, dict) and node.get("id"):
+                        merged_by_id[str(node["id"])] = dict(node)
+                for node in visible_live:
+                    nid = str(node["id"])
+                    if nid not in merged_by_id:
+                        entry = dict(node)
+                        entry.setdefault("tier", "company")
+                        merged_by_id[nid] = entry
+                merged_nodes = list(merged_by_id.values())
+                visible_ids = set(merged_by_id.keys())
+                merged_edges: list[dict[str, Any]] = []
+                seen_edges: set[tuple[str, str, str]] = set()
+                for edge in list(base.get("edges") or []) + list((live_doc or {}).get("edges") or []):
+                    if not isinstance(edge, Mapping):
+                        continue
+                    src = str(edge.get("source") or edge.get("from") or "")
+                    tgt = str(edge.get("target") or edge.get("to") or "")
+                    rel = str(edge.get("relation") or edge.get("type") or "")
+                    if not src or not tgt or src not in visible_ids or tgt not in visible_ids:
+                        continue
+                    key = (src, tgt, rel)
+                    if key in seen_edges:
+                        continue
+                    seen_edges.add(key)
+                    e_out = dict(edge)
+                    e_out.setdefault("source", src)
+                    e_out.setdefault("target", tgt)
+                    merged_edges.append(e_out)
+                return {
+                    **base,
+                    "graph_revision": compute_graph_revision(merged_nodes, merged_edges),
+                    "nodes": merged_nodes,
+                    "edges": merged_edges,
+                }
+        return base
 
     def central_upsert_node(
         self,

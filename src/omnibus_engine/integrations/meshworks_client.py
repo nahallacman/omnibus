@@ -42,7 +42,10 @@ def meshworks_status() -> dict[str, Any]:
         "installed": installed,
         "recommended": True,
         "required_for_core_mcp": False,
-        "install_hint": 'pip install "omnibus-engine[meshworks]" (or install meshworks>=2.0 alongside omnibus-engine)',
+        "install_hint": (
+            'pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1" '
+            "(optional companion installed from tagged GitHub release; not published on PyPI)"
+        ),
         "unlocked_capabilities": [
             "model_casting_and_mls_clamping",
             "system1_incident_triage",
@@ -60,8 +63,11 @@ def _require_submodule(alias: str, feature: str) -> Any:
     except ImportError as exc:
         raise MeshworksNotInstalledError(
             f"Optional companion package 'meshworks' (>=2.0) is recommended and required for {feature}. "
-            "Core Omnibus MCP, hooks, harvesters, and Knowledge Graph features work standalone; "
-            'install Meshworks with `pip install "omnibus-engine[meshworks]"` (or from https://github.com/nahallacman/meshworks).'
+            "Core Omnibus MCP, hooks, harvesters, and Knowledge Graph features work standalone. "
+            "Meshworks is not published on PyPI (the legacy `omnibus-engine[meshworks]` PyPI extra was removed "
+            "to prevent dependency confusion); install it from its tagged GitHub release: "
+            '`pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1"` '
+            "(see https://github.com/nahallacman/meshworks/releases)."
         ) from exc
 
 

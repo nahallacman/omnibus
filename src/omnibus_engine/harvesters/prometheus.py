@@ -10,7 +10,12 @@ from urllib.parse import quote
 from urllib.request import Request
 
 from omnibus_engine.harvesters._http import guarded_urlopen
-from omnibus_engine.harvesters.registry import HarvestContext, HarvesterPlugin, HarvestResult
+from omnibus_engine.harvesters.registry import (
+    HarvestContext,
+    HarvesterPlugin,
+    HarvestResult,
+    build_harvester_ssl_context,
+)
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
 
 
@@ -24,15 +29,31 @@ class PrometheusMetricsHarvester(HarvesterPlugin):
         self.base_url = base_url.rstrip("/")
         self._guard = GitAndEgressGuard()
 
+    def _effective_guard(self, ctx: HarvestContext) -> GitAndEgressGuard:
+        approved = str(ctx.options.get("_approved_egress_host") or "").strip().lower().rstrip(".")
+        if approved:
+            return GitAndEgressGuard(allowed_egress_hosts=frozenset({approved}))
+        return self._guard
+
     def harvest(self, ctx: HarvestContext) -> HarvestResult:
-        base = str(ctx.options.get("prometheus_url") or self.base_url).rstrip("/")
+        cap = ctx.egress_capability
+        if cap is not None:
+            cap.assert_provider("prometheus")
+            base = cap.base_url
+            token = cap.token
+        else:
+            base = str(ctx.options.get("prometheus_url") or self.base_url).rstrip("/")
+            token = str(ctx.delegated_tokens.get("prometheus") or "").strip()
         if not base:
             return HarvestResult(plugin_id=self.plugin_id, status="degraded", warnings=["No prometheus_url set."])
         promql = str(ctx.options.get("promql") or "up")
         url = f"{base}/api/v1/query?query={quote(promql)}"
-        self._guard.validate_outbound_url(url)
+        if cap is not None:
+            guard = cap.assert_url_allowed(url)
+        else:
+            guard = self._effective_guard(ctx)
+            guard.validate_outbound_url(url)
         headers: dict[str, str] = {"Accept": "application/json"}
-        token = str(ctx.delegated_tokens.get("prometheus") or "").strip()
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
@@ -42,7 +63,12 @@ class PrometheusMetricsHarvester(HarvesterPlugin):
                 payload: Any = json.loads(raw.decode("utf-8")) if raw else {}
             else:
                 req = Request(url, headers=headers)
-                status, raw_body = guarded_urlopen(req, guard=self._guard, timeout=8.0)
+                status, raw_body = guarded_urlopen(
+                    req,
+                    guard=guard,
+                    timeout=8.0,
+                    ssl_context=build_harvester_ssl_context(),
+                )
                 payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
         except HTTPError as exc:
             status = int(exc.code)

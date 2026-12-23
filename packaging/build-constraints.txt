@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Pinned PEP-517 isolated build backend constraints consumed via PIP_CONSTRAINT
+# during release builds (`python -m build --outdir dist`) for deterministic packaging.
+setuptools==84.2.1
+wheel==0.48.0

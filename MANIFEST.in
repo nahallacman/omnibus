@@ -1,5 +1,6 @@
-include README.md LICENSE NOTICE.md SECURITY.md CONTRIBUTING.md CHANGELOG.md requirements.txt pyproject.toml
+include README.md LICENSE NOTICE.md PRIVACY.md SECURITY.md CONTRIBUTING.md CHANGELOG.md requirements.txt pyproject.toml
 recursive-include src *.py *.html
+recursive-include src/omnibus_engine/plugin_bundle *
 recursive-include config *.json
 recursive-include containers Dockerfile*
 recursive-include plugin *

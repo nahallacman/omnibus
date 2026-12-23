@@ -58,7 +58,14 @@ def register_sources_commands(subparsers: Any) -> None:
 
     p_sync = src_sub.add_parser("sync", help="Run Zero-AI harvest across one or all enabled sources.")
     p_sync.add_argument("--id", default=None, help="Optional single source ID to sync (defaults to all enabled).")
+    p_sync.add_argument("--if-changed", action="store_true", help="Only re-sync sources whose fingerprint changed since last run.")
     p_sync.set_defaults(handler=_cmd_sources_sync)
+
+    p_watch = src_sub.add_parser("watch", help="Continuously sync changed sources using Zero-LLM fingerprint polling.")
+    p_watch.add_argument("--id", default=None, help="Optional single source ID to watch.")
+    p_watch.add_argument("--interval", type=float, default=120.0, help="Polling interval in seconds (default: 120).")
+    p_watch.add_argument("--once", action="store_true", help="Run a single fingerprint-gated tick and exit.")
+    p_watch.set_defaults(handler=_cmd_sources_watch)
 
 
 def _cmd_sources_types(_args: argparse.Namespace) -> int:
@@ -122,9 +129,28 @@ def _cmd_sources_remove(args: argparse.Namespace) -> int:
 
 def _cmd_sources_sync(args: argparse.Namespace) -> int:
     try:
-        res = sync_sources(source_id=args.id)
+        if bool(getattr(args, "if_changed", False)):
+            from omnibus_engine.harvesters.continuous_sync import sync_sources_if_changed
+
+            res = sync_sources_if_changed(source_id=args.id)
+        else:
+            res = sync_sources(source_id=args.id)
     except (KeyError, ValueError) as exc:
         _emit({"ok": False, "error": str(exc)})
         return 2
     _emit(res)
     return 0 if res.get("ok") else 1
+
+
+def _cmd_sources_watch(args: argparse.Namespace) -> int:
+    from omnibus_engine.harvesters.continuous_sync import watch_sources
+
+    max_ticks = 1 if bool(args.once) else None
+    try:
+        reports = watch_sources(interval_seconds=float(args.interval), max_ticks=max_ticks, source_id=args.id)
+    except (KeyError, ValueError) as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 2
+    payload = reports[0] if max_ticks == 1 else {"ok": all(r.get("ok") for r in reports), "ticks": len(reports), "reports": reports}
+    _emit(payload)
+    return 0 if payload.get("ok") else 1

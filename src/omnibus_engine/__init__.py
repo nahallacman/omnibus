@@ -3,6 +3,16 @@
 
 from __future__ import annotations
 
+import os
+
+__version__ = "2.2.0"
+
+
+def get_runtime_version() -> str:
+    """Return runtime service version, preferring ``OMNIBUS_VERSION`` over package ``__version__``."""
+    return os.environ.get("OMNIBUS_VERSION", "").strip() or __version__
+
+
 from omnibus_engine.kg.graph import KnowledgeGraph, build_ecosystem_knowledge_graph
 from omnibus_engine.platform.adapter import (
     PlatformAdapter,
@@ -21,8 +31,6 @@ from omnibus_engine.store.postgres_store import PostgresStore
 from omnibus_engine.store.protocol import OmnibusStateStore
 from omnibus_engine.store.sqlite_store import SQLiteStore
 
-__version__ = "2.0.0"
-
 __all__ = [
     "AccessLease",
     "OMNIBUS_ROOT",
@@ -40,5 +48,6 @@ __all__ = [
     "build_ecosystem_knowledge_graph",
     "create_store",
     "get_platform_adapter",
+    "get_runtime_version",
     "platform_adapter_override",
 ]

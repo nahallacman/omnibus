@@ -5,18 +5,39 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import re
 from typing import Any, BinaryIO
 from urllib.parse import urlparse
 
-from omnibus_engine.harvesters.obsidian import is_reserved_device_name
-from omnibus_engine.platform.tier_storage import assert_external_kg_write_target
-from omnibus_engine.security.mls_lattice import is_forbidden_ssrf_ip
+from omnibus_engine.platform.keystore import omnibus_home
+from omnibus_engine.platform.tier_storage import _has_symlink_component, assert_external_kg_write_target
+from omnibus_engine.security.mls_lattice import SecurityLabel, is_forbidden_ssrf_ip
+from omnibus_engine.security.path_and_dlp_guards import (
+    UNSAFE_URL_CHARS_RE,
+    reject_unc_or_device_path,
+)
 
 MAX_MCP_MESSAGE_BYTES = 4 * 1024 * 1024
 MAX_MCP_HEADER_LINE_BYTES = 8192
 MAX_MCP_HEADERS = 64
-_UNSAFE_URL_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f()\[\]<>\"'`]")
+# Shared unsafe-URL regex (blocks whitespace, control chars, Markdown/HTML delimiters, and backslashes).
+_UNSAFE_URL_CHARS_RE = UNSAFE_URL_CHARS_RE
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+    "169.254.169.254",
+})
+_PROTECTED_OMNIBUS_FILENAMES: frozenset[str] = frozenset({
+    "config.json",
+    "sources.json",
+    "write-queue.json",
+    "kg_write_queue.json",
+    "curated-graph.json",
+    "knowledge-graph.json",
+    "staged-preview.json",
+    "oidc-session.aead.json",
+})
 
 
 class MCPProtocolError(ValueError):
@@ -33,19 +54,69 @@ def _validate_opscryer_url(raw: Any) -> str | None:
     """Validate optional OpsCryer base URL against unsafe schemes, credentials, SSRF, and Markdown injection."""
     if raw is None or not str(raw).strip():
         return None
-    text = str(raw).strip()
-    if _UNSAFE_URL_CHARS_RE.search(text):
+    cleaned = str(raw).strip()
+    if _UNSAFE_URL_CHARS_RE.search(cleaned):
         raise ValueError("Invalid opscryer_url: contains forbidden whitespace, control, or markup characters.")
-    parsed = urlparse(text)
+    parsed = urlparse(cleaned)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         raise ValueError("Invalid opscryer_url: only http:// and https:// URLs with a host are permitted.")
-    # Reject embedded userinfo, query strings, or fragments on a cockpit base URL.
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+    # Reject embedded userinfo (including empty userinfo/@), query strings, or fragments (including trailing ?/#).
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or "?" in cleaned
+        or "#" in cleaned
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError("Invalid opscryer_url: base URL must not contain credentials, query, or fragment.")
+    # Force port validation so malformed/out-of-range ports fail closed.
+    _ = parsed.port
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or is_forbidden_ssrf_ip(host):
+    # Block empty hosts, cloud metadata hostnames, and forbidden SSRF IPs.
+    if not host or host in _BLOCKED_METADATA_HOSTS or is_forbidden_ssrf_ip(host):
         raise ValueError(f"Invalid opscryer_url: host '{host}' is blocked by SSRF policy.")
-    return text
+    return cleaned
+
+
+def _reject_nul_in_value(value: Any, *, field: str) -> None:
+    """Recursively reject embedded NUL bytes across strings, lists, and dicts."""
+    if isinstance(value, str):
+        if "\x00" in value:
+            raise ValueError(f"Parameter '{field}' must not contain NUL bytes.")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _reject_nul_in_value(k, field=field)
+            _reject_nul_in_value(v, field=field)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_nul_in_value(item, field=field)
+
+
+def _validate_bounded_str(
+    raw: Any,
+    *,
+    name: str,
+    max_len: int,
+    required: bool = True,
+    default: str = "",
+) -> str:
+    """Validate a string parameter against missing/empty values, NUL bytes, and length bounds."""
+    if raw is None:
+        if required:
+            raise ValueError(f"Parameter '{name}' is required.")
+        return default
+    if not isinstance(raw, str):
+        raise ValueError(f"Parameter '{name}' must be a string.")
+    if "\x00" in raw:
+        raise ValueError(f"Parameter '{name}' must not contain NUL bytes.")
+    if len(raw) > max_len:
+        raise ValueError(f"Parameter '{name}' exceeds maximum length ({len(raw)} > {max_len}).")
+    cleaned = raw.strip()
+    if required and not cleaned:
+        raise ValueError(f"Parameter '{name}' must be a non-empty string.")
+    return cleaned or default
 
 
 def _validate_int_arg(raw: Any, default: int, *, min_val: int, max_val: int, name: str) -> int:
@@ -56,24 +127,98 @@ def _validate_int_arg(raw: Any, default: int, *, min_val: int, max_val: int, nam
     return max(min_val, min(max_val, int(raw)))
 
 
+def _validate_bool_arg(raw: Any, default: bool, *, name: str) -> bool:
+    """Validate an optional boolean MCP parameter strictly (reject strings/ints like 'false' or 1)."""
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ValueError(f"Parameter '{name}' must be a boolean, got {type(raw).__name__}.")
+    return raw
+
+
+def _validate_optional_bool_arg(raw: Any, *, name: str) -> bool | None:
+    """Validate a tri-state optional boolean MCP parameter (None or strict bool)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, bool):
+        raise ValueError(f"Parameter '{name}' must be a boolean, got {type(raw).__name__}.")
+    return raw
+
+
+def _filter_harvest_warnings(
+    warnings: list[Any],
+    note_nodes: list[dict[str, Any]],
+    visible_notes: list[dict[str, Any]],
+    clearance: SecurityLabel,
+) -> list[str]:
+    """Strip warnings referencing hidden or non-visible note paths when MLS clearance is enforced."""
+    visible_ids = {str(n.get("id") or "") for n in visible_notes}
+    visible_rels: set[str] = set()
+    hidden_rels: set[str] = set()
+    for n in note_nodes:
+        rel = str((n.get("metadata") or {}).get("relative_path") or "").strip().lower()
+        if not rel:
+            continue
+        if str(n.get("id") or "") in visible_ids:
+            visible_rels.add(rel)
+        else:
+            hidden_rels.add(rel)
+
+    filtered: list[str] = []
+    restrict_unknown = clearance.rank < 100
+    for raw_w in warnings or []:
+        w = str(raw_w)
+        w_low = w.lower()
+        # Omit any warning that mentions a classified note's relative path above caller clearance.
+        if any(hr in w_low for hr in hidden_rels):
+            continue
+        if restrict_unknown:
+            prefix, sep, _rest = w.partition(": ")
+            norm_prefix = prefix.strip().lower()
+            # Drop note-prefixed or refused-path warnings referencing paths not proven visible at caller clearance.
+            if sep and norm_prefix.endswith(".md") and norm_prefix not in visible_rels:
+                continue
+            if w_low.startswith("refused ") and sep:
+                continue
+        filtered.append(w)
+    return filtered
+
+
 def _validate_harvest_output_path(raw: Any) -> Path:
-    """Validate optional JSON export path for obsidian harvest against path/symlink/repo escapes."""
-    text = str(raw or "").strip()
-    if not text or "\x00" in text:
-        raise ValueError("Harvest output path must be a non-empty path without NUL bytes.")
+    """Validate optional JSON export path strictly inside <OMNIBUS_HOME>/exports/ without symlink/junction/UNC escapes."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Harvest output path must be a non-empty path string.")
+    text = raw.strip()
+    reject_unc_or_device_path(text)
     out_path = Path(text)
-    if is_reserved_device_name(out_path.name):
-        raise ValueError(f"Refused reserved device output path: '{out_path.name}'.")
     if out_path.suffix.lower() != ".json":
         raise ValueError("Harvest output path must end with '.json'.")
-    assert_external_kg_write_target(out_path)
-    return out_path
+    if out_path.name.lower() in _PROTECTED_OMNIBUS_FILENAMES:
+        raise ValueError(f"Refused overwriting protected Omnibus state file: '{out_path.name}'.")
+
+    exports_root = omnibus_home() / "exports"
+    reject_unc_or_device_path(exports_root)
+    if _has_symlink_component(exports_root):
+        raise ValueError(f"Refused symlink or junction in exports directory: '{exports_root}'.")
+    candidate = out_path if out_path.is_absolute() else (exports_root / out_path)
+    if _has_symlink_component(candidate):
+        raise ValueError(f"Refused symlink or junction in harvest output path: '{candidate}'.")
+
+    resolved_exports = exports_root.resolve(strict=False)
+    resolved_candidate = candidate.resolve(strict=False)
+    # Confine MCP harvest exports strictly inside <OMNIBUS_HOME>/exports/ so config/tier/arbitrary files cannot be overwritten.
+    if resolved_candidate == resolved_exports or not resolved_candidate.is_relative_to(resolved_exports):
+        raise ValueError(
+            f"Harvest output path must reside inside '{resolved_exports}' (refused '{resolved_candidate}')."
+        )
+    assert_external_kg_write_target(resolved_candidate)
+    return resolved_candidate
 
 
 def _parse_json_object(raw_bytes: bytes, framing: str) -> dict[str, Any]:
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise MCPProtocolError(f"Parse error: {exc}", code=-32700, framing=framing, fatal=False) from exc
     if not isinstance(parsed, dict):
         raise MCPProtocolError(
@@ -135,11 +280,21 @@ def _read_message(stream: BinaryIO, *, max_bytes: int = MAX_MCP_MESSAGE_BYTES) -
                 raise MCPProtocolError(
                     "Parse error: malformed MCP message framing.",
                     code=-32700,
-                    framing="jsonl",
-                    fatal=False,
+                    framing="lsp",
+                    fatal=True,
                 )
             k, v = decoded.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
+            key = k.strip().lower()
+            val = v.strip()
+            # Reject duplicate conflicting Content-Length headers to prevent framing desync/smuggling.
+            if key == "content-length" and "content-length" in headers and headers["content-length"] != val:
+                raise MCPProtocolError(
+                    "Invalid Request: conflicting duplicate Content-Length headers.",
+                    code=-32600,
+                    framing="lsp",
+                    fatal=True,
+                )
+            headers[key] = val
             line = stream.readline(MAX_MCP_HEADER_LINE_BYTES + 1)
             if len(line) > MAX_MCP_HEADER_LINE_BYTES:
                 raise MCPProtocolError(

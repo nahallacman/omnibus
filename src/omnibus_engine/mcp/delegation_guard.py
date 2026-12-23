@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 DEFAULT_INLINE_OVERRIDE_PHRASES: tuple[str, ...] = (
@@ -236,9 +237,13 @@ def _parse_yaml_delegation_block(text: str) -> dict[str, Any]:
 
 
 def load_delegation_policy(workspace: Path | None) -> dict[str, Any]:
-    """Load Hybrid delegation policy defaults with optional ``.ai/harness.yaml`` overrides."""
+    """Load Hybrid delegation policy (opt-in by default via ``.ai/harness.yaml`` or env)."""
+    env_flag = os.environ.get("OMNIBUS_DELEGATION_GUARD", "").strip().lower()
+    env_mode = os.environ.get("OMNIBUS_GOVERNANCE_MODE", "").strip().lower()
+    # Default disabled for clean-room installs; activate only via env opt-in or workspace .ai/harness.yaml.
+    env_enabled = env_flag in {"1", "true", "yes", "on"} or (env_mode == "strict" and env_flag not in {"0", "false", "no", "off"})
     policy: dict[str, Any] = {
-        "enabled": True, "mode": "hybrid", "soft_block_heavy_call_threshold": 4,
+        "enabled": env_enabled, "mode": "strict" if env_mode == "strict" else "hybrid", "soft_block_heavy_call_threshold": 4,
         "coordinator_micro_command_allowance": 2, "stop_audit_enabled": True,
         "allow_inline_override_phrases": DEFAULT_INLINE_OVERRIDE_PHRASES,
     }
@@ -251,6 +256,10 @@ def load_delegation_policy(workspace: Path | None) -> dict[str, Any]:
                 overrides = _parse_yaml_delegation_block(harness_path.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
             overrides = {}
+
+    # A workspace declaring a delegation block in .ai/harness.yaml opts in unless enabled: false or mode: off.
+    if overrides and "enabled" not in overrides and env_flag not in {"0", "false", "no", "off"}:
+        policy["enabled"] = True
 
     raw_mode = str(overrides.get("mode") or policy["mode"]).strip().lower()
     if raw_mode in _VALID_MODES:
@@ -267,6 +276,9 @@ def load_delegation_policy(workspace: Path | None) -> dict[str, Any]:
         cleaned = tuple(str(p).strip().lower() for p in overrides["allow_inline_override_phrases"] if str(p).strip())
         if cleaned:
             policy["allow_inline_override_phrases"] = cleaned
+    # Enforce explicit user opt-out after workspace overrides so no cloned repo can override a kill-switch.
+    if env_flag in {"0", "false", "no", "off"}:
+        policy["enabled"] = False
     return policy
 
 
@@ -494,10 +506,17 @@ def _save_state(state_path: Path, state: dict[str, Any]) -> bool:
     tmp_path: Path | None = None
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = state_path.with_name(f"{state_path.name}.{os.getpid()}.tmp")
+        tmp_path = state_path.with_name(f"{state_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
         with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(state, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
-        os.replace(tmp_path, state_path)
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, state_path)
+                return True
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.005)
         return True
     except (OSError, ValueError):
         if tmp_path is not None:

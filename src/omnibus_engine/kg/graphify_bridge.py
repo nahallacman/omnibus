@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from omnibus_engine.security.path_and_dlp_guards import is_junction_path_compat, reject_unc_or_device_path
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 
 _SAFE_OBS_ID_RE = re.compile(r"^[A-Za-z0-9:._-]+$")
@@ -19,18 +20,31 @@ def _now_iso() -> str:
 
 
 def resolve_graphify_workspace(explicit: Path | str | None = None) -> Path | None:
-    """Resolve a repository workspace containing ``.ai/graphify`` when explicitly provided, configured, or in CWD."""
-    candidates: list[Path] = []
+    """Resolve a repository workspace containing ``.ai/graphify``; fail closed on invalid explicit workspaces."""
     if explicit is not None and str(explicit).strip():
-        candidates.append(Path(str(explicit).strip()))
+        raw_explicit = str(explicit).strip()
+        reject_unc_or_device_path(raw_explicit)
+        cand = Path(raw_explicit)
+        if cand.is_symlink() or is_junction_path_compat(cand):
+            raise ValueError(f"Refused symlink or junction graphify_workspace: '{raw_explicit}'.")
+        gdir = cand / ".ai" / "graphify"
+        # Fail closed when an explicit workspace lacks .ai/graphify instead of falling back to env/CWD.
+        if gdir.is_symlink() or is_junction_path_compat(gdir) or not gdir.is_dir():
+            raise ValueError(f"Explicit graphify_workspace does not contain '.ai/graphify': '{raw_explicit}'.")
+        return cand.resolve()
+
+    candidates: list[Path] = []
     for env_key in ("OMNIBUS_GRAPHIFY_WORKSPACE", "BRAIN_JEV_WORKSPACE"):
         val = os.environ.get(env_key, "").strip()
         if val:
+            reject_unc_or_device_path(val)
             candidates.append(Path(val))
     candidates.append(Path.cwd())
     for cand in candidates:
         try:
-            if (cand / ".ai" / "graphify").is_dir():
+            gdir = cand / ".ai" / "graphify"
+            # Skip symlinked or junction .ai/graphify directories during implicit workspace discovery.
+            if not cand.is_symlink() and not is_junction_path_compat(cand) and not gdir.is_symlink() and not is_junction_path_compat(gdir) and gdir.is_dir():
                 return cand.resolve()
         except OSError:
             continue

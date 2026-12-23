@@ -57,6 +57,65 @@ def _base_agy_payload(root: Path, user_input: str, *, conv_id: str = "conv-main-
 
 
 class DelegationGuardHooksTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # Opt into delegation enforcement across active behavioral tests; default-disabled is verified explicitly.
+        self._env_patch = mock.patch.dict(os.environ, {"OMNIBUS_DELEGATION_GUARD": "1"}, clear=False)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
+    def test_opt_in_default_disabled_without_harness_or_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            base = _base_agy_payload(root, "Do 1 and 3 as a side task.", conv_id="conv-opt-in-default")
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in {"OMNIBUS_DELEGATION_GUARD", "OMNIBUS_GOVERNANCE_MODE"}
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                pol = load_delegation_policy(root)
+                self.assertFalse(pol["enabled"])
+                self.assertEqual(evaluate_pre_invocation({**base, "invocationNum": 0}, data_dir=data_dir, host_format="antigravity"), {})
+                self.assertEqual(
+                    evaluate_pre_tool_use(
+                        {**base, "toolCall": {"name": "write_file", "args": {"Path": str(root / "ok.py")}}},
+                        data_dir=data_dir,
+                        host_format="antigravity",
+                    )["decision"],
+                    "allow",
+                )
+                self.assertEqual(evaluate_stop({**base, "terminationReason": "NO_TOOL_CALL"}, data_dir=data_dir, host_format="antigravity"), {})
+
+                # Core raw KG context-bloat guard STILL blocks even when opt-in delegation guard is off.
+                raw_kg = root / "knowledge-graph.json"
+                raw_kg.write_text('{"nodes": []}\n', encoding="utf-8", newline="\n")
+                self.assertEqual(
+                    evaluate_pre_tool_use(
+                        {**base, "toolCall": {"name": "read_file", "args": {"Path": str(raw_kg)}}},
+                        data_dir=data_dir,
+                        host_format="antigravity",
+                    )["decision"],
+                    "deny",
+                )
+
+                # Opting in via OMNIBUS_GOVERNANCE_MODE=strict activates enforcement on plain repos.
+                with mock.patch.dict(os.environ, {"OMNIBUS_GOVERNANCE_MODE": "strict"}, clear=False):
+                    self.assertTrue(load_delegation_policy(root)["enabled"])
+                    self.assertEqual(
+                        evaluate_delegation_pre_tool_use(base, "write_file", {"Path": str(root / "x.py")}, data_dir=data_dir)["decision"],
+                        "deny",
+                    )
+
+                # Opting in via workspace .ai/harness.yaml enables delegation without env vars.
+                ai_dir = root / ".ai"
+                ai_dir.mkdir()
+                (ai_dir / "harness.yaml").write_text("delegation:\n  mode: hybrid\n", encoding="utf-8", newline="\n")
+                self.assertTrue(load_delegation_policy(root)["enabled"])
+                self.assertEqual(
+                    evaluate_delegation_pre_tool_use(base, "write_file", {"Path": str(root / "x.py")}, data_dir=data_dir)["decision"],
+                    "deny",
+                )
+
     def test_explicit_side_task_and_multitrack_hard_block_on_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -499,6 +558,7 @@ class DelegationGuardHooksTest(unittest.TestCase):
 
             # Verify direct `python -S .../mcp/hooks.py` execution with ZERO PYTHONPATH works across all events.
             clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            clean_env["OMNIBUS_DELEGATION_GUARD"] = "1"
             base = _base_agy_payload(root, "Implement docs as a side task", conv_id="conv-subproc")
 
             def _run_hook(event: str, payload: dict[str, object]) -> dict[str, object]:
@@ -893,6 +953,62 @@ class DelegationGuardHooksTest(unittest.TestCase):
             self.assertEqual(pol_flow["soft_block_heavy_call_threshold"], 6)
             self.assertEqual(_effective_threshold(pol_flow), 6)
             self.assertEqual(pol_flow["allow_inline_override_phrases"], ("ok, inline", "skip"))
+
+    def test_env_kill_switch_overrides_harness_yaml_and_strict_env_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            base = _base_agy_payload(root, "Update helper function", conv_id="conv-strict-env")
+            side_base = _base_agy_payload(root, "Do 1 and 3 as a side task.", conv_id="conv-kill-switch")
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in {"OMNIBUS_DELEGATION_GUARD", "OMNIBUS_GOVERNANCE_MODE"}
+            }
+
+            # 1. OMNIBUS_GOVERNANCE_MODE=strict without .ai/harness.yaml sets mode='strict' and threshold=2.
+            with mock.patch.dict(os.environ, {**clean_env, "OMNIBUS_GOVERNANCE_MODE": "strict"}, clear=True):
+                pol_strict = load_delegation_policy(root)
+                self.assertTrue(pol_strict["enabled"])
+                self.assertEqual(pol_strict["mode"], "strict")
+                self.assertEqual(pol_strict["soft_block_heavy_call_threshold"], 2)
+                self.assertEqual(_effective_threshold(pol_strict), 2)
+
+                for idx in range(2):
+                    evaluate_delegation_post_tool_use(base, "edit_file", {"Path": str(root / f"f{idx}.py")}, data_dir=data_dir)
+                v3 = evaluate_delegation_pre_tool_use(base, "edit_file", {"Path": str(root / "f2.py")}, data_dir=data_dir)
+                self.assertEqual(v3["decision"], "deny")
+                self.assertEqual(v3["rule"], "MAIN_THREAD_HOARDING_SOFT_BLOCK")
+
+            # 2. Explicit OMNIBUS_DELEGATION_GUARD opt-out overrides cloned repo .ai/harness.yaml enabled: true.
+            ai_dir = root / ".ai"
+            ai_dir.mkdir()
+            (ai_dir / "harness.yaml").write_text(
+                "delegation:\n  enabled: true\n  mode: strict\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            for opt_out in ("0", "false", "no", "off"):
+                with mock.patch.dict(
+                    os.environ,
+                    {**clean_env, "OMNIBUS_DELEGATION_GUARD": opt_out, "OMNIBUS_GOVERNANCE_MODE": "strict"},
+                    clear=True,
+                ):
+                    pol_off = load_delegation_policy(root)
+                    self.assertFalse(pol_off["enabled"], f"Expected opt-out for OMNIBUS_DELEGATION_GUARD={opt_out!r}")
+                    self.assertEqual(
+                        evaluate_pre_invocation({**side_base, "invocationNum": 0}, data_dir=data_dir, host_format="antigravity"),
+                        {},
+                    )
+                    self.assertEqual(
+                        evaluate_delegation_pre_tool_use(
+                            side_base, "write_file", {"Path": str(root / "x.py")}, data_dir=data_dir
+                        )["decision"],
+                        "allow",
+                    )
+                    self.assertEqual(
+                        evaluate_stop({**side_base, "terminationReason": "NO_TOOL_CALL"}, data_dir=data_dir, host_format="antigravity"),
+                        {},
+                    )
 
 
 if __name__ == "__main__":

@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -381,9 +382,276 @@ def run_demo() -> dict[str, Any]:
                     os.environ[key] = prev
 
 
-def main() -> int:
+def _render_ascii_table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[str]],
+    *,
+    right_align: set[int] | None = None,
+) -> list[str]:
+    """Render a clean pure-ASCII table safe on Windows PowerShell, cmd, Linux, and macOS terminals."""
+    align_right = right_align or set()
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for idx, cell in enumerate(row):
+            widths[idx] = max(widths[idx], len(cell))
+
+    def _border(fill: str = "-") -> str:
+        return "+" + "+".join(fill * (w + 2) for w in widths) + "+"
+
+    def _fmt_row(cells: Sequence[str]) -> str:
+        parts: list[str] = []
+        for idx, cell in enumerate(cells):
+            padded = cell.rjust(widths[idx]) if idx in align_right else cell.ljust(widths[idx])
+            parts.append(f" {padded} ")
+        return "|" + "|".join(parts) + "|"
+
+    lines = [_border("-"), _fmt_row(headers), _border("=")]
+    for row in rows:
+        lines.append(_fmt_row(row))
+    lines.append(_border("-"))
+    return lines
+
+
+def _truncate(text: str, max_len: int) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max(1, max_len - 3)].rstrip() + "..."
+
+
+def format_pretty_summary(report: dict[str, Any]) -> str:
+    """Format the demo report as a crisp, executive ASCII terminal summary for live colleague demos."""
+    ok_label = "PASS" if report.get("ok") else "FAIL"
+    mw = report.get("meshworks") or {}
+    mw_label = "installed" if mw.get("installed") else "standalone (optional)"
+    lines: list[str] = [
+        "=" * 88,
+        "OMNIBUS v2.0 -- 60-SECOND WORK SHOWCASE (Isolated Temp OMNIBUS_HOME)",
+        "=" * 88,
+        (
+            f"Status: {ok_label} | Elapsed: {report.get('elapsed_ms', 0):.1f} ms | "
+            f"Mode: {report.get('isolated_mode', 'local')} | "
+            f"Keystore: {report.get('key_backend', 'unknown')} | Meshworks: {mw_label}"
+        ),
+        "",
+        "1. Multi-Source Zero-AI Harvest (0 LLM Calls)",
+    ]
+
+    sync_rows: list[list[str]] = []
+    tot_files = 0
+    tot_nodes = 0
+    tot_edges = 0
+    tot_bytes = 0
+    tot_ms = 0.0
+    for src in report.get("multi_source_sync") or []:
+        st = src.get("stats") or {}
+        files = int(st.get("files_scanned", 0) or 0)
+        nodes = int(st.get("nodes", 0) or 0)
+        edges = int(st.get("edges", 0) or 0)
+        raw_b = int(st.get("source_bytes_scanned", 0) or 0)
+        lat = float(st.get("latency_ms", 0.0) or 0.0)
+        tot_files += files
+        tot_nodes += nodes
+        tot_edges += edges
+        tot_bytes += raw_b
+        tot_ms += lat
+        tiers_hit = ",".join(sorted((src.get("tiers") or {}).keys())) or str(src.get("tier") or "")
+        sync_rows.append([
+            str(src.get("id") or ""),
+            str(src.get("type") or ""),
+            tiers_hit,
+            f"{files:,}",
+            f"{nodes:,}",
+            f"{edges:,}",
+            f"{raw_b:,}",
+            f"{lat:.1f} ms",
+        ])
+    sync_rows.append([
+        "TOTAL",
+        f"{len(report.get('multi_source_sync') or [])} sources",
+        "all tiers",
+        f"{tot_files:,}",
+        f"{tot_nodes:,}",
+        f"{tot_edges:,}",
+        f"{tot_bytes:,}",
+        f"{tot_ms:.1f} ms",
+    ])
+    lines.extend(
+        _render_ascii_table(
+            ["Source ID", "Type", "Tier(s)", "Files", "Nodes", "Edges", "Raw Bytes", "Latency"],
+            sync_rows,
+            right_align={3, 4, 5, 6, 7},
+        )
+    )
+    harv = report.get("extensible_harvesters") or {}
+    connectors = ", ".join(harv.get("connectors_ready_next") or [])
+    lines.append(
+        f"Phase-2 connectors ready next: {connectors} "
+        f"(extensible via entry point '{harv.get('entry_point_group', 'omnibus.harvesters')}')"
+    )
+
+    savings = report.get("token_savings_comparison") or {}
+    naive_b = int(savings.get("naive_full_corpus_bytes", 0) or 0)
+    naive_t = int(savings.get("naive_full_corpus_tokens_est", 0) or 0)
+    query_b = int(savings.get("omnibus_mcp_query_bytes", 0) or 0)
+    query_t = int(savings.get("omnibus_mcp_query_tokens_est", 0) or 0)
+    saved_t = int(savings.get("tokens_saved_per_lookup_est", 0) or 0)
+    red_pct = float(savings.get("token_reduction_pct", 0.0) or 0.0)
+    q_ms = float(savings.get("mcp_lookup_latency_ms", 0.0) or 0.0)
+    lines.extend(["", "2. Empirical Context & Token Savings"])
+    lines.extend(
+        _render_ascii_table(
+            ["Lookup Strategy", "Bytes", "Est. Tokens", "Notes"],
+            [
+                [
+                    "Naive Full-Corpus Load",
+                    f"{naive_b:,}",
+                    f"{naive_t:,}",
+                    f"{int(savings.get('raw_files_indexed', 0)):,} raw files across 4-layer Git + Obsidian",
+                ],
+                [
+                    "Omnibus Bounded MCP Query",
+                    f"{query_b:,}",
+                    f"{query_t:,}",
+                    f"Single lookup in {q_ms:.2f} ms (omnibus_query)",
+                ],
+                [
+                    "Tokens Saved Per Lookup",
+                    f"{max(0, naive_b - query_b):,}",
+                    f"{saved_t:,}",
+                    f"{red_pct:.2f}% context token reduction",
+                ],
+            ],
+            right_align={1, 2},
+        )
+    )
+
+    s1 = report.get("system1_natural_language_proof") or {}
+    scenarios = list(s1.get("scenarios") or [])
+    matched_count = sum(
+        1
+        for sc in scenarios
+        if sc.get("detected_intent") == sc.get("expected_intent")
+        and not sc.get("escalate_to_system2")
+        and sc.get("llm_tokens") == 0
+    )
+    nl_rows: list[list[str]] = []
+    for sc in scenarios:
+        # Highlight exact intent match, zero LLM tokens, and no spurious escalation per scenario.
+        sc_ok = (
+            sc.get("detected_intent") == sc.get("expected_intent")
+            and not sc.get("escalate_to_system2")
+            and sc.get("llm_tokens") == 0
+        )
+        hits = f"{int(sc.get('matched_nodes', 0))}n/{int(sc.get('matched_observations', 0))}o/{int(sc.get('neighbors', 0))}e"
+        nl_rows.append([
+            "[OK]" if sc_ok else "[FAIL]",
+            str(sc.get("detected_intent") or ""),
+            f"{float(sc.get('confidence', 0.0)):.2f}",
+            f"{float(sc.get('entropy_bits', 0.0)):.2f}b",
+            hits,
+            f"{float(sc.get('latency_ms', 0.0)):.1f} ms",
+            _truncate(str(sc.get("question") or ""), 44),
+        ])
+    esc_ok = bool(s1.get("fail_closed_escalation_verified"))
+    nl_rows.append([
+        "[OK]" if esc_ok else "[FAIL]",
+        "fail_closed_s2",
+        "n/a",
+        "n/a",
+        "0n/0o/0e",
+        "n/a",
+        "Out-of-scope -> escalate_to_system2=true",
+    ])
+    lines.extend(["", f"3. System-1 Natural-Language Q&A ({matched_count}/{len(scenarios)} Intents, {int(s1.get('llm_tokens_used', 0))} LLM Tokens)"])
+    lines.extend(
+        _render_ascii_table(
+            ["Check", "Intent", "Conf", "H(p)", "Hits", "Latency", "Question"],
+            nl_rows,
+            right_align={2, 3, 4, 5},
+        )
+    )
+
+    prec = report.get("precedence") or {}
+    sec = report.get("security_proofs") or {}
+    val = report.get("validation") or {}
+    rel = report.get("relations_2hop") or {}
+    hop_summary = ", ".join(f"hop {k}: {v}" for k, v in sorted((rel.get("hop_counts") or {}).items()))
+    prec_ok = prec.get("overrides_count") == 2 and prec.get("locks_count") == 1 and prec.get("blocked_count") == 1
+    canary_ok = int(sec.get("private_canary_hits", -1)) == 0
+    redact_ok = bool(sec.get("redaction_token_present")) and bool(sec.get("raw_token_absent_from_kg"))
+    val_ok = bool(val.get("all_tiers_ok"))
+    rel_ok = int(rel.get("total_related_nodes", 0) or 0) >= 5
+    lines.extend(["", "4. Governance, Security & Graph Traversal Proofs"])
+    lines.extend(
+        _render_ascii_table(
+            ["Invariant", "Result", "Verified Details"],
+            [
+                [
+                    "Skill Precedence",
+                    "[PASS]" if prec_ok else "[FAIL]",
+                    (
+                        f"{int(prec.get('total_skills', 0))} skills | "
+                        f"{int(prec.get('overrides_count', 0))} legal overrides | "
+                        f"{int(prec.get('locks_count', 0))} pinned lock | "
+                        f"{int(prec.get('blocked_count', 0))} relaxation blocked"
+                    ),
+                ],
+                [
+                    "Private/ Exclusion",
+                    "[PASS]" if canary_ok else "[FAIL]",
+                    f"{int(sec.get('private_canary_hits', 0))} canary hits (PRIVATE_CANARY_EXCLUDED never indexed)",
+                ],
+                [
+                    "DLP Redaction",
+                    "[PASS]" if redact_ok else "[FAIL]",
+                    "[REDACTED_TOKEN] present | raw glpat- absent from personal KG",
+                ],
+                [
+                    "Tier Boundary Lint",
+                    "[PASS]" if val_ok else "[FAIL]",
+                    f"All tiers valid ({', '.join(val.get('tiers_checked') or [])})",
+                ],
+                [
+                    "2-Hop Relations",
+                    "[PASS]" if rel_ok else "[FAIL]",
+                    f"{rel.get('focus_label', 'Payments Service')} -> {int(rel.get('total_related_nodes', 0))} nodes ({hop_summary})",
+                ],
+            ],
+        )
+    )
+    if rel.get("opscryer_url"):
+        lines.append(f"OpsCryer Deep Link: {rel['opscryer_url']}")
+    lines.extend([
+        "-" * 88,
+        f"OVERALL: {ok_label} | {int(s1.get('llm_tokens_used', 0))} LLM tokens used | Run without --pretty for full JSON output.",
+        "-" * 88,
+    ])
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="demo_quickstart.py",
+        description="Run the self-contained 60-second Omnibus v2.0 work showcase.",
+    )
+    parser.add_argument(
+        "--pretty",
+        "--summary",
+        dest="pretty",
+        action="store_true",
+        help="Render a formatted executive terminal summary table instead of raw JSON.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(list(argv) if argv is not None else None)
     report = run_demo()
-    print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+    if args.pretty:
+        print(format_pretty_summary(report))
+    else:
+        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
     return 0 if report["ok"] else 1
 
 

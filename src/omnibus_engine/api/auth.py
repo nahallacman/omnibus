@@ -166,7 +166,7 @@ class OIDCTokenVerifier:
         if has_hmac and not allow_symmetric_hmac:
             raise ValueError("Symmetric HMAC algorithms require explicit opt-in (allow_symmetric_hmac=True).")
 
-        self.issuer = str(issuer or "").strip().rstrip("/")
+        self.issuer = str(issuer or "").strip()
         self.audience = str(audience or "").strip()
         self.algorithms = algs
         self.allow_symmetric_hmac = bool(allow_symmetric_hmac)
@@ -236,13 +236,15 @@ class OIDCTokenVerifier:
             decode_options["verify_exp"] = False
             decode_options["verify_nbf"] = False
 
+        # Accept exact issuer or trailing-slash-trimmed variant for IdPs that emit trailing slashes (e.g. Authentik).
+        iss_check: Any = list(dict.fromkeys([self.issuer, self.issuer.rstrip("/")])) if self.issuer else None
         try:
             claims = jwt.decode(
                 cleaned,
                 signing_key,
                 algorithms=list(self.algorithms),
                 audience=self.audience or None,
-                issuer=self.issuer or None,
+                issuer=iss_check,
                 leeway=self.clock_skew_seconds,
                 options=decode_options,
             )
@@ -297,7 +299,7 @@ def build_oidc_verifier_from_env(env: Mapping[str, str] | None = None) -> OIDCTo
     if not issuer:
         return None
     audience = str(source.get("OMNIBUS_OIDC_AUDIENCE") or "omnibus-api").strip()
-    ca_file = str(source.get("OMNIBUS_OIDC_CA_FILE") or "").strip() or None
+    ca_file = str(source.get("OMNIBUS_OIDC_CA_FILE") or source.get("SSL_CERT_FILE") or "").strip() or None
     ssl_ctx = ssl.create_default_context(cafile=ca_file) if (ca_file and Path(ca_file).is_file()) else ssl.create_default_context()
     jwks_uri = str(source.get("OMNIBUS_OIDC_JWKS_URI") or "").strip()
     if not jwks_uri:

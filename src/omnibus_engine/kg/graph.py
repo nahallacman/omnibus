@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
-import re
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
@@ -115,7 +114,6 @@ _KIND_TO_DOMAIN: dict[str, str] = {
     "gpu": "hardware_topology",
     "cluster": "hardware_topology",
 }
-_SAFE_URL_SLUG_RE = re.compile(r"[^a-z0-9\-_.]")
 _POLICY_REGISTRY = ClassificationPolicyRegistry()
 _MLS_CARRIER_KEYS: tuple[str, ...] = ("security_label", "mls_label", "mls", "classification")
 
@@ -246,9 +244,8 @@ def to_spatial_graph_contract(
         seen_ids.add(node_id)
         kind = str(raw.get("kind") or raw.get("type") or "service").strip() or "service"
         meta = dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), dict) else {}
-        slug = _SAFE_URL_SLUG_RE.sub("-", node_id.lower()).strip("-") or "node"
         candidate_primary = raw.get("primary_url") or meta.get("web_url") or meta.get("url")
-        primary_url = _validate_http_url(candidate_primary) or f"https://brain.local/nodes/{slug}"
+        primary_url = _validate_http_url(candidate_primary) or ""
         sec_label, mls_doc = _extract_spatial_mls(raw)
         entry: dict[str, Any] = {
             "id": node_id,

@@ -99,6 +99,25 @@ def login_to_central(
         sync_res = sync_aead_local_cache(client, cache_dir, key, machine_id=machine_id)
         manifest = sync_res["manifest"]
 
+        # Persist non-secret Central connection metadata while preserving local personal/Obsidian settings.
+        cfg_path = eff_home / "config.json"
+        cfg_doc = read_json_safe(cfg_path, {})
+        if not isinstance(cfg_doc, dict):
+            cfg_doc = {}
+        cfg_doc["schema_version"] = str(cfg_doc.get("schema_version") or "2.0.0")
+        cfg_doc["mode"] = "central"
+        cfg_doc["central"] = {
+            "url": eff_url,
+            "oidc_issuer": eff_issuer,
+            "oidc_client_id": eff_client_id,
+            "oidc_scope": eff_scope,
+            "ca_file": eff_ca,
+            "allow_insecure_http": eff_allow_http,
+            "machine_id": machine_id,
+            "cache_dir": str(cache_dir),
+        }
+        write_json_atomic(cfg_path, cfg_doc)
+
     return {
         "authenticated": True,
         "subject": claims.get("sub") or claims.get("preferred_username") or "",
@@ -158,11 +177,15 @@ def bootstrap_workstation(
         cfg = {}
     eff_tiers = Path(tiers_dir) if tiers_dir is not None else (eff_home / "tiers")
     eff_tiers.mkdir(parents=True, exist_ok=True)
+    raw_cfg_data = str(cfg.get("data_dir") or "").strip()
+    eff_data = Path(raw_cfg_data) if raw_cfg_data else (eff_home / "data")
+    eff_data.mkdir(parents=True, exist_ok=True)
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cfg["schema_version"] = "2.0.0"
     cfg["mode"] = norm_mode
     cfg["tiers_dir"] = str(eff_tiers)
+    cfg["data_dir"] = str(eff_data)
     if central_url and str(central_url).strip():
         clean_url = _validate_http_base_url(str(central_url))
         cfg["central_url"] = clean_url
@@ -222,6 +245,7 @@ def bootstrap_workstation(
         "mode": norm_mode,
         "authenticated": authenticated,
         "omnibus_home": str(eff_home),
+        "data_dir": str(eff_data),
         "config_path": str(cfg_path),
         "key_backend": backend_name,
         "tier_files": tier_files,

@@ -69,7 +69,10 @@ def create_store(dsn_or_dir: str | Path | None = None) -> OmnibusStateStore:
             elif env_home:
                 resolved = Path(env_home) / "data"
             else:
-                resolved = DATA_DIR
+                # Align default store path with runtime and metrics storage under ~/.omnibus/data across all hosts.
+                from omnibus_engine.platform.tier_storage import resolve_runtime_data_dir
+
+                resolved = resolve_runtime_data_dir()
     if is_postgres_dsn(resolved):
         return PostgresStore(str(resolved))
     return SQLiteStore(Path(str(resolved)))

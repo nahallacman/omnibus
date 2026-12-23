@@ -15,6 +15,7 @@ from omnibus_engine.cli.cmd_integrations import SUPPORTED_HOSTS, apply_host_inte
 from omnibus_engine.mcp.app_ui import APP_MIME_TYPE, APP_RESOURCE_URI, load_app_html
 from omnibus_engine.mcp.hooks import (
     detect_host_format,
+    evaluate_policy_decision,
     evaluate_post_tool_use,
     evaluate_pre_tool_use,
     evaluate_session_start,
@@ -38,9 +39,13 @@ class McpHooksAdaptersAndMetricsTest(unittest.TestCase):
             tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             assert tools_resp is not None
             tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
-            self.assertEqual(len(tools), 14)
+            self.assertEqual(len(tools), 18)
             self.assertIn("omnibus_ask", tools)
+            self.assertIn("omnibus_decide", tools)
+            self.assertIn("omnibus_standup", tools)
+            self.assertIn("omnibus_ingest", tools)
             self.assertIn("omnibus_queue", tools)
+            self.assertIn("omnibus_route_local", tools)
             self.assertIn("omnibus_sources", tools)
             self.assertIn("omnibus_relations", tools)
             self.assertIn("omnibus_browse_vault", tools)
@@ -151,7 +156,7 @@ class McpHooksAdaptersAndMetricsTest(unittest.TestCase):
                 "OMNIBUS_TIERS_DIR": str(tiers),
                 "OMNIBUS_DATA_DIR": str(home / "data"),
             }
-            with mock.patch.dict(os.environ, env_patch, clear=False):
+            with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch.object(Path, "home", return_value=root):
                 srv = OmnibusMCPServer(data_dir=home / "data")
 
                 ov_resp = srv.handle_request({
@@ -330,9 +335,21 @@ class McpHooksAdaptersAndMetricsTest(unittest.TestCase):
             gen_ss = evaluate_session_start({"cwd": str(code_repo)}, data_dir=data_dir)
             self.assertIn("[Omnibus Active]", gen_ss["context"])
 
-            # 4. Auto-merge command denied across hosts; PostToolUse returns {}.
-            r_am = evaluate_pre_tool_use({"tool_name": "Bash", "tool_input": {"command": "glab mr merge --auto-merge"}}, data_dir=data_dir)
-            self.assertEqual(r_am["hookSpecificOutput"]["permissionDecision"], "deny")
+            # 4. Auto-merge command is opt-in (allows by default, denies when OMNIBUS_BLOCK_AUTO_MERGE=1 or strict).
+            am_payload = {"tool_name": "Bash", "tool_input": {"command": "glab mr merge --auto-merge"}}
+            clean_gov_env = {
+                k: v for k, v in os.environ.items()
+                if k not in {"OMNIBUS_BLOCK_AUTO_MERGE", "OMNIBUS_GOVERNANCE_MODE"}
+            }
+            with mock.patch.dict(os.environ, clean_gov_env, clear=True):
+                r_am_default = evaluate_pre_tool_use(am_payload, data_dir=data_dir)
+                self.assertEqual(r_am_default["hookSpecificOutput"]["permissionDecision"], "allow")
+            with mock.patch.dict(os.environ, {"OMNIBUS_BLOCK_AUTO_MERGE": "1"}, clear=False):
+                r_am = evaluate_pre_tool_use(am_payload, data_dir=data_dir)
+                self.assertEqual(r_am["hookSpecificOutput"]["permissionDecision"], "deny")
+            with mock.patch.dict(os.environ, {"OMNIBUS_GOVERNANCE_MODE": "strict"}, clear=False):
+                r_am_strict = evaluate_pre_tool_use(am_payload, data_dir=data_dir)
+                self.assertEqual(r_am_strict["hookSpecificOutput"]["permissionDecision"], "deny")
             self.assertEqual(evaluate_post_tool_use({"tool_name": "omnibus_query"}, data_dir=data_dir), {})
 
             # 5. Every supported host integration adapter writes clean portable config (incl. in-place re-install).
@@ -347,6 +364,90 @@ class McpHooksAdaptersAndMetricsTest(unittest.TestCase):
                     self.assertGreaterEqual(len(res["written"]), 1)
                     for p in res["written"]:
                         self.assertTrue(Path(p).is_file(), f"Missing generated file for {host}: {p}")
+
+    def test_relative_paths_resolve_against_cwd_and_raw_kg_guard_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "metrics_data"
+            code_repo = root / "my_service"
+            code_repo.mkdir()
+            (code_repo / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8", newline="\n")
+            repo_kg = code_repo / "knowledge-graph.json"
+            repo_kg.write_text('{"nodes": [{"id": "n1"}]}\n', encoding="utf-8", newline="\n")
+
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in {"OMNIBUS_RAW_KG_GUARD", "OMNIBUS_DELEGATION_GUARD", "OMNIBUS_GOVERNANCE_MODE"}
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                # 1. Relative write path resolves against payload["cwd"] -> TOOL_REPO_KG_WRITE_BLOCKED.
+                rel_write = evaluate_pre_tool_use(
+                    {"cwd": str(code_repo), "tool": "write_file", "args": {"path": "curated-graph.json"}},
+                    data_dir=data_dir,
+                )
+                self.assertEqual(rel_write["decision"], "deny")
+                self.assertEqual(rel_write["rule"], "TOOL_REPO_KG_WRITE_BLOCKED")
+
+                # workspacePaths[0] fallback also resolves relative write paths when cwd is omitted.
+                ws_write = evaluate_pre_tool_use(
+                    {
+                        "workspacePaths": [str(code_repo)],
+                        "toolCall": {"name": "write_file", "args": {"Path": "sub/curated-graph.json"}},
+                    },
+                    data_dir=data_dir,
+                )
+                self.assertEqual(ws_write["decision"], "deny")
+
+                # Relative traversal out of tests/ back into repo root MUST still be blocked.
+                trav_write = evaluate_pre_tool_use(
+                    {"cwd": str(code_repo), "tool": "write_file", "args": {"path": "tests/../curated-graph.json"}},
+                    data_dir=data_dir,
+                )
+                self.assertEqual(trav_write["decision"], "deny")
+                self.assertEqual(trav_write["rule"], "TOOL_REPO_KG_WRITE_BLOCKED")
+
+                # 2. Relative tests/ fixture paths are cleanly exempted both with cwd and without workspace.
+                fixture_read = evaluate_pre_tool_use(
+                    {"cwd": str(code_repo), "tool": "read_file", "args": {"path": "tests/fixtures/knowledge-graph.json"}},
+                    data_dir=data_dir,
+                )
+                self.assertEqual(fixture_read["decision"], "allow")
+                fixture_write = evaluate_pre_tool_use(
+                    {"cwd": str(code_repo), "tool": "write_file", "args": {"path": "tests/curated-graph.json"}},
+                    data_dir=data_dir,
+                )
+                self.assertEqual(fixture_write["decision"], "allow")
+                self.assertEqual(
+                    evaluate_policy_decision("read_file", {"path": "tests/fixtures/knowledge-graph.json"})["decision"],
+                    "allow",
+                )
+
+                # 3. Relative read of knowledge-graph.json resolves against workspace and reports bytes_avoided.
+                rel_read_verdict = evaluate_policy_decision(
+                    "read_file", {"path": "knowledge-graph.json"}, workspace=code_repo
+                )
+                self.assertEqual(rel_read_verdict["decision"], "deny")
+                self.assertEqual(rel_read_verdict["rule"], "RAW_KG_CONTEXT_BLOAT_GUARD")
+                self.assertGreater(rel_read_verdict["bytes_avoided"], 0)
+
+                # 4. OMNIBUS_RAW_KG_GUARD opt-out disables RAW_KG_CONTEXT_BLOAT_GUARD while keeping repo-write block.
+                for opt_out in ("0", "false", "no", "off"):
+                    with mock.patch.dict(os.environ, {"OMNIBUS_RAW_KG_GUARD": opt_out}, clear=False):
+                        allowed_read = evaluate_pre_tool_use(
+                            {"cwd": str(code_repo), "tool": "read_file", "args": {"path": "knowledge-graph.json"}},
+                            data_dir=data_dir,
+                        )
+                        self.assertEqual(
+                            allowed_read["decision"],
+                            "allow",
+                            f"Expected OMNIBUS_RAW_KG_GUARD={opt_out!r} to allow reading knowledge-graph.json",
+                        )
+                        blocked_write = evaluate_pre_tool_use(
+                            {"cwd": str(code_repo), "tool": "write_file", "args": {"path": "curated-graph.json"}},
+                            data_dir=data_dir,
+                        )
+                        self.assertEqual(blocked_write["decision"], "deny")
+                        self.assertEqual(blocked_write["rule"], "TOOL_REPO_KG_WRITE_BLOCKED")
 
 
 if __name__ == "__main__":

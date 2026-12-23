@@ -30,6 +30,10 @@ from omnibus_engine.security.mls_lattice import (
     issue_access_lease,
     verify_access_lease,
 )
+from omnibus_engine.security.public_hygiene import (
+    configure_hygiene_parser,
+    execute_hygiene_args,
+)
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 
 
@@ -105,6 +109,13 @@ def register_mls_commands(subparsers: Any) -> None:
     p_lint.add_argument("--tier", default="company")
     p_lint.set_defaults(handler=_cmd_mls_lint)
 
+    p_hygiene = mls_sub.add_parser(
+        "hygiene-lint",
+        help="Scan staged files, commit messages, Git remotes, or history using generic and optional local-only hygiene rules.",
+    )
+    configure_hygiene_parser(p_hygiene)
+    p_hygiene.set_defaults(handler=_cmd_mls_hygiene_lint)
+
     p_lease = mls_sub.add_parser("issue-lease", help="Issue a signed clearance lease clamped to min(user, host).")
     p_lease.add_argument("--subject", required=True)
     p_lease.add_argument("--user-clearance", required=True)
@@ -167,6 +178,10 @@ def _cmd_mls_lint(args: argparse.Namespace) -> int:
     report = lint_file(Path(args.file_path), target_tier=args.tier)
     _emit(report)
     return 0 if report["ok"] else 1
+
+
+def _cmd_mls_hygiene_lint(args: argparse.Namespace) -> int:
+    return execute_hygiene_args(args)
 
 
 def _cmd_mls_issue_lease(args: argparse.Namespace) -> int:

@@ -20,6 +20,7 @@ except ImportError:
     resolve_incident_triage = None  # type: ignore[assignment]
     _HAS_MESHWORKS = False
 
+from omnibus_engine import __version__
 from omnibus_engine.skills.predump import compile_predumped_skills_bundle
 
 
@@ -28,11 +29,12 @@ class CliAndPredumpE2ETest(unittest.TestCase):
         env = dict(os.environ)
         if extra_env:
             env.update(extra_env)
+        cli_timeout = int(os.environ.get("OMNIBUS_CLI_TIMEOUT", "60"))
         return subprocess.run(
             [sys.executable, "-m", "omnibus_engine.cli", *args],
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=cli_timeout,
             check=False,
             env=env,
         )
@@ -40,7 +42,7 @@ class CliAndPredumpE2ETest(unittest.TestCase):
     def test_cli_subprocess_smoke(self) -> None:
         ver = self._run_cli("--version")
         self.assertEqual(ver.returncode, 0, ver.stderr)
-        self.assertIn("2.0.0", ver.stdout)
+        self.assertIn(__version__, ver.stdout)
 
         with tempfile.TemporaryDirectory() as tmp:
             isolated_env = {

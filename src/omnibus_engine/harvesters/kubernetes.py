@@ -40,9 +40,21 @@ class KubernetesLiveHarvester(HarvesterPlugin):
         self.api_server = api_server.rstrip("/")
         self._guard = GitAndEgressGuard()
 
+    def _effective_guard(self, ctx: HarvestContext) -> GitAndEgressGuard:
+        approved = str(ctx.options.get("_approved_egress_host") or "").strip().lower().rstrip(".")
+        if approved:
+            return GitAndEgressGuard(allowed_egress_hosts=frozenset({approved}))
+        return self._guard
+
     def harvest(self, ctx: HarvestContext) -> HarvestResult:
-        api_server = str(ctx.options.get("k8s_api_server") or self.api_server).rstrip("/")
-        token = str(ctx.delegated_tokens.get("kubernetes") or ctx.options.get("k8s_token") or "").strip()
+        cap = ctx.egress_capability
+        if cap is not None:
+            cap.assert_provider("kubernetes")
+            api_server = cap.base_url
+            token = cap.token
+        else:
+            api_server = str(ctx.options.get("k8s_api_server") or self.api_server).rstrip("/")
+            token = str(ctx.delegated_tokens.get("kubernetes") or ctx.options.get("k8s_token") or "").strip()
         raw_ns = ctx.options.get("k8s_namespace")
         namespace = "default" if raw_ns is None or raw_ns == "" else str(raw_ns).strip(" ")
         if not api_server or not token:
@@ -64,9 +76,14 @@ class KubernetesLiveHarvester(HarvesterPlugin):
                 warnings=[f"Invalid Kubernetes namespace '{namespace}'."],
             )
 
-        self._guard.validate_outbound_url(api_server)
         url = f"{api_server}/apis/apps/v1/namespaces/{namespace}/deployments"
-        self._guard.validate_outbound_url(url)
+        if cap is not None:
+            cap.assert_url_allowed(api_server)
+            guard = cap.assert_url_allowed(url)
+        else:
+            guard = self._effective_guard(ctx)
+            guard.validate_outbound_url(api_server)
+            guard.validate_outbound_url(url)
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
         try:
             if ctx.http_fetcher is not None:
@@ -76,7 +93,7 @@ class KubernetesLiveHarvester(HarvesterPlugin):
                 req = Request(url, headers=headers)
                 status, raw_body = guarded_urlopen(
                     req,
-                    guard=self._guard,
+                    guard=guard,
                     timeout=10.0,
                     ssl_context=build_harvester_ssl_context(),
                 )

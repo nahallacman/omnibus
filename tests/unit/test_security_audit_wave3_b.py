@@ -413,7 +413,7 @@ class Wave3PartBSecurityAuditTests(unittest.TestCase):
             "edges": [],
         })
         node = spatial["nodes"][0]
-        self.assertEqual(node["primary_url"], "https://brain.local/nodes/svc-web")
+        self.assertEqual(node["primary_url"], "")
         self.assertEqual([c["url"] for c in node["control_plane_urls"]], ["https://console.example.org/svc"])
 
         for bad_url in (

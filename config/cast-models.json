@@ -2,9 +2,11 @@
   "schema_version": "meshworks-cast-models/v2",
   "default_tier": "small_local",
   "fallback_chain": [
+    "high_powered_frontier",
     "carbon_high",
     "hydrogen",
     "carbon_medium",
+    "cheap_frontier",
     "flash",
     "cloud_flash_lite",
     "cloud_openai_mini",
@@ -17,6 +19,22 @@
     "zero_token_cutoff"
   ],
   "tiers": {
+    "high_powered_frontier": {
+      "rank": 92,
+      "provider": "gemini",
+      "model_name": "gemini-4-carbon-high",
+      "base_url": "https://generativelanguage.googleapis.com",
+      "cost_per_1k_usd": 0.0,
+      "billing_mode": "per_request",
+      "cost_per_request_units": 4.0,
+      "network_zone_requirements": "cloud_vertex",
+      "expected_turns_multiplier": 1.0,
+      "max_prompt_tokens": 128000,
+      "num_predict": 4096,
+      "requires_credential": true,
+      "credential_env": "GEMINI_API_KEY",
+      "llm_inference_required": true
+    },
     "carbon_high": {
       "rank": 90,
       "provider": "gemini",
@@ -65,10 +83,26 @@
       "credential_env": "GEMINI_API_KEY",
       "llm_inference_required": true
     },
+    "cheap_frontier": {
+      "rank": 72,
+      "provider": "gemini",
+      "model_name": "gemini-helium",
+      "base_url": "https://generativelanguage.googleapis.com",
+      "cost_per_1k_usd": 0.0,
+      "billing_mode": "per_request",
+      "cost_per_request_units": 1.0,
+      "network_zone_requirements": "cloud_vertex",
+      "expected_turns_multiplier": 2.0,
+      "max_prompt_tokens": 64000,
+      "num_predict": 2048,
+      "requires_credential": true,
+      "credential_env": "GEMINI_API_KEY",
+      "llm_inference_required": true
+    },
     "flash": {
       "rank": 65,
       "provider": "gemini",
-      "model_name": "gemini-3.8-flash",
+      "model_name": "gemini-helium",
       "base_url": "https://generativelanguage.googleapis.com",
       "cost_per_1k_usd": 0.0,
       "billing_mode": "per_request",

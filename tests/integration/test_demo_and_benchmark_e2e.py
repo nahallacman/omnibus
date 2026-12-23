@@ -43,6 +43,55 @@ class DemoBenchmarkAndSourcesCliE2ETest(unittest.TestCase):
         self.assertEqual(s1["llm_tokens_used"], 0)
         self.assertEqual(len(s1["scenarios"]), 4)
 
+        # Verify pretty summary formatting covers sources, nodes/edges, token savings, and System-1 Q&A.
+        pretty = demo_mod.format_pretty_summary(report)  # type: ignore[attr-defined]
+        self.assertIn("OMNIBUS v2.0 -- 60-SECOND WORK SHOWCASE", pretty)
+        self.assertIn("work-4layer-git", pretty)
+        self.assertIn("sample-obsidian", pretty)
+        self.assertIn("Tokens Saved Per Lookup", pretty)
+        self.assertIn("% context token reduction", pretty)
+        self.assertIn("4/4 Intents, 0 LLM Tokens", pretty)
+        self.assertIn("OVERALL: PASS", pretty)
+
+        # Verify CLI parser supports both --pretty and --summary aliases.
+        parser = demo_mod.build_parser()  # type: ignore[attr-defined]
+        self.assertFalse(parser.parse_args([]).pretty)
+        self.assertTrue(parser.parse_args(["--pretty"]).pretty)
+        self.assertTrue(parser.parse_args(["--summary"]).pretty)
+
+    def test_demo_quickstart_cli_json_default_and_pretty_subprocess(self) -> None:
+        script = REPO_ROOT / "scripts" / "demo_quickstart.py"
+        json_proc = subprocess.run(
+            [sys.executable, str(script)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(json_proc.returncode, 0, msg=f"stderr={json_proc.stderr}\nstdout={json_proc.stdout}")
+        parsed = json.loads(json_proc.stdout)
+        self.assertTrue(parsed["ok"])
+        self.assertGreater(parsed["token_savings_comparison"]["token_reduction_pct"], 95.0)
+
+        pretty_proc = subprocess.run(
+            [sys.executable, str(script), "--pretty"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(pretty_proc.returncode, 0, msg=f"stderr={pretty_proc.stderr}\nstdout={pretty_proc.stdout}")
+        out = pretty_proc.stdout
+        self.assertIn("1. Multi-Source Zero-AI Harvest", out)
+        self.assertIn("2. Empirical Context & Token Savings", out)
+        self.assertIn("3. System-1 Natural-Language Q&A", out)
+        self.assertIn("4. Governance, Security & Graph Traversal Proofs", out)
+        self.assertIn("runbook_how_to", out)
+        self.assertIn("blast_radius", out)
+        self.assertIn("incident_triage", out)
+        self.assertIn("governance_override", out)
+        self.assertIn("OVERALL: PASS", out)
+
     def test_empirical_benchmark_passes_with_multi_source_corpus_savings(self) -> None:
         bench_mod = _load_script_module(
             REPO_ROOT / "scripts" / "benchmark_mcp_and_hooks.py",

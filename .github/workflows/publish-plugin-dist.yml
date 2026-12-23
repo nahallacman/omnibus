@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Publish Plugin Distribution
+
+on:
+  # Primary release path: called deterministically by Publish PyPI via needs: [publish-pypi].
+  workflow_call:
+    inputs:
+      push_dist:
+        description: "Push validated root-level plugin distribution to the companion plugin repository"
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      PLUGIN_DIST_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      push_dist:
+        description: "Push validated root-level plugin distribution to the companion plugin repository"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-plugin-dist-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-validate-plugin-dist:
+    name: Build & Validate Root-Level Plugin Distribution
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Enforce ref allowlist for workflow_dispatch push_dist
+        if: github.event_name == 'workflow_dispatch' && inputs.push_dist == true
+        run: |
+          set -euo pipefail
+          # Refuse companion dist push from unreviewed non-main branches (only refs/heads/main or a release tag permitted).
+          if [ "${GITHUB_REF:-}" != "refs/heads/main" ] && [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+            echo "FAIL: workflow_dispatch with push_dist=true is only permitted from refs/heads/main or a release tag (got ref=${GITHUB_REF:-}, ref_type=${GITHUB_REF_TYPE:-})." >&2
+            exit 1
+          fi
+
+      - name: Verify commit ancestry on main (fail closed for off-main releases)
+        # Fail closed unless release tag pushes, reusable workflow calls, or push_dist=true dispatches descend from origin/main.
+        if: (github.event_name == 'push' && github.ref_type == 'tag') || github.event_name == 'workflow_call' || (github.event_name == 'workflow_dispatch' && inputs.push_dist == true)
+        env:
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Ensure origin/main is available, then fail closed unless the release commit is an ancestor of origin/main.
+          if ! git rev-parse --verify refs/remotes/origin/main >/dev/null 2>&1; then
+            git fetch origin main --depth=0 || git fetch origin main
+          fi
+          if ! git merge-base --is-ancestor "${TARGET_SHA}" origin/main; then
+            echo "FAIL: commit ${TARGET_SHA} is not an ancestor of origin/main; refusing to publish off-main plugin distribution." >&2
+            exit 1
+          fi
+          echo "Verified ${TARGET_SHA} is an ancestor of origin/main."
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+
+      - name: Verify tag and pyproject.toml version parity
+        id: version
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          version = str((data.get("project") or {}).get("version") or "").strip()
+          if not version:
+              sys.exit("FAIL: missing [project].version in pyproject.toml")
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          expected_tag = f"v{version}"
+          # Fail closed on tag pushes if the Git tag does not exactly match "v" + pyproject.toml version.
+          if ref_type == "tag" and ref_name != expected_tag:
+              sys.exit(f"FAIL: tag {ref_name!r} does not match pyproject.toml version {expected_tag!r}")
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8", newline="\n") as fh:
+                  fh.write(f"version={version}\n")
+          gh_env = os.environ.get("GITHUB_ENV")
+          if gh_env:
+              with open(gh_env, "a", encoding="utf-8", newline="\n") as fh:
+                  fh.write(f"PACKAGE_VERSION={version}\n")
+          print(f"Verified plugin distribution version {version} (ref_type={ref_type or 'none'}, ref_name={ref_name or 'none'})")
+          PY
+
+      - name: Build and strictly validate root-level plugin distribution
+        run: |
+          set -euo pipefail
+          python scripts/build_plugin_dist.py \
+            --output dist/omnibus-plugin \
+            --validate \
+            --clean \
+            --json
+          python scripts/sync_release_version.py --check
+
+      - name: Package deterministic distribution tarball and SHA-256 checksum
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          TARBALL="omnibus-plugin-v${PACKAGE_VERSION}.tar.gz"
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -C dist/omnibus-plugin -cf - . \
+            | gzip -n > "dist/${TARBALL}"
+          (
+            cd dist
+            sha256sum "${TARBALL}" > "${TARBALL}.sha256"
+            sha256sum -c "${TARBALL}.sha256"
+          )
+
+      - name: Upload plugin distribution archive and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: omnibus-plugin-dist
+          path: |
+            dist/omnibus-plugin-v*.tar.gz
+            dist/omnibus-plugin-v*.tar.gz.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+  attest-plugin-dist:
+    name: Attest Plugin Distribution Build Provenance
+    needs: [build-and-validate-plugin-dist]
+    # Mint SLSA build provenance on release tag pushes and reusable workflow_call release invocations.
+    if: github.event_name == 'workflow_call' || (github.event_name == 'push' && github.ref_type == 'tag')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download plugin distribution artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: omnibus-plugin-dist
+          path: dist/
+
+      - name: Attest build provenance for plugin distribution tarball
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/omnibus-plugin-v${{ needs.build-and-validate-plugin-dist.outputs.version }}.tar.gz
+
+  sync-plugin-dist-repo:
+    name: Sync Companion Plugin Distribution Repository
+    needs: [build-and-validate-plugin-dist, attest-plugin-dist]
+    # Sync only when build succeeds, attestation succeeded or was skipped (manual dispatch),
+    # and the trigger is an authorized tag release call or main/tag workflow_dispatch with push_dist=true.
+    if: >-
+      always()
+      && !cancelled()
+      && needs.build-and-validate-plugin-dist.result == 'success'
+      && (needs.attest-plugin-dist.result == 'success' || needs.attest-plugin-dist.result == 'skipped')
+      && (
+        (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && inputs.push_dist == true)
+        || (github.event_name == 'workflow_call' && inputs.push_dist == true)
+        || (github.event_name == 'workflow_dispatch' && inputs.push_dist == true && (github.ref == 'refs/heads/main' || github.ref_type == 'tag'))
+      )
+    runs-on: ubuntu-latest
+    environment: plugin-dist
+    steps:
+      - name: Download plugin distribution artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: omnibus-plugin-dist
+          path: dist/
+
+      - name: Sync materialized root plugin snapshot to companion repository
+        env:
+          PLUGIN_DIST_TOKEN: ${{ secrets.PLUGIN_DIST_TOKEN }}
+          PLUGIN_DIST_REPO: ${{ vars.PLUGIN_DIST_REPO || 'nahallacman/omnibus-plugin' }}
+          PACKAGE_VERSION: ${{ needs.build-and-validate-plugin-dist.outputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${PLUGIN_DIST_TOKEN:-}" ]; then
+            echo "[SKIP] PLUGIN_DIST_TOKEN secret not configured; dist artifact uploaded cleanly — create companion repo and set PLUGIN_DIST_TOKEN when ready."
+            exit 0
+          fi
+
+          # Validate companion repository slug against owner/repo allowlist and block path traversal segments.
+          if [[ ! "${PLUGIN_DIST_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "${PLUGIN_DIST_REPO}" == *".."* ]]; then
+            echo "FAIL: invalid PLUGIN_DIST_REPO slug: ${PLUGIN_DIST_REPO}" >&2
+            exit 1
+          fi
+
+          # Validate SemVer string before using it in archive filenames, commit messages, and Git tags.
+          if [[ ! "${PACKAGE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "FAIL: invalid PACKAGE_VERSION value: ${PACKAGE_VERSION}" >&2
+            exit 1
+          fi
+
+          # Always verify the PyPI wheel is live before syncing the companion repo (covers workflow_call tag releases and push_dist=true dispatches).
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          version = os.environ["PACKAGE_VERSION"]
+          url = f"https://pypi.org/pypi/omnibus-engine/{version}/json"
+          max_attempts = 60
+          sleep_seconds = 10
+
+          for attempt in range(1, max_attempts + 1):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/json",
+                      "User-Agent": f"omnibus-dist-sync/{version}",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      if resp.status == 200:
+                          payload = json.loads(resp.read().decode("utf-8"))
+                          live_version = str((payload.get("info") or {}).get("version") or "").strip()
+                          urls = payload.get("urls") or []
+                          has_wheel = any(
+                              isinstance(u, dict) and str(u.get("packagetype") or "") == "bdist_wheel"
+                              for u in urls
+                          )
+                          # Require matching version metadata and a published wheel before syncing the companion plugin pin.
+                          if live_version == version and has_wheel:
+                              print(f"Verified omnibus-engine=={version} wheel is live on PyPI (attempt {attempt}/{max_attempts}).")
+                              sys.exit(0)
+                          print(
+                              f"Attempt {attempt}/{max_attempts}: PyPI JSON returned version={live_version!r}, "
+                              f"has_wheel={has_wheel}; waiting {sleep_seconds}s..."
+                          )
+              except urllib.error.HTTPError as exc:
+                  print(f"Attempt {attempt}/{max_attempts}: PyPI returned HTTP {exc.code} for {url}; waiting {sleep_seconds}s...")
+              except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                  print(f"Attempt {attempt}/{max_attempts}: PyPI check failed ({exc}); waiting {sleep_seconds}s...")
+
+              if attempt < max_attempts:
+                  time.sleep(sleep_seconds)
+
+          sys.exit(
+              f"FAIL: omnibus-engine=={version} did not become live with a wheel on PyPI "
+              f"within {max_attempts * sleep_seconds}s ({url})"
+          )
+          PY
+
+          TARBALL="omnibus-plugin-v${PACKAGE_VERSION}.tar.gz"
+          (
+            cd dist
+            sha256sum -c "${TARBALL}.sha256"
+          )
+
+          WORK_ROOT="$(mktemp -d)"
+          STAGE_DIR="${WORK_ROOT}/stage"
+          REPO_DIR="${WORK_ROOT}/repo"
+          ASKPASS_SCRIPT="${WORK_ROOT}/git-askpass.sh"
+          mkdir -p "${STAGE_DIR}"
+
+          cleanup() {
+            rm -rf "${WORK_ROOT}"
+          }
+          trap cleanup EXIT
+
+          tar -xzf "dist/${TARBALL}" -C "${STAGE_DIR}"
+          rm -rf "${STAGE_DIR}/.git"
+
+          # Create a private mode-0700 GIT_ASKPASS helper reading credentials from env (never embedded in URLs or argv).
+          OLD_UMASK="$(umask)"
+          umask 077
+          cat <<'EOF' > "${ASKPASS_SCRIPT}"
+          #!/usr/bin/env bash
+          case "${1:-}" in
+            *Username*|*username*)
+              printf '%s\n' "x-access-token"
+              ;;
+            *)
+              printf '%s\n' "${PLUGIN_DIST_TOKEN}"
+              ;;
+          esac
+          EOF
+          chmod 0700 "${ASKPASS_SCRIPT}"
+          umask "${OLD_UMASK}"
+          export GIT_ASKPASS="${ASKPASS_SCRIPT}"
+          export GIT_TERMINAL_PROMPT=0
+
+          REMOTE_URL="https://github.com/${PLUGIN_DIST_REPO}.git"
+          if git ls-remote --exit-code --heads "${REMOTE_URL}" main >/dev/null 2>&1; then
+            git clone --branch main "${REMOTE_URL}" "${REPO_DIR}"
+          else
+            git clone "${REMOTE_URL}" "${REPO_DIR}"
+            git -C "${REPO_DIR}" checkout -B main
+          fi
+
+          # Clear stale tracked files (preserving .git) before copying the fresh root-level plugin distribution.
+          find "${REPO_DIR}" -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          cp -a "${STAGE_DIR}/." "${REPO_DIR}/"
+
+          cd "${REPO_DIR}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          TAG_NAME="v${PACKAGE_VERSION}"
+          git add -A
+
+          # Commit only on initial empty repository or when materialized distribution contents changed.
+          if ! git rev-parse --verify HEAD >/dev/null 2>&1 || ! git diff --cached --quiet; then
+            git commit -m "chore(release): sync omnibus plugin ${TAG_NAME}"
+          else
+            echo "Distribution tree unchanged on main; skipping redundant commit."
+          fi
+
+          HEAD_TREE="$(git rev-parse 'HEAD^{tree}')"
+          TAG_ACTION="create"
+          # Verify whether the release tag already exists on origin; never force-rewrite an immutable release tag.
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
+            git fetch --no-tags origin "refs/tags/${TAG_NAME}:refs/remotes/origin-tags/${TAG_NAME}"
+            EXISTING_TAG_TREE="$(git rev-parse "refs/remotes/origin-tags/${TAG_NAME}^{tree}")"
+            if [ "${EXISTING_TAG_TREE}" = "${HEAD_TREE}" ]; then
+              echo "Tag ${TAG_NAME} already exists on origin with identical tree (${HEAD_TREE}); skipping tag creation."
+              TAG_ACTION="skip"
+            else
+              echo "FAIL: immutable release tag ${TAG_NAME} already exists on origin with tree ${EXISTING_TAG_TREE}; refusing to overwrite with ${HEAD_TREE}." >&2
+              exit 1
+            fi
+          else
+            git tag -a "${TAG_NAME}" -m "Omnibus Antigravity plugin ${TAG_NAME}"
+          fi
+
+          git push origin main
+          if [ "${TAG_ACTION}" = "create" ]; then
+            git push origin "refs/tags/${TAG_NAME}"
+          fi

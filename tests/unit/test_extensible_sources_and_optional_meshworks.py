@@ -238,12 +238,17 @@ class ExtensibleSourcesAndOptionalMeshworksTest(unittest.TestCase):
                     return 200, json.dumps({"items": [{"metadata": {"name": "checkout-api"}, "spec": {"replicas": 2}, "status": {"readyReplicas": 2}}]}).encode()
                 return 200, json.dumps([{"id": 9, "name": "payments-repo", "path_with_namespace": "payments/payments-repo"}]).encode()
 
-            sync_res = sync_sources(
-                home=home,
-                registry=reg,
-                delegated_tokens={"kubernetes": "ro-tok", "gitlab": "ro-tok"},
-                http_fetcher=_fake_http,
-            )
+            with mock.patch.dict(
+                os.environ,
+                {"OMNIBUS_ALLOWED_EGRESS_HOSTS": "k8s.company.example,gitlab.company.example"},
+                clear=False,
+            ):
+                sync_res = sync_sources(
+                    home=home,
+                    registry=reg,
+                    delegated_tokens={"kubernetes": "ro-tok", "gitlab": "ro-tok"},
+                    http_fetcher=_fake_http,
+                )
             self.assertTrue(sync_res["ok"])
             self.assertEqual(sync_res["synced_count"], 3)
             self.assertEqual(sync_res["corpus"]["sources_synced"], 3)

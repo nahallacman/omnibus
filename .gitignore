@@ -50,5 +50,9 @@ opscryer.log
 *.swp
 *.swo
 
+# Strictly local workstation hygiene rules (never commit to Git)
+.omnibus-hygiene.local.json
+*.hygiene.local.json
+
 # OS
 .DS_Store

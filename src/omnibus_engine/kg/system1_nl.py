@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections import deque
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any, Callable
@@ -130,14 +131,27 @@ def evaluate_intent_predicates(
         try:
             overrides = active_scorer(question, [dict(e) for e in evaluations])
             if isinstance(overrides, dict):
-                scorer_invoked = True
+                applied_any = False
                 for ev in evaluations:
                     if ev["id"] in overrides:
-                        p_val = max(0.01, min(0.99, float(overrides[ev["id"]])))
+                        raw_ov = overrides[ev["id"]]
+                        if isinstance(raw_ov, bool):
+                            continue
+                        try:
+                            parsed_p = float(raw_ov)
+                        except (TypeError, ValueError):
+                            continue
+                        # Guard math.isfinite so NaN/Inf never get clamped to 0.99 by min(0.99, nan).
+                        if not math.isfinite(parsed_p):
+                            continue
+                        p_val = max(0.01, min(0.99, parsed_p))
                         ev["probability"] = round(p_val, 4)
                         ev["entropy_bits"] = shannon_entropy_bernoulli(p_val)
-                evaluations.sort(key=lambda item: (-item["probability"], item["priority"]))
-                best = evaluations[0]
+                        applied_any = True
+                if applied_any:
+                    scorer_invoked = True
+                    evaluations.sort(key=lambda item: (-item["probability"], item["priority"]))
+                    best = evaluations[0]
         except Exception:
             scorer_invoked = False
 
@@ -557,7 +571,15 @@ def interpret_natural_language_query(
         overall_prob = round(min(0.99, (0.65 * retrieval_prob) + (0.35 * float(primary_intent["probability"]))), 4)
 
     overall_entropy = shannon_entropy_bernoulli(overall_prob)
-    escalate = overall_prob < float(min_confidence)
+    # Guard non-finite or boolean min_confidence so NaN never skips System-2 escalation.
+    eff_min_conf = (
+        float(min_confidence)
+        if isinstance(min_confidence, (int, float))
+        and not isinstance(min_confidence, bool)
+        and math.isfinite(float(min_confidence))
+        else DEFAULT_MIN_CONFIDENCE
+    )
+    escalate = overall_prob < eff_min_conf
     escalation_reason = ""
     if escalate:
         escalation_reason = "no_graph_match" if not top_nodes and not matched_obs else "low_confidence_or_ambiguous_match"

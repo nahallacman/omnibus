@@ -1,0 +1,58 @@
+{
+  "$schema": "https://unpkg.com/release-it@20/schema/release-it.json",
+  "$comment": "git.requireBranch remains false for detached-HEAD CI release runners; fail-closed origin/main ancestry is enforced in .github/workflows/publish-pypi.yml and .github/workflows/publish-plugin-dist.yml.",
+  "npm": {
+    "publish": false
+  },
+  "git": {
+    "commitMessage": "chore(release): v${version}",
+    "tagName": "v${version}",
+    "tagAnnotation": "Release v${version}",
+    "requireBranch": false,
+    "requireCommits": true
+  },
+  "gitlab": {
+    "release": true,
+    "releaseName": "Release v${version}",
+    "useIdsForUrls": true,
+    "tokenRef": "GITLAB_TOKEN",
+    "certificateAuthorityFileRef": "CI_SERVER_TLS_CA_FILE"
+  },
+  "plugins": {
+    "@release-it/bumper": {
+      "in": {
+        "file": "pyproject.toml",
+        "type": "text/toml",
+        "path": "project.version"
+      },
+      "out": [
+        {
+          "file": "pyproject.toml",
+          "type": "text/toml",
+          "path": "project.version"
+        },
+        {
+          "file": "plugin/plugin.json",
+          "type": "application/json",
+          "path": "version"
+        }
+      ]
+    },
+    "@release-it/conventional-changelog": {
+      "preset": "conventionalcommits",
+      "infile": "CHANGELOG.md",
+      "header": "<!-- SPDX-License-Identifier: Apache-2.0 -->\n# Changelog\n\nAll notable changes to **Omnibus (`omnibus-engine`)** are documented in this file.\nThis project adheres to [Semantic Versioning](https://semver.org/) and [Conventional Commits](https://www.conventionalcommits.org/).\n",
+      "context": {
+        "host": "https://github.com",
+        "owner": "nahallacman",
+        "repository": "omnibus",
+        "repoUrl": "https://github.com/nahallacman/omnibus",
+        "linkCompare": true,
+        "linkReferences": true
+      }
+    }
+  },
+  "hooks": {
+    "after:bump": "python3 scripts/sync_release_version.py ${version}"
+  }
+}

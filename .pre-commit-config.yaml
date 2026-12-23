@@ -19,16 +19,22 @@ repos:
 
   - repo: local
     hooks:
-      - id: boundary-guard
-        name: Bell-LaPadula Boundary & Vault-Ref-Only Guard
-        entry: python3 -m engine.cli boundary-lint --staged --target-scope company
+      - id: public-hygiene-guard
+        name: Omnibus Public Clean-Room Hygiene & KG Boundary Guard
+        entry: python3 scripts/lint_public_hygiene.py --staged
         language: system
         pass_filenames: false
         always_run: true
         stages: [pre-commit]
+      - id: public-commit-msg-guard
+        name: Omnibus Public Clean-Room Commit Message Guard
+        entry: python3 scripts/lint_public_hygiene.py --commit-msg
+        language: system
+        always_run: true
+        stages: [commit-msg]
       - id: git-remote-credential-guard
         name: RFC-3986 Git Remote Credential Guard
-        entry: python3 -m engine.cli boundary-lint --git-remotes
+        entry: python3 scripts/lint_public_hygiene.py --git-remotes
         language: system
         pass_filenames: false
         always_run: true

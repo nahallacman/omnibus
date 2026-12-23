@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 import os
 from typing import Any, AsyncIterator, Callable
 
+from omnibus_engine import get_runtime_version
 from omnibus_engine.api.auth import (
     MAX_POST_BODY_BYTES,
     OIDCTokenVerifier,
@@ -29,8 +30,9 @@ from omnibus_engine.api.service import OmnibusAPIService
 from omnibus_engine.security.mls_lattice import SecurityLabel
 from omnibus_engine.store.factory import create_store
 
-# Only health/readiness probes are unauthenticated; OpenAPI/docs require auth when auth is active.
+# Only health probes and public OIDC client discovery GET are unauthenticated; all other endpoints fail closed.
 _HEALTH_PROBES = frozenset({"/healthz", "/readyz"})
+_PUBLIC_GET_ENDPOINTS = frozenset({"/healthz", "/readyz", "/api/v1/config"})
 _SECURITY_HEADERS: dict[str, str] = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -138,6 +140,8 @@ def create_app(
         user_rank: int | None = Field(default=None, ge=0, le=100)
         user_compartments: list[str] | None = Field(default=None)
         host_id: str = "workstation"
+        machine_id: str = ""
+        agent_id: str = "omnibus-client"
         host_max_rank: int = Field(default=100, ge=0, le=100)
 
     @asynccontextmanager
@@ -150,7 +154,7 @@ def create_app(
 
     app = FastAPI(
         title="Omnibus v2 API",
-        version="2.0.0",
+        version=get_runtime_version(),
         description="Multi-replica Knowledge Graph, Backstage, OpsCryer, and MLS Sync API.",
         lifespan=_lifespan,
     )
@@ -209,7 +213,7 @@ def create_app(
             if len(body_bytes) > MAX_POST_BODY_BYTES:
                 return _apply_security_headers(JSONResponse(status_code=413, content={"detail": "Payload exceeds 64 KiB limit."}))
 
-        if request.url.path not in _HEALTH_PROBES:
+        if not (request.method == "GET" and request.url.path in _PUBLIC_GET_ENDPOINTS):
             auth_res = is_live_api_authorized(
                 dict(request.headers),
                 static_tokens=tokens,
@@ -394,7 +398,7 @@ def create_app(
             subject=str(ident["subject"]),
             user_rank=clamped.rank,
             user_compartments=sorted(clamped.compartments),
-            host_id=body.host_id,
+            host_id=(body.machine_id or body.host_id or "workstation"),
             host_max_rank=body.host_max_rank,
         )
 
@@ -405,8 +409,10 @@ def create_app(
         compartments: str = Query(default=""),
         tier: str | None = Query(default=None),
     ) -> dict[str, Any]:
+        ident = _get_identity(request)
         eff = _effective_clearance(request, rank, compartments)
-        return svc.central_get_slice(rank=eff.rank, compartments=sorted(eff.compartments), tier=tier)
+        payload = svc.central_get_slice(rank=eff.rank, compartments=sorted(eff.compartments), tier=tier)
+        return {**payload, "subject": str(ident["subject"])}
 
     @app.post("/api/v1/nodes")
     def post_central_node(request: Request, body: NodeUpsertRequest) -> dict[str, Any]:

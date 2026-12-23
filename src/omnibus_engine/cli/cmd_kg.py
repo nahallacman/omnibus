@@ -103,7 +103,7 @@ def register_kg_commands(subparsers: Any) -> None:
         p_add.add_argument("--url", default="", help="Primary HTTPS/HTTP URL (Backstage, Grafana, GitLab, runbook).")
         p_add.add_argument("--link", action="append", default=[], help="Repeatable control-plane deep link ('Label=https://...').")
         p_add.add_argument("--tags", default="", help="Comma-separated tags.")
-        p_add.add_argument("--rank", type=int, default=None, help="Optional MLS classification rank (0-40).")
+        p_add.add_argument("--rank", type=int, default=None, help="Optional MLS classification rank (0-100).")
         p_add.add_argument("--compartments", default="", help="Optional comma-separated MLS compartments.")
         p_add.add_argument("--file", default=None)
         add_write_governance_flags(p_add)
@@ -162,6 +162,40 @@ def register_kg_commands(subparsers: Any) -> None:
 
     p_vaults = kg_sub.add_parser("vaults", help="Auto-discover local Obsidian vaults and remembered vault paths.")
     p_vaults.set_defaults(handler=_cmd_kg_vaults)
+
+    p_writers = kg_sub.add_parser("writers", help="List built-in and entry-point multi-level knowledge writer adapters.")
+    p_writers.set_defaults(handler=_cmd_kg_writers)
+
+    p_ing = kg_sub.add_parser("ingest", help="Classify, auto-link, secret-redact, and persist knowledge across levels and adapters.")
+    p_ing.add_argument("--title", default="", help="Short title or entity label (optional with --from-text).")
+    p_ing.add_argument("--from-text", default="", help="Unstructured natural-language text for zero-schema or local-model ingestion.")
+    p_ing.add_argument("--local-llm-url", default="", help="Optional strictly-loopback local LLM endpoint (http://127.0.0.1:11434).")
+    p_ing.add_argument("--local-llm-model", default="", help="Optional local model name (default: qwen2.5-coder:1.5b).")
+    p_ing.add_argument("--content", default="", help="Full Markdown body for notes/runbooks/ADRs.")
+    p_ing.add_argument("--summary", default="", help="Concise 1-2 line summary.")
+    p_ing.add_argument("--level", default="auto", choices=("auto", "company", "group", "personal", "project", "project_local"))
+    p_ing.add_argument("--adapter", default="auto", help="Writer adapter ID (auto, curated_kg, obsidian_vault, project_ai, markdown_docs, write_queue).")
+    p_ing.add_argument("--kind", default="note")
+    p_ing.add_argument("--domain", default="")
+    p_ing.add_argument("--id", default="")
+    p_ing.add_argument("--tags", default="", help="Comma-separated tags.")
+    p_ing.add_argument("--links", default="", help="Comma-separated related node IDs or note names.")
+    p_ing.add_argument("--url", default="", help="Primary HTTP/HTTPS URL.")
+    p_ing.add_argument("--symptom", default="")
+    p_ing.add_argument("--resolution", default="")
+    p_ing.add_argument("--workspace", default="", help="Project repository root (for project / project_local levels).")
+    p_ing.add_argument("--vault", default="", help="Obsidian vault path override.")
+    p_ing.add_argument("--docs-path", default="", help="Markdown docs directory override.")
+    p_ing.add_argument("--source-id", default="", help="Optional registered source ID.")
+    p_ing.add_argument("--subfolder", default="", help="Optional target subfolder override.")
+    p_ing.add_argument("--rank", type=int, default=0, help="MLS classification rank (0-100).")
+    p_ing.add_argument("--compartments", default="", help="Comma-separated MLS compartments.")
+    p_ing.add_argument("--rationale", default="", help="Rationale when routed to review queue.")
+    p_ing.add_argument("--proposed-by", default="", help="Proposer model/agent identifier.")
+    p_ing.add_argument("--dry-run", action="store_true", help="Preview target level/adapter/path without writing.")
+    p_ing.add_argument("--no-sync", action="store_true", help="Skip immediate write-through source sync.")
+    p_ing.add_argument("--no-link", action="store_true", help="Skip automatic related-node linking.")
+    p_ing.set_defaults(handler=_cmd_kg_ingest)
 
     register_kg_admin_commands(kg_sub)
 
@@ -452,3 +486,94 @@ def _cmd_kg_harvest_obsidian(args: argparse.Namespace) -> int:
 def _cmd_kg_vaults(_args: argparse.Namespace) -> int:
     vaults = discover_obsidian_vaults()
     return _emit({"count": len(vaults), "vaults": vaults})
+
+
+def _cmd_kg_writers(_args: argparse.Namespace) -> int:
+    from omnibus_engine.kg.writer_adapters import list_writer_adapters
+
+    adapters = list_writer_adapters()
+    return _emit({"count": len(adapters), "adapters": adapters})
+
+
+def _cmd_kg_ingest(args: argparse.Namespace) -> int:
+    from omnibus_engine.kg.writer_adapters import WriteRequest, ingest_knowledge
+
+    tags = tuple(t.strip() for t in str(args.tags or "").split(",") if t.strip())
+    links = tuple(lk.strip() for lk in str(args.links or "").split(",") if lk.strip())
+    compartments = tuple(c.strip() for c in str(args.compartments or "").split(",") if c.strip())
+    from_text = str(getattr(args, "from_text", "") or "").strip()
+    if from_text:
+        from omnibus_engine.workflows.local_kg_ingest import ingest_from_text
+
+        try:
+            res = ingest_from_text(
+                from_text,
+                title=args.title,
+                content=args.content,
+                summary=args.summary,
+                level=args.level,
+                adapter=args.adapter,
+                kind=args.kind if args.kind != "note" else "",
+                domain=args.domain,
+                tags=tags,
+                links=links,
+                primary_url=args.url,
+                symptom=args.symptom,
+                resolution=args.resolution,
+                workspace=args.workspace,
+                vault=args.vault,
+                docs_path=args.docs_path,
+                source_id=args.source_id,
+                subfolder=args.subfolder,
+                mls_rank=int(args.rank or 0),
+                compartments=compartments,
+                rationale=args.rationale,
+                proposed_by=args.proposed_by,
+                auto_sync=not bool(args.no_sync),
+                auto_link=not bool(args.no_link),
+                dry_run=bool(args.dry_run),
+                local_llm_url=str(getattr(args, "local_llm_url", "") or "").strip() or None,
+                local_llm_model=str(getattr(args, "local_llm_model", "") or "").strip() or None,
+            )
+        except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError) as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 2
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    if not str(args.title or "").strip():
+        _emit({"ok": False, "error": "Either --title or --from-text is required."})
+        return 2
+    req = WriteRequest(
+        title=args.title,
+        content=args.content,
+        summary=args.summary,
+        level=args.level,
+        adapter=args.adapter,
+        kind=args.kind,
+        domain=args.domain,
+        id=args.id,
+        tags=tags,
+        links=links,
+        primary_url=args.url,
+        symptom=args.symptom,
+        resolution=args.resolution,
+        workspace=args.workspace,
+        vault=args.vault,
+        docs_path=args.docs_path,
+        source_id=args.source_id,
+        subfolder=args.subfolder,
+        mls_rank=int(args.rank or 0),
+        compartments=compartments,
+        rationale=args.rationale,
+        proposed_by=args.proposed_by,
+        auto_sync=not bool(args.no_sync),
+        auto_link=not bool(args.no_link),
+        dry_run=bool(args.dry_run),
+    )
+    try:
+        res = ingest_knowledge(req)
+    except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError) as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 2
+    _emit(res)
+    return 0 if res.get("ok") else 1

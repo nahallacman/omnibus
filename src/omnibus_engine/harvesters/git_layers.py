@@ -15,15 +15,26 @@ import yaml
 
 from omnibus_engine.harvesters.obsidian import (
     DEFAULT_OBSIDIAN_EXCLUDE_DIRS,
+    _NoAliasSafeLoader,
+    _WIN_DRIVE_RE,
     _parse_markdown_note,
     _redact_secrets,
+    _sanitize_primary_url,
     _slugify,
     _slugify_rel,
+    normalize_dir_name,
 )
 from omnibus_engine.harvesters.registry import HarvestContext, HarvesterPlugin, HarvestResult
 from omnibus_engine.kg.graph import compute_graph_revision
 from omnibus_engine.platform.tier_storage import resolve_workstation_tier_dirs
-from omnibus_engine.security.boundary_linter import sanitize_git_url
+from omnibus_engine.security.path_and_dlp_guards import (
+    exceeds_yaml_nesting_depth,
+    is_junction_path_compat,
+    is_reserved_device_name,
+    redact_sensitive_text,
+    reject_unc_or_device_path,
+    sanitize_untrusted_text,
+)
 
 FOUR_LAYER_ORDER: tuple[str, ...] = ("company", "group", "personal", "project")
 DEFAULT_REPO_EXCLUDE_DIRS: frozenset[str] = (
@@ -43,33 +54,58 @@ _SSH_REMOTE_RE = re.compile(r"^git@([A-Za-z0-9._-]+):(.+?)(?:\.git)?$")
 _ORIGIN_URL_RE = re.compile(r'(?ms)^\[remote\s+"origin"\][^\[]*?^\s*url\s*=\s*(.+?)\s*$')
 _PYPROJECT_NAME_RE = re.compile(r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']')
 _GOMOD_RE = re.compile(r"(?m)^\s*module\s+(\S+)")
-_SKILL_FM_LOCK_RE = re.compile(r"(?im)^non_overridable\s*:\s*true\b")
 _MAX_SCAN_FILE_BYTES = 512 * 1024
 
 
+def _resolve_local_git_dir(base: Path, raw_ref: str) -> Path | None:
+    """Resolve a gitdir/commondir reference safely, refusing UNC/device paths and symlink/junction dirs."""
+    reject_unc_or_device_path(raw_ref)
+    cand = Path(raw_ref) if Path(raw_ref).is_absolute() else (base / raw_ref)
+    if cand.is_symlink() or is_junction_path_compat(cand):
+        return None
+    resolved = cand.resolve(strict=True)
+    return resolved if resolved.is_dir() else None
+
+
 def _read_origin_web_url(repo_root: Path) -> str:
-    """Extract a credential-free HTTPS repository URL from ``.git/config`` if present."""
+    """Extract a credential-free HTTPS repository URL from ``.git/config`` with symlink/UNC/size guards."""
     git_entry = repo_root / ".git"
-    cfg_path = git_entry / "config" if git_entry.is_dir() else None
-    if cfg_path is None and git_entry.is_file():
-        # Handle git worktree ``.git`` pointer files safely without escaping filesystem checks.
+    try:
+        reject_unc_or_device_path(git_entry)
+    except ValueError:
+        return ""
+    if git_entry.is_symlink() or is_junction_path_compat(git_entry):
+        return ""
+    cfg_path: Path | None = None
+    if git_entry.is_dir():
+        cfg_path = git_entry / "config"
+    elif git_entry.is_file():
+        # Handle git worktree ``.git`` pointer files safely with 4 KiB cap and non-symlink local dir checks.
         try:
-            first_line = git_entry.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+            with open(git_entry, "rb") as fh:
+                first_line = fh.read(4096).decode("utf-8", errors="replace").splitlines()[0]
             if first_line.lower().startswith("gitdir:"):
-                raw_dir = first_line.split(":", 1)[1].strip()
-                git_dir = Path(raw_dir) if Path(raw_dir).is_absolute() else (repo_root / raw_dir)
+                git_dir = _resolve_local_git_dir(repo_root, first_line.split(":", 1)[1].strip())
+                if git_dir is None:
+                    return ""
                 commondir_file = git_dir / "commondir"
                 if commondir_file.is_file():
-                    common_rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
-                    cfg_path = (git_dir / common_rel / "config").resolve()
+                    if commondir_file.is_symlink() or is_junction_path_compat(commondir_file):
+                        return ""
+                    with open(commondir_file, "rb") as cfh:
+                        common_rel = cfh.read(4096).decode("utf-8", errors="replace").strip()
+                    common_dir = _resolve_local_git_dir(git_dir, common_rel)
+                    cfg_path = (common_dir / "config") if common_dir is not None else None
                 else:
-                    cfg_path = (git_dir / "config").resolve()
-        except (OSError, IndexError):
+                    cfg_path = git_dir / "config"
+        except (OSError, IndexError, ValueError):
             cfg_path = None
-    if cfg_path is None or not cfg_path.is_file():
+    # Refuse absent, symlinked, or junctioned git config files before reading.
+    if cfg_path is None or cfg_path.is_symlink() or is_junction_path_compat(cfg_path) or not cfg_path.is_file():
         return ""
     try:
-        text = cfg_path.read_text(encoding="utf-8", errors="replace")[:32768]
+        with open(cfg_path, "rb") as fh:
+            text = fh.read(32768).decode("utf-8", errors="replace")
     except OSError:
         return ""
     match = _ORIGIN_URL_RE.search(text)
@@ -77,12 +113,9 @@ def _read_origin_web_url(repo_root: Path) -> str:
         return ""
     raw_url = match.group(1).strip()
     ssh_match = _SSH_REMOTE_RE.match(raw_url)
-    if ssh_match:
-        return f"https://{ssh_match.group(1)}/{ssh_match.group(2)}"
-    cleaned = sanitize_git_url(raw_url)
-    if cleaned.startswith(("http://", "https://")):
-        return cleaned[:-4] if cleaned.endswith(".git") else cleaned
-    return ""
+    candidate_url = f"https://{ssh_match.group(1)}/{ssh_match.group(2)}" if ssh_match else raw_url
+    cleaned, _ = _sanitize_primary_url(candidate_url)
+    return (cleaned[:-4] if cleaned.endswith(".git") else cleaned) if cleaned else ""
 
 
 def _safe_walk_files(
@@ -91,32 +124,50 @@ def _safe_walk_files(
     warnings: list[str],
     *,
     max_files: int = 1200,
+    max_depth: int = 32,
 ) -> list[Path]:
-    """Walk ``root_dir`` safely, refusing symlinks and any path resolving outside ``root_dir``."""
+    """Walk ``root_dir`` safely, refusing symlinks, junctions, device names, cycles, and deep bombs."""
     collected: list[Path] = []
-    stack: list[Path] = [root_dir]
+    norm_excludes = frozenset(normalize_dir_name(d) for d in exclude_dirs if normalize_dir_name(d))
+    visited_dirs: set[Path] = {root_dir}
+    stack: list[tuple[Path, int]] = [(root_dir, 0)]
     while stack and len(collected) < max_files:
-        cur = stack.pop()
+        cur, depth = stack.pop()
         try:
             entries = sorted(cur.iterdir(), key=lambda p: p.name.lower(), reverse=True)
         except OSError:
             continue
         for entry in entries:
             rel_posix = entry.relative_to(root_dir).as_posix()
+            if is_reserved_device_name(entry.name):
+                warnings.append(f"Refused reserved device filename: {rel_posix}")
+                continue
             try:
-                resolved = None if entry.is_symlink() else entry.resolve(strict=True)
+                # Refuse symlinks, NTFS directory junctions, and resolved targets outside root_dir.
+                if entry.is_symlink() or is_junction_path_compat(entry):
+                    resolved = None
+                else:
+                    resolved = entry.resolve(strict=True)
             except OSError:
                 resolved = None
-            # Refuse symlinks and any resolved path outside the configured repository root.
             if resolved is None or not resolved.is_relative_to(root_dir):
                 warnings.append(f"Refused symlink or outside path: {rel_posix}")
                 continue
             if entry.is_dir():
-                if entry.name in exclude_dirs or rel_posix in exclude_dirs:
+                norm_name = normalize_dir_name(entry.name)
+                norm_rel = normalize_dir_name(rel_posix)
+                if norm_name in norm_excludes or norm_rel in norm_excludes:
                     continue
-                if entry.name.startswith(".") and entry.name != ".ai":
+                if entry.name.startswith(".") and entry.name.lower() != ".ai":
                     continue
-                stack.append(entry)
+                if depth >= max_depth:
+                    warnings.append(f"Refused directory exceeding max depth ({max_depth}): {rel_posix}")
+                    continue
+                if resolved in visited_dirs:
+                    warnings.append(f"Refused cyclic directory path: {rel_posix}")
+                    continue
+                visited_dirs.add(resolved)
+                stack.append((entry, depth + 1))
             elif entry.is_file():
                 collected.append(resolved)
                 if len(collected) >= max_files:
@@ -139,38 +190,53 @@ def _is_repo_doc_markdown(rel_path: Path) -> bool:
 
 def _parse_polyglot_manifest(manifest: Path, rel_posix: str, ecosystem: str) -> tuple[str, str]:
     """Extract package/chart name and concise summary from a repository manifest."""
-    raw = manifest.read_text(encoding="utf-8", errors="replace")[:32768]
+    with open(manifest, "rb") as fh:
+        raw = fh.read(32768).decode("utf-8", errors="replace")
     if manifest.name == "package.json":
         try:
             data = json.loads(raw)
-            name = str(data.get("name") or manifest.parent.name).strip()
-            desc = str(data.get("description") or f"Node/TypeScript package ({rel_posix})").strip()
-            return name, _redact_secrets(desc)[:220]
+            name = sanitize_untrusted_text(_redact_secrets(str(data.get("name") or manifest.parent.name)), max_len=160)
+            desc = sanitize_untrusted_text(_redact_secrets(str(data.get("description") or f"Node/TypeScript package ({rel_posix})")), max_len=220)
+            return name or manifest.parent.name, desc
         except ValueError:
-            return manifest.parent.name, f"JavaScript manifest ({rel_posix})"
+            return sanitize_untrusted_text(manifest.parent.name, max_len=160), f"JavaScript manifest ({rel_posix})"
     if manifest.name == "pyproject.toml":
         m = _PYPROJECT_NAME_RE.search(raw)
-        name = m.group(1).strip() if m else manifest.parent.name
-        return name, f"Python package manifest ({rel_posix})"
+        name = sanitize_untrusted_text(_redact_secrets(m.group(1) if m else manifest.parent.name), max_len=160)
+        return name or manifest.parent.name, f"Python package manifest ({rel_posix})"
     if manifest.name == "go.mod":
         m = _GOMOD_RE.search(raw)
-        name = m.group(1).strip() if m else manifest.parent.name
-        return name, f"Go module ({rel_posix})"
+        name = sanitize_untrusted_text(_redact_secrets(m.group(1) if m else manifest.parent.name), max_len=160)
+        return name or manifest.parent.name, f"Go module ({rel_posix})"
     if manifest.name == "Chart.yaml":
         try:
-            data = yaml.safe_load(raw) or {}
-            if isinstance(data, dict):
-                name = str(data.get("name") or manifest.parent.name).strip()
-                desc = str(data.get("description") or f"Helm chart ({rel_posix})").strip()
-                return name, _redact_secrets(desc)[:220]
-        except yaml.YAMLError:
+            if not exceeds_yaml_nesting_depth(raw, max_depth=32):
+                data = yaml.load(raw, Loader=_NoAliasSafeLoader) or {}
+                if isinstance(data, dict):
+                    name = sanitize_untrusted_text(_redact_secrets(str(data.get("name") or manifest.parent.name)), max_len=160)
+                    desc = sanitize_untrusted_text(_redact_secrets(str(data.get("description") or f"Helm chart ({rel_posix})")), max_len=220)
+                    return name or manifest.parent.name, desc
+        except (yaml.YAMLError, RecursionError):
             pass
-    return manifest.parent.name, f"{ecosystem} manifest ({rel_posix})"
+    return sanitize_untrusted_text(manifest.parent.name, max_len=160), f"{ecosystem} manifest ({rel_posix})"
 
 
 def _normalize_storage_tier(tier: str) -> str:
     norm = str(tier or "company").strip().lower()
     return norm if norm in {"company", "group", "personal"} else "personal"
+
+
+def _clean_tags(items: Iterable[Any]) -> list[str]:
+    out: list[str] = []
+    for raw in items:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        red, hits = redact_sensitive_text(s)
+        cleaned = sanitize_untrusted_text(red if hits else s.lower(), max_len=64)
+        if cleaned:
+            out.append(cleaned)
+    return sorted(set(out))[:32]
 
 
 def harvest_git_repository(
@@ -183,9 +249,15 @@ def harvest_git_repository(
     max_doc_files: int = 250,
 ) -> dict[str, Any]:
     """Deterministically harvest a Git repository (manifests, Backstage YAML, skills, docs)."""
-    root = Path(repo_path).resolve(strict=True)
+    reject_unc_or_device_path(repo_path)
+    raw_repo = Path(repo_path)
+    if raw_repo.is_symlink() or is_junction_path_compat(raw_repo):
+        raise ValueError(f"Refused symlink or junction repository root: {raw_repo}")
+    root = raw_repo.resolve(strict=True)
     if not root.is_dir():
         raise NotADirectoryError(f"Repository path is not a directory: {root}")
+    if root == root.parent:
+        raise ValueError(f"Refused filesystem root as repository path: {root}")
 
     storage_tier = _normalize_storage_tier(tier)
     eff_layer = str(layer or tier or storage_tier).strip().lower()
@@ -264,8 +336,11 @@ def harvest_git_repository(
             source_bytes_scanned += fsize
             try:
                 raw_yaml = fpath.read_text(encoding="utf-8", errors="replace")
-                docs = list(yaml.safe_load_all(raw_yaml))
-            except (OSError, yaml.YAMLError) as exc:
+                if exceeds_yaml_nesting_depth(raw_yaml, max_depth=32):
+                    warnings.append(f"{rel_posix}: ignored deeply nested Backstage YAML (>32 levels)")
+                    continue
+                docs = list(yaml.load_all(raw_yaml, Loader=_NoAliasSafeLoader))
+            except (OSError, yaml.YAMLError, RecursionError) as exc:
                 warnings.append(f"{rel_posix}: failed to parse Backstage YAML ({exc})")
                 continue
             for doc in docs:
@@ -273,29 +348,31 @@ def harvest_git_repository(
                     continue
                 meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
                 spec = doc.get("spec") if isinstance(doc.get("spec"), dict) else {}
-                ent_name = str(meta.get("name") or "").strip()
+                ent_name = sanitize_untrusted_text(_redact_secrets(str(meta.get("name") or "")), max_len=160)
                 if not ent_name:
                     continue
                 kind = str(doc.get("kind") or "Component").strip().lower()
                 ent_id = f"{kind}:{_slugify(ent_name, fallback='entity')}"
-                cp_links = [
-                    {
-                        "label": str(lnk.get("title") or lnk.get("url") or "").strip(),
-                        "url": sanitize_git_url(str(lnk.get("url") or "").strip()),
-                        "system": str(lnk.get("type") or "backstage").strip(),
-                    }
-                    for lnk in (meta.get("links") or [])
-                    if isinstance(lnk, dict) and str(lnk.get("url") or "").strip().startswith(("http://", "https://"))
-                ]
+                cp_links: list[dict[str, str]] = []
+                for lnk in meta.get("links") or []:
+                    if not isinstance(lnk, dict):
+                        continue
+                    safe_lnk, _ = _sanitize_primary_url(lnk.get("url"))
+                    if safe_lnk:
+                        cp_links.append({
+                            "label": sanitize_untrusted_text(_redact_secrets(str(lnk.get("title") or safe_lnk)), max_len=160),
+                            "url": safe_lnk,
+                            "system": sanitize_untrusted_text(str(lnk.get("type") or "backstage"), max_len=64) or "backstage",
+                        })
                 ent_node: dict[str, Any] = {
                     "id": ent_id,
-                    "label": str(meta.get("title") or ent_name),
+                    "label": sanitize_untrusted_text(_redact_secrets(str(meta.get("title") or ent_name)), max_len=160) or ent_name,
                     "kind": "service" if kind == "component" else kind,
                     "tier": storage_tier,
                     "domain": "deployments_k8s" if kind in {"component", "resource", "api"} else "company_org",
-                    "summary": _redact_secrets(str(meta.get("description") or f"Backstage {kind} from {root.name}"))[:240],
+                    "summary": sanitize_untrusted_text(_redact_secrets(str(meta.get("description") or f"Backstage {kind} from {root.name}")), max_len=240),
                     "primary_url": cp_links[0]["url"] if cp_links else origin_url,
-                    "tags": sorted(set(["backstage", eff_layer] + [str(t).lower() for t in (meta.get("tags") or [])])),
+                    "tags": _clean_tags(["backstage", eff_layer, *(meta.get("tags") or [])]),
                     "source_system": "git_layers",
                     "metadata": {"source_id": eff_source_id, "layer": eff_layer, "catalog_file": rel_posix, "repo": root.name},
                 }
@@ -313,34 +390,29 @@ def harvest_git_repository(
                     _add_edge(ent_id, f"system:{_slugify(str(spec['system']))}", "part_of")
             continue
 
-        # 3. SKILL.md files (company/group/personal/project skill precedence + non_overridable locks).
+        # 3. SKILL.md files (company/group/personal/project skill precedence + frontmatter-only non_overridable locks).
         if fname.upper() == "SKILL.MD":
             files_scanned += 1
             source_bytes_scanned += fsize
-            raw_skill = fpath.read_text(encoding="utf-8", errors="replace")
-            parsed_skill = _parse_markdown_note(fpath, rel_posix)
-            locked = bool(_SKILL_FM_LOCK_RE.search(raw_skill[:1024]))
+            try:
+                parsed_skill = _parse_markdown_note(fpath, rel_posix)
+            except (RecursionError, ValueError, OSError) as exc:
+                warnings.append(f"{rel_posix}: {_redact_secrets(str(exc))}")
+                continue
+            warnings.extend(parsed_skill["warnings"])
+            locked = bool(parsed_skill.get("non_overridable", False))
             skill_slug = _slugify(fpath.parent.name, fallback="skill")
             skill_id = f"skill:{eff_layer}:{skill_slug}"
             repo_children.append(skill_id)
             skill_node = {
-                "id": skill_id,
-                "label": parsed_skill["label"],
-                "kind": "skill",
-                "tier": storage_tier,
-                "domain": "processes_workflows",
-                "summary": parsed_skill["summary"],
-                "primary_url": parsed_skill["primary_url"] or origin_url,
-                "security_label": parsed_skill["security_label"],
-                "tags": sorted(set(["skill", eff_layer] + (["non_overridable"] if locked else []) + parsed_skill["tags"])),
+                "id": skill_id, "label": parsed_skill["label"], "kind": "skill", "tier": storage_tier,
+                "domain": "processes_workflows", "summary": parsed_skill["summary"],
+                "primary_url": parsed_skill["primary_url"] or origin_url, "security_label": parsed_skill["security_label"],
+                "tags": _clean_tags(["skill", eff_layer] + (["non_overridable"] if locked else []) + parsed_skill["tags"]),
                 "source_system": "git_layers",
                 "metadata": {
-                    "source_id": eff_source_id,
-                    "layer": eff_layer,
-                    "skill_slug": skill_slug,
-                    "non_overridable": locked,
-                    "relative_path": rel_posix,
-                    "repo": root.name,
+                    "source_id": eff_source_id, "layer": eff_layer, "skill_slug": skill_slug,
+                    "non_overridable": locked, "relative_path": rel_posix, "repo": root.name,
                 },
             }
             nodes.append(skill_node)
@@ -353,7 +425,11 @@ def harvest_git_repository(
             files_scanned += 1
             source_bytes_scanned += fsize
             doc_count += 1
-            parsed = _parse_markdown_note(fpath, rel_posix)
+            try:
+                parsed = _parse_markdown_note(fpath, rel_posix)
+            except (RecursionError, ValueError, OSError) as exc:
+                warnings.append(f"{rel_posix}: {_redact_secrets(str(exc))}")
+                continue
             warnings.extend(parsed["warnings"])
             rel_no_ext = rel_posix[:-3] if rel_posix.lower().endswith(".md") else rel_posix
             doc_id = f"doc:{repo_slug}:{_slugify_rel(rel_no_ext)}"
@@ -373,7 +449,7 @@ def harvest_git_repository(
                 "status": parsed["status"],
                 "primary_url": parsed["primary_url"] or origin_url,
                 "security_label": parsed["security_label"],
-                "tags": sorted(set([eff_layer, "git-doc"] + parsed["tags"])),
+                "tags": _clean_tags([eff_layer, "git-doc"] + parsed["tags"]),
                 "source_system": "git_layers",
                 "metadata": {
                     "source_id": eff_source_id,
@@ -391,9 +467,16 @@ def harvest_git_repository(
     for doc_id, fpath, md_links in pending_doc_links:
         for ml in md_links:
             href_clean = unquote(ml["href"].split("#", 1)[0].split("?", 1)[0]).strip()
-            if not href_clean or "\x00" in href_clean or href_clean.startswith(("/", "\\")):
+            # Reject NUL bytes, UNC shares, absolute paths, and Windows drive-letter paths before resolving.
+            if (
+                not href_clean
+                or "\x00" in href_clean
+                or href_clean.startswith(("/", "\\"))
+                or bool(_WIN_DRIVE_RE.match(href_clean))
+            ):
                 continue
             try:
+                reject_unc_or_device_path(href_clean)
                 cand = (fpath.parent / href_clean).resolve()
             except (OSError, ValueError):
                 continue
@@ -402,27 +485,19 @@ def harvest_git_repository(
                 if target_id:
                     _add_edge(doc_id, target_id, "links_to", {"label": ml["label"]})
 
+    safe_repo_name = sanitize_untrusted_text(_redact_secrets(root.name), max_len=160) or "repo"
     repo_node: dict[str, Any] = {
-        "id": repo_node_id,
-        "label": root.name,
-        "kind": "repo",
-        "tier": storage_tier,
-        "domain": "company_org",
-        "level_index": 0,
+        "id": repo_node_id, "label": safe_repo_name, "kind": "repo", "tier": storage_tier,
+        "domain": "company_org", "level_index": 0, "primary_url": origin_url,
         "summary": (
-            f"Git repository '{root.name}' ({eff_layer} layer): {files_scanned} files "
+            f"Git repository '{safe_repo_name}' ({eff_layer} layer): {files_scanned} files "
             f"({source_bytes_scanned} raw bytes) indexed into {len(nodes)} nodes."
         ),
-        "primary_url": origin_url,
-        "tags": ["git-repo", eff_layer],
-        "source_system": "git_layers",
+        "tags": ["git-repo", eff_layer], "source_system": "git_layers",
         "drilldown_children": sorted(dict.fromkeys(repo_children)),
         "metadata": {
-            "source_id": eff_source_id,
-            "layer": eff_layer,
-            "repo_name": root.name,
-            "files_scanned": files_scanned,
-            "source_bytes_scanned": source_bytes_scanned,
+            "source_id": eff_source_id, "layer": eff_layer, "repo_name": safe_repo_name,
+            "files_scanned": files_scanned, "source_bytes_scanned": source_bytes_scanned,
         },
     }
     nodes.insert(0, repo_node)
@@ -430,25 +505,16 @@ def harvest_git_repository(
     edges.sort(key=lambda item: (str(item["source"]), str(item["target"]), str(item["relation"])))
 
     return {
-        "schema_version": "2.0.0",
-        "source_id": eff_source_id,
-        "repo": root.name,
-        "tier": storage_tier,
-        "layer": eff_layer,
-        "ai_invoked": False,
+        "schema_version": "2.0.0", "source_id": eff_source_id, "repo": safe_repo_name,
+        "tier": storage_tier, "layer": eff_layer, "ai_invoked": False,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "graph_revision": compute_graph_revision(nodes, edges),
-        "node_count": len(nodes),
-        "edge_count": len(edges),
-        "warnings": warnings,
+        "node_count": len(nodes), "edge_count": len(edges), "warnings": warnings,
         "stats": {
-            "files_scanned": files_scanned,
-            "source_bytes_scanned": source_bytes_scanned,
-            "docs_indexed": doc_count,
-            "skills_indexed": len(skill_records),
+            "files_scanned": files_scanned, "source_bytes_scanned": source_bytes_scanned,
+            "docs_indexed": doc_count, "skills_indexed": len(skill_records),
         },
-        "nodes": nodes,
-        "edges": edges,
+        "nodes": nodes, "edges": edges,
     }
 
 
@@ -479,7 +545,11 @@ def harvest_four_layer_git_repos(
             p_str = str(raw_p).strip()
             if not p_str:
                 continue
+            reject_unc_or_device_path(p_str)
             repo_path = Path(p_str)
+            if repo_path.is_symlink() or is_junction_path_compat(repo_path):
+                warnings.append(f"Refused symlink or junction repo path in layer '{layer}': {repo_path}")
+                continue
             if not repo_path.is_dir():
                 warnings.append(f"Layer '{layer}' repo path not found: {repo_path}")
                 continue
@@ -536,33 +606,23 @@ def harvest_four_layer_git_repos(
                 })
 
     return {
-        "schema_version": "2.0.0",
-        "source_id": source_id,
-        "ai_invoked": False,
+        "schema_version": "2.0.0", "source_id": source_id, "ai_invoked": False,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "graph_revision": compute_graph_revision(all_nodes, all_edges),
-        "node_count": len(all_nodes),
-        "edge_count": len(all_edges),
-        "warnings": warnings,
+        "node_count": len(all_nodes), "edge_count": len(all_edges), "warnings": warnings,
         "stats": {
-            "layers_scanned": sorted(per_layer_stats.keys()),
-            "files_scanned": total_files,
-            "source_bytes_scanned": total_bytes,
-            "per_layer": per_layer_stats,
+            "layers_scanned": sorted(per_layer_stats.keys()), "files_scanned": total_files,
+            "source_bytes_scanned": total_bytes, "per_layer": per_layer_stats,
         },
-        "nodes": all_nodes,
-        "edges": all_edges,
+        "nodes": all_nodes, "edges": all_edges,
     }
 
 
 class GitLayersHarvester(HarvesterPlugin):
     """Harvests the 4-layer Git repository setup (company < group < personal < project)."""
 
-    plugin_id = "git_layers"
+    plugin_id, requires_auth, default_tier, stage = "git_layers", False, "company", "core"
     description = "Harvests 4-layer Git repos (company, group, personal, project .ai/) into unified KG tiers."
-    requires_auth = False
-    default_tier = "company"
-    stage = "core"
     config_schema: dict[str, Any] = {
         "company": "Path (or list) to company baseline Git repo",
         "group": "Path (or list) to team/group override Git repo",
@@ -575,8 +635,7 @@ class GitLayersHarvester(HarvesterPlugin):
         layer_map: dict[str, Any] = {}
         explicit_layers = opts.get("layers") if isinstance(opts.get("layers"), dict) else {}
         for layer in FOUR_LAYER_ORDER:
-            val = explicit_layers.get(layer) or opts.get(layer)
-            if val:
+            if val := (explicit_layers.get(layer) or opts.get(layer)):
                 layer_map[layer] = val
         # Auto-discover bound workstation tier repos and active workspace root if not explicitly passed.
         if not layer_map:
@@ -589,18 +648,12 @@ class GitLayersHarvester(HarvesterPlugin):
             return HarvestResult(plugin_id=self.plugin_id, status="ok", nodes=[], edges=[])
         try:
             doc = harvest_four_layer_git_repos(
-                layer_map,
-                source_id=str(opts.get("source_id") or "git-layers"),
-                exclude_dirs=opts.get("exclude_dirs"),
+                layer_map, source_id=str(opts.get("source_id") or "git-layers"), exclude_dirs=opts.get("exclude_dirs"),
             )
         except (OSError, ValueError) as exc:
             return HarvestResult(plugin_id=self.plugin_id, status="error", warnings=[str(exc)])
         return HarvestResult(
-            plugin_id=self.plugin_id,
-            status="ok",
-            nodes=doc["nodes"],
-            edges=doc["edges"],
-            warnings=doc["warnings"],
+            plugin_id=self.plugin_id, status="ok", nodes=doc["nodes"], edges=doc["edges"], warnings=doc["warnings"],
             metadata={"source_id": doc["source_id"], "stats": doc["stats"], "graph_revision": doc["graph_revision"]},
         )
 
@@ -608,11 +661,8 @@ class GitLayersHarvester(HarvesterPlugin):
 class GitRepoHarvester(HarvesterPlugin):
     """Harvests a single Git repository (manifests, Backstage catalog, skills, docs) into a chosen tier."""
 
-    plugin_id = "git_repo"
+    plugin_id, requires_auth, default_tier, stage = "git_repo", False, "company", "core"
     description = "Harvests a local Git repository (polyglot manifests, catalog-info.yaml, skills, docs)."
-    requires_auth = False
-    default_tier = "company"
-    stage = "core"
     config_schema: dict[str, Any] = {
         "path": "Path to local Git repository",
         "tier": "Target tier: company | group | personal",
@@ -625,19 +675,12 @@ class GitRepoHarvester(HarvesterPlugin):
             return HarvestResult(plugin_id=self.plugin_id, status="degraded", warnings=["Missing 'path' for git_repo."])
         try:
             doc = harvest_git_repository(
-                raw_path,
-                tier=str(ctx.options.get("tier") or self.default_tier),
-                layer=ctx.options.get("layer"),
-                source_id=str(ctx.options.get("source_id") or ""),
-                exclude_dirs=ctx.options.get("exclude_dirs"),
+                raw_path, tier=str(ctx.options.get("tier") or self.default_tier), layer=ctx.options.get("layer"),
+                source_id=str(ctx.options.get("source_id") or ""), exclude_dirs=ctx.options.get("exclude_dirs"),
             )
         except (FileNotFoundError, NotADirectoryError, OSError, ValueError) as exc:
             return HarvestResult(plugin_id=self.plugin_id, status="error", warnings=[str(exc)])
         return HarvestResult(
-            plugin_id=self.plugin_id,
-            status="ok",
-            nodes=doc["nodes"],
-            edges=doc["edges"],
-            warnings=doc["warnings"],
+            plugin_id=self.plugin_id, status="ok", nodes=doc["nodes"], edges=doc["edges"], warnings=doc["warnings"],
             metadata={"source_id": doc["source_id"], "tier": doc["tier"], "stats": doc["stats"]},
         )

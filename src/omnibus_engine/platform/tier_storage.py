@@ -14,7 +14,14 @@ from pathlib import Path
 import subprocess
 from typing import Any, Dict, Optional, Tuple
 
-from omnibus_engine.platform.keystore import omnibus_home, ensure_private_dir, load_local_key, write_private_bytes
+from omnibus_engine.platform.keystore import (
+    OmnibusHomeSecurityError,
+    ensure_private_dir,
+    load_local_key,
+    omnibus_home,
+    write_private_bytes,
+)
+from omnibus_engine.security.path_and_dlp_guards import is_junction_path_compat, reject_unc_or_device_path
 from omnibus_engine.store.factory import OMNIBUS_ROOT, DATA_DIR, read_json_safe, write_json_atomic
 
 TIERS_DIR_ENV = "OMNIBUS_TIERS_DIR"
@@ -50,7 +57,7 @@ def _has_symlink_component(path: Path) -> bool:
     cur = Path(path)
     while True:
         try:
-            if cur.is_symlink():
+            if cur.is_symlink() or is_junction_path_compat(cur):
                 return True
         except OSError:
             return True
@@ -87,11 +94,15 @@ def assert_external_kg_write_target(
     allow_engine_repo_write: bool = False,
     engine_root: Path = OMNIBUS_ROOT,
 ) -> Path:
-    """Fail closed when a Knowledge Graph mutation targets a tool repository or symlink."""
+    """Fail closed when a Knowledge Graph mutation targets a tool repository, UNC/device path, or symlink/junction."""
     candidate = Path(target_path)
+    try:
+        reject_unc_or_device_path(candidate)
+    except ValueError as exc:
+        raise ToolRepoWriteBlockedError(f"TOOL_REPO_KG_WRITE_BLOCKED: {exc}") from exc
     if _has_symlink_component(candidate):
         raise ToolRepoWriteBlockedError(
-            f"TOOL_REPO_KG_WRITE_BLOCKED: Refusing symlink Knowledge Graph path '{candidate}'."
+            f"TOOL_REPO_KG_WRITE_BLOCKED: Refusing symlink or junction Knowledge Graph path '{candidate}'."
         )
     if not allow_engine_repo_write:
         repo = find_enclosing_tool_repo(candidate, engine_root=engine_root)
@@ -113,7 +124,7 @@ def _load_workstation_cfg(home: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def resolve_runtime_data_dir(explicit: Optional[Path] = None, home: Optional[Path] = None) -> Path:
-    """Resolve runtime Omnibus data dir (explicit -> explicit home -> OMNIBUS_STATE_ROOT -> OMNIBUS_DATA_DIR -> config -> OMNIBUS_HOME -> DATA_DIR)."""
+    """Resolve runtime Omnibus data dir (explicit -> explicit home -> OMNIBUS_STATE_ROOT -> OMNIBUS_DATA_DIR -> config -> OMNIBUS_HOME -> ~/.omnibus/data)."""
     if explicit is not None:
         return Path(explicit)
     if home is not None:
@@ -133,7 +144,11 @@ def resolve_runtime_data_dir(explicit: Optional[Path] = None, home: Optional[Pat
     env_home = os.environ.get("OMNIBUS_HOME", "").strip()
     if env_home:
         return Path(env_home) / "data"
-    return DATA_DIR
+    try:
+        # Default to user-scoped ~/.omnibus/data across all hosts/CLIs so runtime state stays outside code repos.
+        return _effective_omnibus_home(None) / "data"
+    except (OmnibusHomeSecurityError, OSError):
+        return DATA_DIR
 
 
 def resolve_tier_kg_file(tier: str, home: Optional[Path] = None) -> Path:

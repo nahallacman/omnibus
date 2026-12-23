@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omnibus-engine"
-version = "2.0.0"
+version = "2.2.0"
 description = "Omnibus — Governed multi-tier Knowledge Graph, hierarchical skill override plane, Bell-LaPadula MLS lattice, and local Obsidian vault harvester."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -34,7 +34,7 @@ classifiers = [
 ]
 dependencies = [
     "cryptography>=42",
-    "PyJWT[crypto]>=2.13.0,<3",
+    "PyJWT[crypto]>=2.14.0,<3",
     "pyyaml>=6.0",
 ]
 
@@ -45,19 +45,14 @@ Issues = "https://github.com/nahallacman/omnibus/issues"
 Changelog = "https://github.com/nahallacman/omnibus/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-meshworks = [
-    "meshworks>=2.0,<3.0",
-]
-recommended = [
-    "meshworks>=2.0,<3.0",
-]
+# NOTE: Optional companion `meshworks` is intentionally NOT declared as a PyPI extra
+# because it is distributed via tagged GitHub releases (not PyPI), preventing dependency confusion.
 server = [
     "fastapi>=0.115,<1",
     "uvicorn>=0.32,<1",
     "pydantic>=2.9,<3",
 ]
 full = [
-    "meshworks>=2.0,<3.0",
     "fastapi>=0.115,<1",
     "uvicorn>=0.32,<1",
     "pydantic>=2.9,<3",
@@ -81,3 +76,11 @@ include = ["omnibus_engine*"]
 
 [tool.setuptools.package-data]
 "omnibus_engine.mcp" = ["assets/*.html"]
+"omnibus_engine.plugin_bundle" = [
+    "*.json",
+    "*.md",
+    "assets/*",
+    "rules/*",
+    "agents/*",
+    "skills/*/*",
+]

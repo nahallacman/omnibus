@@ -1,0 +1,49 @@
+{
+  "omnibus-governance": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "omnibus-hook session-start --format antigravity",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "omnibus-hook pre-invocation --format antigravity",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "omnibus-hook pre-tool-use --format antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "omnibus_.*|invoke_subagent|run_workflow|ask_question|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "omnibus-hook post-tool-use --format antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "omnibus-hook stop --format antigravity",
+        "timeout": 5
+      }
+    ]
+  }
+}

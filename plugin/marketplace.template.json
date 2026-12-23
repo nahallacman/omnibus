@@ -1,0 +1,35 @@
+{
+  "name": "team-engineering-marketplace",
+  "owner": {
+    "name": "Platform Engineering",
+    "url": "https://<ORG_GIT_HOST>/platform-engineering"
+  },
+  "metadata": {
+    "description": "Team/organization Antigravity plugin catalog template registering Omnibus. Replace <ORG_GIT_HOST> with your internal Git host or point directly at the public GitHub repository.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "omnibus",
+      "displayName": "Omnibus",
+      "version": "2.2.0",
+      "description": "Governed multi-source Knowledge Graph, 4-layer Git & Obsidian harvesters, and hierarchical skill override plane. Unify company, group, personal, and project sources while slashing lookup tokens by >98%.",
+      "source": {
+        "type": "git",
+        "url": "https://<ORG_GIT_HOST>/platform-engineering/omnibus.git",
+        "ref": "v2.2.0",
+        "path": "plugin"
+      },
+      "homepage": "https://github.com/nahallacman/omnibus",
+      "repository": "https://github.com/nahallacman/omnibus.git",
+      "license": "Apache-2.0",
+      "tags": [
+        "knowledge-graph",
+        "mcp",
+        "obsidian",
+        "mls-security",
+        "governance"
+      ]
+    }
+  ]
+}

@@ -1,24 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
 # Omnibus — Reusable Pre-Commit Hooks
 ---
-- id: boundary-guard
-  name: Bell-LaPadula Boundary & Vault-Ref-Only Guard
+- id: public-hygiene-guard
+  name: Omnibus Public Clean-Room Hygiene & KG Boundary Guard
   description: >
-    Enforce Bell-LaPadula (No Write-Down) structural provenance boundaries,
-    Vault-ref-only graph gates, and RFC-3986 URL credential checks on staged files.
-  entry: python3 -m engine.cli boundary-lint --staged --target-scope company
+    Enforce public clean-room hygiene (OPSEC, authoring/review-model leak blocklist,
+    strict LF endings) alongside Bell-LaPadula KG boundary and Vault-ref-only checks
+    on staged files.
+  entry: python3 -m omnibus_engine.cli mls hygiene-lint --staged
   language: system
   pass_filenames: false
   always_run: true
   stages: [pre-commit]
 
+- id: public-commit-msg-guard
+  name: Omnibus Public Clean-Room Commit Message Guard
+  description: >
+    Enforce lowercase Conventional Commit subjects and block OPSEC, embedded URI
+    credentials, and internal authoring/review leaks in Git commit messages.
+  entry: python3 -m omnibus_engine.cli mls hygiene-lint --commit-msg
+  language: system
+  always_run: true
+  stages: [commit-msg]
+
 - id: git-remote-credential-guard
   name: RFC-3986 Git Remote Credential Guard
   description: >
-    Reject any http(s)://userinfo@host URL in .git/config or .gitmodules and
-    emit exact git remote set-url remediation.
-  entry: python3 -m engine.cli boundary-lint --git-remotes
+    Reject any embedded userinfo credentials in .git/config or .gitmodules and
+    emit git remote set-url remediation guidance.
+  entry: python3 -m omnibus_engine.cli mls hygiene-lint --git-remotes
   language: system
   pass_filenames: false
   always_run: true
   stages: [pre-commit, pre-push]
+
+- id: boundary-guard
+  name: Bell-LaPadula Boundary & Public Hygiene Guard (Legacy Alias)
+  description: >
+    Backward-compatible alias for public-hygiene-guard enforcing Bell-LaPadula
+    KG provenance boundaries, Vault-ref-only gates, and public clean-room hygiene
+    on staged files.
+  entry: python3 -m omnibus_engine.cli mls hygiene-lint --staged
+  language: system
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]

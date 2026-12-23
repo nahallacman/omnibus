@@ -1,8 +1,8 @@
 {
   "name": "omnibus",
   "displayName": "Omnibus",
-  "version": "2.0.0",
-  "description": "Governed multi-source Knowledge Graph, 4-layer Git & Obsidian harvesters, and hierarchical skill override plane. Unify company, group, personal, and project sources while slashing lookup tokens by >98%.",
+  "version": "2.2.0",
+  "description": "Local-first, clearance-enforced Knowledge Graph, Obsidian & Git harvesters, and hierarchical skill override plane. Unify company, team, personal, and project knowledge while slashing lookup tokens by up to 99.6% on measured corpus benchmarks.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "nahallacman",
@@ -14,8 +14,8 @@
     "url": "https://github.com/nahallacman/omnibus.git"
   },
   "suggestedPrompts": [
-    "Register and sync my 4-layer Git repos and Obsidian vault with omnibus_sources",
-    "Ask Omnibus in natural language via omnibus_ask (System-1 Decision Tree, 0 LLM tokens)",
-    "Open the Omnibus Inspector to inspect active sources, overrides, and tokens saved"
+    "Open the Omnibus Inspector to explore tiers, overrides, local vaults, and token savings",
+    "Run my Omnibus daily standup report with decision model savings and cost",
+    "Discover local Obsidian vaults or add a Markdown folder to my personal Knowledge Graph"
   ]
 }

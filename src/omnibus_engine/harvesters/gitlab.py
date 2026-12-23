@@ -16,6 +16,7 @@ from omnibus_engine.harvesters.registry import (
     build_harvester_ssl_context,
 )
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
+from omnibus_engine.security.path_and_dlp_guards import redact_sensitive_text, sanitize_untrusted_text
 
 
 class _BaseGitLabHarvester(HarvesterPlugin):
@@ -34,16 +35,40 @@ class _BaseGitLabHarvester(HarvesterPlugin):
         self._guard = GitAndEgressGuard()
 
     def _resolve_base_url(self, ctx: HarvestContext) -> str:
+        if ctx.egress_capability is not None:
+            ctx.egress_capability.assert_provider("gitlab")
+            return ctx.egress_capability.base_url
         return str(ctx.options.get("gitlab_url") or self.base_url).rstrip("/")
 
     def _resolve_token(self, ctx: HarvestContext) -> str:
+        if ctx.egress_capability is not None:
+            ctx.egress_capability.assert_provider("gitlab")
+            return ctx.egress_capability.token
         return str(ctx.delegated_tokens.get("gitlab") or ctx.options.get("gitlab_token") or "").strip()
 
+    def _effective_guard(self, ctx: HarvestContext) -> GitAndEgressGuard:
+        if ctx.egress_capability is not None:
+            ctx.egress_capability.assert_provider("gitlab")
+            return ctx.egress_capability.egress_guard()
+        approved = str(ctx.options.get("_approved_egress_host") or "").strip().lower().rstrip(".")
+        if approved:
+            return GitAndEgressGuard(allowed_egress_hosts=frozenset({approved}))
+        return self._guard
+
     def _get_json(self, ctx: HarvestContext, path: str) -> tuple[int, Any]:
-        base = self._resolve_base_url(ctx)
-        token = self._resolve_token(ctx)
-        url = f"{base}{path}"
-        self._guard.validate_outbound_url(url)
+        cap = ctx.egress_capability
+        if cap is not None:
+            cap.assert_provider("gitlab")
+            base = cap.base_url
+            token = cap.token
+            url = f"{base}{path}"
+            guard = cap.assert_url_allowed(url)
+        else:
+            base = self._resolve_base_url(ctx)
+            token = self._resolve_token(ctx)
+            url = f"{base}{path}"
+            guard = self._effective_guard(ctx)
+            guard.validate_outbound_url(url)
         headers = {"Accept": "application/json", "PRIVATE-TOKEN": token}
         if ctx.http_fetcher is not None:
             status, body = ctx.http_fetcher(url, headers)
@@ -52,7 +77,7 @@ class _BaseGitLabHarvester(HarvesterPlugin):
         try:
             status, body = guarded_urlopen(
                 req,
-                guard=self._guard,
+                guard=guard,
                 timeout=10.0,
                 ssl_context=build_harvester_ssl_context(),
             )
@@ -102,12 +127,16 @@ class GitLabDirectHarvester(_BaseGitLabHarvester):
             path_ns = str(proj.get("path_with_namespace") or proj.get("name") or "")
             if not path_ns:
                 continue
+            red_lbl, _ = redact_sensitive_text(str(proj.get("name") or path_ns))
+            clean_lbl = sanitize_untrusted_text(red_lbl, max_len=160) or path_ns
+            red_desc, _ = redact_sensitive_text(str(proj.get("description") or ""))
+            clean_desc = sanitize_untrusted_text(red_desc, max_len=240)
             nodes.append({
                 "id": f"gitlab:{path_ns}",
-                "label": str(proj.get("name") or path_ns),
+                "label": clean_lbl,
                 "kind": "repo",
                 "tier": "company",
-                "summary": str(proj.get("description") or ""),
+                "summary": clean_desc,
                 "metadata": {
                     "project_id": proj.get("id"),
                     "default_branch": proj.get("default_branch", "main"),
@@ -136,7 +165,7 @@ class BackstageGitLabHarvester(_BaseGitLabHarvester):
         nodes = [
             {
                 "id": f"component:{p.get('path_with_namespace', p.get('name', 'unknown'))}",
-                "label": str(p.get("name") or "component"),
+                "label": sanitize_untrusted_text(redact_sensitive_text(str(p.get("name") or "component"))[0], max_len=160) or "component",
                 "kind": "service",
                 "tier": "company",
                 "tags": ["backstage", "gitlab"],

@@ -212,6 +212,23 @@ class GitLabClient:
                 active.append(item)
         return active
 
+    def list_recent_pipelines(
+        self,
+        project_id: str,
+        ref: str | None = None,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """List recent CI pipelines for ``project_id``, optionally filtered by ``ref``."""
+        pid = self.project_id_from_path(str(project_id).strip())
+        per_page = max(1, min(50, int(limit)))
+        query = f"per_page={per_page}"
+        if ref is not None and str(ref).strip():
+            query = f"{query}&ref={quote(str(ref).strip(), safe='')}"
+        items = self.get(f"api/v4/projects/{pid}/pipelines?{query}") or []
+        if not isinstance(items, list):
+            return []
+        return [item for item in items if isinstance(item, dict)][:per_page]
+
     def create_merge_request(
         self,
         full_path: str,

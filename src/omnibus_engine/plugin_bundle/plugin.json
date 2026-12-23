@@ -1,0 +1,21 @@
+{
+  "name": "omnibus",
+  "displayName": "Omnibus",
+  "version": "2.2.0",
+  "description": "Local-first, clearance-enforced Knowledge Graph, Obsidian & Git harvesters, and hierarchical skill override plane. Unify company, team, personal, and project knowledge while slashing lookup tokens by up to 99.6% on measured corpus benchmarks.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "nahallacman",
+    "url": "https://github.com/nahallacman"
+  },
+  "homepage": "https://github.com/nahallacman/omnibus",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nahallacman/omnibus.git"
+  },
+  "suggestedPrompts": [
+    "Open the Omnibus Inspector to explore tiers, overrides, local vaults, and token savings",
+    "Run my Omnibus daily standup report with decision model savings and cost",
+    "Discover local Obsidian vaults or add a Markdown folder to my personal Knowledge Graph"
+  ]
+}

@@ -17,7 +17,19 @@ _METRICS_FILENAME = "omnibus_metrics.jsonl"
 _RAW_KG_FILES = frozenset({"knowledge-graph.json", "curated-graph.json"})
 _GRAPHIFY_SEGMENTS = ("/.ai/graphify/", "\\.ai\\graphify\\")
 _EXEMPT_FIXTURE_SEGMENTS = ("/tests/", "/example-repos/", "/containers/fixtures/", "/scratch/")
+_OMNIBUS_KG_HEAD_RE = re.compile(rb'^\s*\{.{0,2000}"nodes"\s*:\s*\[', re.DOTALL)
+_SCOPE_ENV_KEYS = (
+    "OMNIBUS_COMPANY_KG_FILE",
+    "OMNIBUS_GROUP_KG_FILE",
+    "OMNIBUS_PERSONAL_KG_FILE",
+    "OMNIBUS_COMPANY_SKILLS_DIR",
+    "OMNIBUS_GROUP_SKILLS_DIR",
+    "OMNIBUS_PERSONAL_SKILLS_DIR",
+)
+_SOURCE_PATH_KEYS = ("path", "repo_path", "vault", "vault_path", "root", "dir", "directory", "output_path", "local_path")
 _AUTO_MERGE_RE = re.compile(r"(?i)(?:merge_when_pipeline_succeeds|--auto-merge\b|auto_merge\s*[:=]\s*true)")
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV = frozenset({"0", "false", "no", "off"})
 _FM_ID_RE = re.compile(r"(?m)^(?:id|name)\s*:\s*['\"]?([^'\"\n#]+)['\"]?")
 _FM_LOCK_RE = re.compile(r"(?im)^non_overridable\s*:\s*true\b")
 _TIERS = ("company", "group", "personal", "project", "project_local")
@@ -53,6 +65,7 @@ if __package__:
         evaluate_pre_invocation,
         evaluate_stop,
     )
+    from .fast_path_hints import evaluate_fast_path_pre_invocation
 else:
     # Direct `python -S .../mcp/hooks.py` execution skips site-packages and omnibus_engine.__init__.
     _mcp_dir = str(Path(__file__).resolve().parent)
@@ -64,6 +77,7 @@ else:
         evaluate_pre_invocation,
         evaluate_stop,
     )
+    from fast_path_hints import evaluate_fast_path_pre_invocation  # type: ignore[import-not-found,no-redef]
 
 
 def _safe_path(raw: Any) -> Path | None:
@@ -111,7 +125,9 @@ def _norm_posix(path_str: str) -> str:
 
 def _is_fixture_path(norm_path: str) -> bool:
     low = norm_path.lower()
-    return any(seg in low for seg in _EXEMPT_FIXTURE_SEGMENTS)
+    # Prefix with '/' so relative fixture paths like 'tests/...' match '/tests/' cleanly.
+    prefixed = f"/{low.lstrip('/')}"
+    return any(seg in prefixed for seg in _EXEMPT_FIXTURE_SEGMENTS)
 
 
 def _is_raw_kg_path(path_str: str) -> bool:
@@ -244,16 +260,178 @@ def _fast_scan_skill_tiers(workspace: Path | None) -> dict[str, Any]:
     }
 
 
-def evaluate_policy_decision(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-    """Vendor-neutral PreToolUse policy evaluation (context hygiene, repo boundary, auto-merge)."""
+def _resolve_payload_workspace(payload: dict[str, Any]) -> Path | None:
+    """Resolve workspace root from payload cwd or first valid workspacePaths entry."""
+    workspace = _safe_path(payload.get("cwd"))
+    if workspace is None and isinstance(payload.get("workspacePaths"), list):
+        for item in payload["workspacePaths"]:
+            cand = _safe_path(item)
+            if cand is not None:
+                return cand
+    return workspace
+
+
+def _resolve_target_path(target: str, workspace: Path | str | None) -> str:
+    """Resolve a relative tool target path against workspace when provided."""
+    if not target:
+        return ""
+    ws = _safe_path(workspace)
+    if ws is None:
+        return target
+    try:
+        tpath = Path(target)
+        if not tpath.is_absolute():
+            return str((ws / tpath).resolve())
+    except (OSError, ValueError):
+        return target
+    return target
+
+
+def _raw_kg_guard_mode() -> str:
+    """Resolve raw-KG read guard mode: off, strict (global filename), scoped (Omnibus dirs only), or default."""
+    flag = os.environ.get("OMNIBUS_RAW_KG_GUARD", "").strip().lower()
+    if flag in _FALSY_ENV:
+        return "off"
+    if flag == "strict":
+        return "strict"
+    scoped_env = os.environ.get("OMNIBUS_RAW_KG_GUARD_SCOPED", "").strip().lower()
+    if flag == "scoped" or scoped_env in _TRUTHY_ENV:
+        return "scoped"
+    return "default"
+
+
+def _is_raw_kg_guard_enabled() -> bool:
+    """Return True by default unless OMNIBUS_RAW_KG_GUARD explicitly opts out (0/false/no/off)."""
+    return _raw_kg_guard_mode() != "off"
+
+
+def _add_scope_candidate(paths: list[Path], raw: Any) -> None:
+    cand = _safe_path(raw)
+    if cand is not None:
+        paths.append(cand)
+
+
+def _collect_omnibus_scope_paths() -> list[Path]:
+    """Collect Omnibus home, tiers, and registered source/config directories using pure stdlib."""
+    home_dir = _safe_path(os.environ.get("OMNIBUS_HOME", "")) or (Path.home() / ".omnibus")
+    tiers_dir = _safe_path(os.environ.get("OMNIBUS_TIERS_DIR", "")) or (home_dir / "tiers")
+    roots: list[Path] = [home_dir, tiers_dir]
+    for env_key in _SCOPE_ENV_KEYS:
+        _add_scope_candidate(roots, os.environ.get(env_key, ""))
+
+    sources_file = _safe_path(os.environ.get("OMNIBUS_SOURCES_FILE", "")) or (home_dir / "sources.json")
+    try:
+        if sources_file.is_file() and sources_file.stat().st_size <= 512 * 1024:
+            doc = json.loads(sources_file.read_text(encoding="utf-8", errors="replace"))
+            sources = doc.get("sources") if isinstance(doc, dict) else None
+            if isinstance(sources, list):
+                for item in sources:
+                    if not isinstance(item, dict) or item.get("enabled") is False:
+                        continue
+                    cfg = item.get("config")
+                    if not isinstance(cfg, dict):
+                        continue
+                    for key in _SOURCE_PATH_KEYS:
+                        _add_scope_candidate(roots, cfg.get(key))
+                    for container_key in ("paths", "repos", "tier_repos"):
+                        container = cfg.get(container_key)
+                        if isinstance(container, list):
+                            for entry in container:
+                                _add_scope_candidate(roots, entry)
+                        elif isinstance(container, dict):
+                            for entry in container.values():
+                                _add_scope_candidate(roots, entry)
+    except (OSError, ValueError, TypeError):
+        pass
+
+    cfg_file = home_dir / "config.json"
+    try:
+        if cfg_file.is_file() and cfg_file.stat().st_size <= 128 * 1024:
+            cfg_doc = json.loads(cfg_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(cfg_doc, dict):
+                for key in ("tiers_dir", "data_dir"):
+                    _add_scope_candidate(roots, cfg_doc.get(key))
+                for section in ("tiers", "tier_dirs", "kg_files", "repos"):
+                    sec_val = cfg_doc.get(section)
+                    if isinstance(sec_val, dict):
+                        for entry in sec_val.values():
+                            _add_scope_candidate(roots, entry)
+    except (OSError, ValueError, TypeError):
+        pass
+    return roots
+
+
+def _is_in_omnibus_scope(path_str: str) -> bool:
+    """Return True when target resides under .ai/graphify/, OMNIBUS_HOME, tiers, or a registered source dir."""
+    norm = _norm_posix(path_str).lower()
+    prefixed = f"/{norm.lstrip('/')}"
+    if "/.ai/graphify/" in prefixed:
+        return True
+    try:
+        target_norm = Path(os.path.normcase(str(Path(path_str).resolve())))
+    except (OSError, ValueError):
+        return False
+    for scope_root in _collect_omnibus_scope_paths():
+        try:
+            root_norm = Path(os.path.normcase(str(scope_root.resolve())))
+            if target_norm == root_norm or target_norm.is_relative_to(root_norm):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _looks_like_omnibus_kg_file(path_str: str) -> bool:
+    """Inspect file prefix to confirm an on-disk Omnibus KG schema (JSON object containing a 'nodes' list)."""
+    try:
+        candidate = Path(path_str)
+        if not candidate.is_file():
+            return False
+        with open(candidate, "rb") as fh:
+            head = fh.read(2048)
+    except (OSError, ValueError):
+        return False
+    return bool(_OMNIBUS_KG_HEAD_RE.search(head))
+
+
+def _should_block_raw_kg_read(target: str) -> bool:
+    """Scope raw-KG read blocking to Omnibus-owned paths (or Omnibus JSON graphs) unless strict/off."""
+    if not _is_raw_kg_path(target):
+        return False
+    mode = _raw_kg_guard_mode()
+    if mode == "off":
+        return False
+    if mode == "strict":
+        return True
+    if _is_in_omnibus_scope(target):
+        return True
+    if mode == "scoped":
+        return False
+    return _looks_like_omnibus_kg_file(target)
+
+
+def _is_auto_merge_guard_enabled() -> bool:
+    """Return True only when strict governance or explicit auto-merge guard opt-in is active."""
+    flag = os.environ.get("OMNIBUS_BLOCK_AUTO_MERGE", "").strip().lower()
+    mode = os.environ.get("OMNIBUS_GOVERNANCE_MODE", "").strip().lower()
+    return flag in _TRUTHY_ENV or mode == "strict"
+
+
+def evaluate_policy_decision(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    workspace: Path | str | None = None,
+) -> dict[str, Any]:
+    """Vendor-neutral PreToolUse policy evaluation (context hygiene, repo boundary, opt-in auto-merge)."""
     decision = "allow"
     reason = ""
     rule = ""
     bytes_avoided = 0
 
     if tool_name in _READ_TOOLS:
-        target = _extract_target_path(args)
-        if _is_raw_kg_path(target):
+        target = _resolve_target_path(_extract_target_path(args), workspace)
+        if _should_block_raw_kg_read(target):
             decision = "deny"
             rule = "RAW_KG_CONTEXT_BLOAT_GUARD"
             reason = (
@@ -266,7 +444,7 @@ def evaluate_policy_decision(tool_name: str, args: dict[str, Any]) -> dict[str, 
             except (OSError, ValueError):
                 bytes_avoided = 0
     elif tool_name in _WRITE_TOOLS:
-        target = _extract_target_path(args)
+        target = _resolve_target_path(_extract_target_path(args), workspace)
         if _is_raw_kg_path(target) and _is_inside_code_repo(target):
             decision = "deny"
             rule = "TOOL_REPO_KG_WRITE_BLOCKED"
@@ -275,11 +453,13 @@ def evaluate_policy_decision(tool_name: str, args: dict[str, Any]) -> dict[str, 
                 "Use omnibus_add_node / omnibus_add_edge MCP tools instead."
             )
     elif tool_name in _EXEC_TOOLS:
-        cmd = str(args.get("CommandLine") or args.get("command") or "")
-        if _AUTO_MERGE_RE.search(cmd):
-            decision = "deny"
-            rule = "AUTO_MERGE_BLOCKED"
-            reason = "Omnibus governance guard: AI agents must never enable auto-merge on pull/merge requests."
+        # Enforce auto-merge guard only when explicitly opted in so general users' shell commands are undisturbed.
+        if _is_auto_merge_guard_enabled():
+            cmd = str(args.get("CommandLine") or args.get("command") or "")
+            if _AUTO_MERGE_RE.search(cmd):
+                decision = "deny"
+                rule = "AUTO_MERGE_BLOCKED"
+                reason = "Omnibus governance guard: AI agents must never enable auto-merge on pull/merge requests."
 
     return {
         "decision": decision,
@@ -299,7 +479,8 @@ def evaluate_pre_tool_use(
     started = time.perf_counter()
     fmt = detect_host_format(payload, host_format)
     tool_name, args = _extract_tool_and_args(payload)
-    verdict = evaluate_policy_decision(tool_name, args)
+    workspace = _resolve_payload_workspace(payload)
+    verdict = evaluate_policy_decision(tool_name, args, workspace=workspace)
     if verdict["decision"] == "allow":
         del_verdict = evaluate_delegation_pre_tool_use(payload, tool_name, args, data_dir=data_dir)
         if del_verdict.get("decision") == "deny":
@@ -361,13 +542,7 @@ def evaluate_session_start(
     """Evaluate a SessionStart event and emit host-appropriate active override context."""
     started = time.perf_counter()
     fmt = detect_host_format(payload, host_format)
-    workspace = _safe_path(payload.get("cwd"))
-    if workspace is None and isinstance(payload.get("workspacePaths"), list):
-        for item in payload["workspacePaths"]:
-            cand = _safe_path(item)
-            if cand is not None:
-                workspace = cand
-                break
+    workspace = _resolve_payload_workspace(payload)
 
     scan = _fast_scan_skill_tiers(workspace)
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -396,7 +571,11 @@ def evaluate_session_start(
         parts.append("Winning overrides: " + "; ".join(scan["overrides"][:6]))
     if scan["locks"]:
         parts.append("Pinned locks: " + "; ".join(scan["locks"][:6]))
-    parts.append("Use native omnibus_* MCP tools (omnibus_query, omnibus_resolve_overrides, omnibus_harvest_obsidian, omnibus_metrics).")
+    parts.append(
+        "Workflow: query omnibus_ask/omnibus_query before broad file reads; route routine git/CI ops "
+        "via omnibus_decide/omnibus_route_local; persist knowledge directly via omnibus_ingest "
+        "(inspect via omnibus_metrics)."
+    )
     message = " | ".join(parts)
 
     if fmt == "claude-code":
@@ -445,43 +624,62 @@ def evaluate_post_tool_use(
     return {}
 
 
+def evaluate_pre_invocation_hook(
+    payload: dict[str, Any],
+    *,
+    data_dir: Path | str | None = None,
+    host_format: str = "auto",
+) -> dict[str, Any]:
+    """Run delegation-guard PreInvocation first; fall through to advisory fast-path hints."""
+    delegation_out = evaluate_pre_invocation(payload, data_dir=data_dir, host_format=host_format)
+    if delegation_out:
+        return delegation_out
+    return evaluate_fast_path_pre_invocation(payload, data_dir=data_dir, host_format=host_format)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="omnibus-hook", description="Omnibus multi-host lifecycle hook runner.")
-    parser.add_argument(
-        "event",
-        choices=("session-start", "pre-invocation", "pre-tool-use", "post-tool-use", "stop"),
-    )
-    parser.add_argument("--data-dir", default=None, help="Persistent metrics directory.")
-    parser.add_argument(
-        "--format",
-        choices=("auto", "generic", "claude-code", "cursor", "antigravity"),
-        default="auto",
-        help="Host hook wire format (defaults to auto-detect from stdin JSON).",
-    )
-    args = parser.parse_args(argv)
-
-    raw_stdin = sys.stdin.read().strip()
     try:
-        payload = json.loads(raw_stdin) if raw_stdin else {}
-    except ValueError:
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = {}
+        parser = argparse.ArgumentParser(prog="omnibus-hook", description="Omnibus multi-host lifecycle hook runner.")
+        parser.add_argument(
+            "event",
+            choices=("session-start", "pre-invocation", "pre-tool-use", "post-tool-use", "stop"),
+        )
+        parser.add_argument("--data-dir", default=None, help="Persistent metrics directory.")
+        parser.add_argument(
+            "--format",
+            choices=("auto", "generic", "claude-code", "cursor", "antigravity"),
+            default="auto",
+            help="Host hook wire format (defaults to auto-detect from stdin JSON).",
+        )
+        args = parser.parse_args(argv)
 
-    if args.event == "session-start":
-        out = evaluate_session_start(payload, data_dir=args.data_dir, host_format=args.format)
-    elif args.event == "pre-invocation":
-        out = evaluate_pre_invocation(payload, data_dir=args.data_dir, host_format=args.format)
-    elif args.event == "pre-tool-use":
-        out = evaluate_pre_tool_use(payload, data_dir=args.data_dir, host_format=args.format)
-    elif args.event == "stop":
-        out = evaluate_stop(payload, data_dir=args.data_dir, host_format=args.format)
-    else:
-        out = evaluate_post_tool_use(payload, data_dir=args.data_dir, host_format=args.format)
+        raw_stdin = sys.stdin.read().strip()
+        try:
+            payload = json.loads(raw_stdin) if raw_stdin else {}
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
 
-    sys.stdout.write(json.dumps(out, separators=(",", ":"), ensure_ascii=False) + "\n")
-    sys.stdout.flush()
-    return 0
+        if args.event == "session-start":
+            out = evaluate_session_start(payload, data_dir=args.data_dir, host_format=args.format)
+        elif args.event == "pre-invocation":
+            out = evaluate_pre_invocation_hook(payload, data_dir=args.data_dir, host_format=args.format)
+        elif args.event == "pre-tool-use":
+            out = evaluate_pre_tool_use(payload, data_dir=args.data_dir, host_format=args.format)
+        elif args.event == "stop":
+            out = evaluate_stop(payload, data_dir=args.data_dir, host_format=args.format)
+        else:
+            out = evaluate_post_tool_use(payload, data_dir=args.data_dir, host_format=args.format)
+
+        sys.stdout.write(json.dumps(out, separators=(",", ":"), ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        return 0
+    except Exception:
+        # Fail open on unexpected runtime exceptions so IDE hook lifecycles never break.
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+        return 0
 
 
 if __name__ == "__main__":

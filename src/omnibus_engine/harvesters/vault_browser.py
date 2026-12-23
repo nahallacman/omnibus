@@ -17,13 +17,14 @@ from omnibus_engine.harvesters.obsidian import (
     _redact_secrets,
     _slugify,
     _slugify_rel,
-    is_junction_path,
     is_reserved_device_name,
     normalize_dir_name,
     read_safe_markdown_text,
 )
 from omnibus_engine.kg.opscryer_view import build_opscryer_deep_link
 from omnibus_engine.platform.keystore import omnibus_home
+from omnibus_engine.security.mls_lattice import SecurityLabel
+from omnibus_engine.security.path_and_dlp_guards import is_junction_path_compat, reject_unc_or_device_path
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 
 _MAX_COUNT_SCAN = 500
@@ -49,7 +50,7 @@ def _assert_no_symlink_below_root(raw_target: Path, matched_root: Path) -> None:
             break
         seen.add(key)
         try:
-            if cur.is_symlink() or is_junction_path(cur):
+            if cur.is_symlink() or is_junction_path_compat(cur):
                 raise PermissionError(f"Refused symlink or junction path component: '{cur.name}'.")
         except OSError as exc:
             raise PermissionError(f"Refused inaccessible path component: '{cur.name}'.") from exc
@@ -88,8 +89,8 @@ def _count_markdown_capped(root: Path, cap: int = _MAX_COUNT_SCAN, *, max_depth:
         except OSError:
             continue
         for entry in entries:
-            # Skip symlinks, OS directory junctions, and Windows reserved device names.
-            if entry.is_symlink() or is_junction_path(entry) or is_reserved_device_name(entry.name):
+            # Skip symlinks, OS directory junctions, and Windows reserved device names without following them.
+            if entry.is_symlink() or is_junction_path_compat(entry) or is_reserved_device_name(entry.name):
                 continue
             try:
                 resolved = entry.resolve(strict=True)
@@ -116,7 +117,14 @@ def _count_markdown_capped(root: Path, cap: int = _MAX_COUNT_SCAN, *, max_depth:
 
 def remember_obsidian_vault(vault_path: Path | str, *, home: Path | None = None) -> list[str]:
     """Persist a harvested vault path into ~/.omnibus/config.json so UI pickers open it automatically."""
-    resolved = str(Path(vault_path).resolve())
+    reject_unc_or_device_path(vault_path)
+    raw_vp = Path(vault_path)
+    if raw_vp.is_symlink() or is_junction_path_compat(raw_vp):
+        raise PermissionError("Refused symlink or junction Obsidian vault path.")
+    resolved_path = raw_vp.resolve(strict=True)
+    if not resolved_path.is_dir() or resolved_path == resolved_path.parent:
+        raise ValueError(f"Refused non-directory or filesystem root vault path: {resolved_path}")
+    resolved = str(resolved_path)
     eff_home = Path(home) if home is not None else omnibus_home()
     cfg_path = eff_home / "config.json"
     cfg = read_json_safe(cfg_path, {})
@@ -144,10 +152,15 @@ def discover_obsidian_vaults(
     found: dict[str, dict[str, Any]] = {}
 
     def _register(raw_path: str | Path, source: str) -> None:
-        if "\x00" in str(raw_path):
-            return
         try:
-            resolved = Path(raw_path).resolve(strict=True)
+            reject_unc_or_device_path(raw_path)
+        except ValueError:
+            return
+        raw_p = Path(raw_path)
+        try:
+            if raw_p.is_symlink() or is_junction_path_compat(raw_p):
+                return
+            resolved = raw_p.resolve(strict=True)
         except OSError:
             return
         # Refuse non-directories and filesystem roots (e.g. '/' or 'C:\\') from becoming allowed browse roots.
@@ -173,7 +186,8 @@ def discover_obsidian_vaults(
                 _register(str(vp), "omnibus_config")
 
     for reg_file in _candidate_obsidian_registry_files(u_home):
-        if not reg_file.is_file() or reg_file.is_symlink():
+        # Skip symlinks and junctions before checking file existence or reading registry JSON.
+        if reg_file.is_symlink() or is_junction_path_compat(reg_file) or not reg_file.is_file():
             continue
         try:
             if reg_file.stat().st_size > _MAX_REGISTRY_BYTES:
@@ -189,13 +203,17 @@ def discover_obsidian_vaults(
 
     for base_name in ("Documents", "Obsidian", "Vaults", "Notes"):
         base_dir = u_home / base_name
-        if not base_dir.is_dir():
+        # Skip symlinks and NTFS directory junctions BEFORE calling is_dir() so discovery never follows them.
+        if base_dir.is_symlink() or is_junction_path_compat(base_dir) or not base_dir.is_dir():
             continue
         if (base_dir / ".obsidian").is_dir():
             _register(base_dir, "detected")
         try:
             for child in sorted(base_dir.iterdir(), key=lambda p: p.name.lower()):
-                if child.is_dir() and not child.is_symlink() and (child / ".obsidian").is_dir():
+                # Check symlink and NTFS junction status BEFORE calling is_dir() so junctions are never followed.
+                if child.is_symlink() or is_junction_path_compat(child):
+                    continue
+                if child.is_dir() and (child / ".obsidian").is_dir():
                     _register(child, "detected")
         except OSError:
             continue
@@ -239,6 +257,10 @@ def browse_vault_directory(
         raw_str = str(path).strip()
         if "\x00" in raw_str:
             raise ValueError("Browse path cannot contain NUL bytes.")
+        try:
+            reject_unc_or_device_path(raw_str)
+        except ValueError as exc:
+            raise PermissionError(str(exc)) from exc
         target = Path(raw_str)
     elif vaults:
         target = Path(vaults[0]["path"])
@@ -249,10 +271,14 @@ def browse_vault_directory(
 
     if is_reserved_device_name(target.name):
         raise PermissionError(f"Refused reserved device path: '{target.name}'.")
+    if target.is_symlink() or is_junction_path_compat(target):
+        raise PermissionError(f"Refused symlink or junction browse path: '{target.name}'.")
     resolved, matched_root = _resolve_within_allowed_roots(target, roots)
     _assert_no_symlink_below_root(target, matched_root)
     if not resolved.is_dir():
         raise NotADirectoryError(f"Not a directory: {resolved}")
+    if resolved == resolved.parent:
+        raise PermissionError("Browse blocked: filesystem root cannot be browsed.")
     rel_parts = resolved.relative_to(matched_root).parts
     if _is_excluded_rel_parts(rel_parts):
         raise PermissionError("Browse blocked: directory resides inside an excluded or hidden folder.")
@@ -260,8 +286,8 @@ def browse_vault_directory(
     dirs: list[dict[str, Any]] = []
     md_files: list[dict[str, Any]] = []
     for entry in sorted(resolved.iterdir(), key=lambda p: p.name.lower()):
-        # Skip symlinks, OS directory junctions, and Windows reserved device names.
-        if entry.is_symlink() or is_junction_path(entry) or is_reserved_device_name(entry.name):
+        # Skip symlinks, OS directory junctions, and Windows reserved device names without following them.
+        if entry.is_symlink() or is_junction_path_compat(entry) or is_reserved_device_name(entry.name):
             continue
         try:
             entry_resolved = entry.resolve(strict=True)
@@ -355,8 +381,8 @@ def _resolve_vault_wikilinks(
             continue
         subdirs: list[Path] = []
         for entry in entries:
-            # Skip symlinks, OS directory junctions, and Windows reserved device names.
-            if entry.is_symlink() or is_junction_path(entry) or is_reserved_device_name(entry.name):
+            # Skip symlinks, OS directory junctions, and Windows reserved device names without following them.
+            if entry.is_symlink() or is_junction_path_compat(entry) or is_reserved_device_name(entry.name):
                 continue
             try:
                 resolved_entry = entry.resolve(strict=True)
@@ -415,18 +441,23 @@ def preview_vault_markdown(
     home: Path | None = None,
     user_home: Path | None = None,
     max_note_bytes: int = MAX_OBSIDIAN_NOTE_BYTES,
+    clearance: SecurityLabel | None = None,
 ) -> dict[str, Any]:
     """Return a secret-redacted preview and metadata for one Markdown note inside an allowed root."""
     raw_file_str = str(file_path)
     if "\x00" in raw_file_str:
         raise ValueError("Preview path cannot contain NUL bytes.")
+    try:
+        reject_unc_or_device_path(raw_file_str)
+    except ValueError as exc:
+        raise PermissionError(str(exc)) from exc
     u_home = (Path(user_home) if user_home is not None else Path.home()).resolve()
     roots = _allowed_roots(home=home, user_home=u_home)
     raw_target = Path(raw_file_str)
     if is_reserved_device_name(raw_target.name):
         raise PermissionError(f"Refused reserved device Markdown preview: '{raw_target.name}'.")
-    if raw_target.is_symlink() or is_junction_path(raw_target):
-        raise PermissionError("Refused symlink Markdown preview.")
+    if raw_target.is_symlink() or is_junction_path_compat(raw_target):
+        raise PermissionError("Refused symlink or junction Markdown preview.")
     resolved, matched_root = _resolve_within_allowed_roots(raw_target, roots)
     _assert_no_symlink_below_root(raw_target, matched_root)
     if not resolved.is_file() or resolved.suffix.lower() != ".md":
@@ -442,11 +473,15 @@ def preview_vault_markdown(
         raw_vr = str(vault_root).strip()
         if "\x00" in raw_vr:
             raise ValueError("vault_root cannot contain NUL bytes.")
+        try:
+            reject_unc_or_device_path(raw_vr)
+        except ValueError as exc:
+            raise PermissionError(str(exc)) from exc
         vr_path = Path(raw_vr)
-        if not vr_path.is_symlink() and not is_junction_path(vr_path):
+        if not vr_path.is_symlink() and not is_junction_path_compat(vr_path):
             cand = vr_path.resolve(strict=True)
-            # Ensure explicit vault_root is a dir inside the permitted root and encloses the note.
-            if cand.is_dir() and cand.is_relative_to(matched_root) and resolved.is_relative_to(cand):
+            # Ensure explicit vault_root is a non-root dir inside the permitted root and encloses the note.
+            if cand.is_dir() and cand != cand.parent and cand.is_relative_to(matched_root) and resolved.is_relative_to(cand):
                 eff_vault = cand
     if eff_vault is None:
         for v in discover_obsidian_vaults(home=home, user_home=u_home):
@@ -467,6 +502,13 @@ def preview_vault_markdown(
     rel_posix = (resolved.relative_to(eff_vault) if eff_vault else rel_from_root).as_posix()
     raw_text = read_safe_markdown_text(resolved, max_bytes=max_note_bytes).replace("\r\n", "\n")
     parsed = _parse_markdown_note(resolved, rel_posix, text=raw_text)
+    if clearance is not None:
+        note_label = SecurityLabel.from_dict(parsed.get("security_label"))
+        if not clearance.dominates(note_label):
+            raise PermissionError(
+                f"MLS_CLEARANCE_DENIED: Note '{rel_posix}' requires clearance {note_label.to_dict()}, "
+                f"exceeding session ceiling {clearance.to_dict()}."
+            )
     resolved_wikilinks = _resolve_vault_wikilinks(eff_vault, rel_posix, parsed["wikilinks"])
     excerpt = _redact_secrets(raw_text)[:_MAX_PREVIEW_CHARS]
 

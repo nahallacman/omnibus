@@ -19,17 +19,21 @@ from omnibus_engine.harvesters.registry import HarvestContext, HarvesterPlugin, 
 from omnibus_engine.kg.graph import SPATIAL_DOMAINS, compute_graph_revision
 from omnibus_engine.security.boundary_linter import sanitize_git_url, scrub_graph_credentials
 from omnibus_engine.security.mls_lattice import SecurityLabel
+from omnibus_engine.security.path_and_dlp_guards import (
+    UNSAFE_URL_CHARS_RE,
+    exceeds_yaml_nesting_depth,
+    is_junction_path_compat,
+    is_reserved_device_name,
+    redact_sensitive_text,
+    reject_unc_or_device_path,
+    sanitize_untrusted_text,
+)
 
 DEFAULT_OBSIDIAN_EXCLUDE_DIRS: frozenset[str] = frozenset({".obsidian", ".trash", ".git", "Private", "private", "node_modules"})
 MAX_OBSIDIAN_NOTE_BYTES = 2 * 1024 * 1024
 MAX_FRONTMATTER_BYTES = 64 * 1024
 MAX_VAULT_DEPTH = 32
 MAX_VAULT_FILES = 10_000
-_WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset({
-    "CON", "PRN", "AUX", "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-})
 _URI_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.\-]*:", re.IGNORECASE)
 _WIN_DRIVE_RE = re.compile(r"^[a-z]:", re.IGNORECASE)
 _VALID_DOMAINS: frozenset[str] = frozenset(SPATIAL_DOMAINS)
@@ -42,16 +46,6 @@ _INLINE_TAG_RE = re.compile(r"(?:^|(?<=[\s(\[,]))#([A-Za-z_][A-Za-z0-9_/\-]{0,63
 _WIKILINK_RE = re.compile(r"\[\[([^\[\]\n]+)\]\]")
 _MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\n]+)\)")
 _H1_HEADING_RE = re.compile(r"(?m)^#[ \t]+(.+?)[ \t]*#*[ \t]*$")
-_URI_CRED_RE = re.compile(r"([a-z][a-z0-9+.\-]*://)[^/\s:@]+:[^/\s@]+@", re.IGNORECASE)
-_SECRET_REDACTORS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?", re.DOTALL), "[REDACTED_PRIVATE_KEY]"),
-    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{8,}\b"), "[REDACTED_TOKEN]"),
-    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,})\b"), "[REDACTED_TOKEN]"),
-    (re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{12,}\b"), "[REDACTED_KEY]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
-    (re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"), "[REDACTED_TOKEN]"),
-    (re.compile(r"(?i)(?:authorization\s*:\s*)?bearer\s+[A-Za-z0-9._\-+/=]{12,}"), "Bearer [REDACTED]"),
-)
 _EXTERNAL_SCHEMES = ("http://", "https://", "mailto:", "obsidian:", "javascript:", "data:", "tel:")
 
 
@@ -64,10 +58,8 @@ def _slugify_rel(rel_posix: str) -> str:
 
 
 def _redact_secrets(text: str) -> str:
-    """Scrub embedded credentials, bearer tokens, API keys, and PEM blocks from text."""
-    cleaned = _URI_CRED_RE.sub(r"\1", str(scrub_graph_credentials(text or "")))
-    for pattern, replacement in _SECRET_REDACTORS:
-        cleaned = pattern.sub(replacement, cleaned)
+    """Scrub embedded credentials, bearer tokens, API keys, JWTs, and PEM blocks from text."""
+    cleaned, _ = redact_sensitive_text(str(scrub_graph_credentials(text or "")))
     return cleaned
 
 
@@ -101,30 +93,14 @@ def normalize_dir_name(name: str) -> str:
     return unicodedata.normalize("NFC", str(name or "")).strip().strip("/\\").casefold()
 
 
-def is_reserved_device_name(name: str) -> bool:
-    """Return True if ``name`` matches a Windows reserved device name (e.g. CON, NUL, AUX, COM1)."""
-    base = str(name or "").strip()
-    if not base:
-        return False
-    stem = base.split(".", 1)[0].rstrip(" .").upper()
-    return stem in _WINDOWS_RESERVED_DEVICE_NAMES
-
-
 def is_junction_path(path: Path) -> bool:
-    """Return True if ``path`` is an OS directory junction (without OS branching)."""
-    fn = getattr(path, "is_junction", None)
-    if not callable(fn):
-        return False
-    try:
-        return bool(fn())
-    except OSError:
-        return True
+    """Return True if ``path`` is an OS directory junction (Python 3.11+ safe without OS branching)."""
+    return is_junction_path_compat(path)
 
 
 def read_safe_markdown_text(note_file: Path, *, max_bytes: int = MAX_OBSIDIAN_NOTE_BYTES) -> str:
     """Read a regular UTF-8 Markdown file with strict size, symlink, device-name, and binary guards."""
-    if "\x00" in str(note_file) or is_reserved_device_name(note_file.name):
-        raise ValueError(f"Refused unsafe or reserved device filename: {note_file.name}")
+    reject_unc_or_device_path(note_file)
     st = os.lstat(note_file)
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Refused non-regular Markdown path: {note_file.name}")
@@ -176,9 +152,11 @@ def _split_frontmatter(text: str) -> tuple[dict[str, Any], str, str | None]:
     fm_raw = "\n".join(lines[1:end_idx])
     if len(fm_raw.encode("utf-8")) > MAX_FRONTMATTER_BYTES:
         return {}, body, f"Ignored oversized YAML frontmatter (>{MAX_FRONTMATTER_BYTES} bytes)."
+    if exceeds_yaml_nesting_depth(fm_raw, max_depth=32):
+        return {}, body, "Ignored deeply nested YAML frontmatter (>32 levels)."
     try:
         loaded = yaml.load(fm_raw, Loader=_NoAliasSafeLoader)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, RecursionError) as exc:
         return {}, body, f"Malformed YAML frontmatter: {exc}"
     if loaded is not None and not isinstance(loaded, dict):
         return {}, body, "Ignored non-mapping YAML frontmatter."
@@ -196,15 +174,20 @@ def _coerce_str_list(raw: Any) -> list[str]:
 
 
 def _sanitize_primary_url(raw_url: Any) -> tuple[str, str | None]:
-    """Allow only http:// or https:// URLs with a host; reject javascript:/file: schemes."""
+    """Allow only http:// or https:// URLs with a host; reject unsafe schemes and markup/escape chars."""
     text = str(raw_url or "").strip()
     if not text:
         return "", None
+    if UNSAFE_URL_CHARS_RE.search(text):
+        return "", "Rejected primary_url containing unsafe whitespace, control, backslash, or markup characters."
     parsed = urlparse(text)
     # Enforce strict http/https scheme allowlist and non-empty netloc before accepting primary_url.
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         return "", f"Rejected unsafe primary_url scheme '{parsed.scheme or 'relative'}'."
-    return sanitize_git_url(text), None
+    cleaned = sanitize_git_url(text)
+    if UNSAFE_URL_CHARS_RE.search(cleaned):
+        return "", "Rejected sanitized primary_url containing unsafe characters."
+    return cleaned, None
 
 
 def _parse_mls_label(frontmatter: dict[str, Any]) -> dict[str, Any]:
@@ -237,7 +220,7 @@ def _strip_fenced_blocks(body: str) -> str:
 def _extract_summary(frontmatter: dict[str, Any], raw_body: str) -> str:
     explicit = str(frontmatter.get("summary") or frontmatter.get("description") or "").strip()
     if explicit:
-        return _redact_secrets(" ".join(explicit.split()))[:240]
+        return sanitize_untrusted_text(_redact_secrets(explicit), max_len=240)
     # Redact secrets over the full body first so multi-line PEM blocks cannot leak base64 lines.
     prose_lines: list[str] = []
     for line in _redact_secrets(_strip_fenced_blocks(raw_body)).splitlines():
@@ -250,7 +233,7 @@ def _extract_summary(frontmatter: dict[str, Any], raw_body: str) -> str:
         prose_lines.append(prose)
         if sum(len(part) for part in prose_lines) >= 260:
             break
-    joined = _redact_secrets(" ".join(" ".join(prose_lines).split()))
+    joined = sanitize_untrusted_text(_redact_secrets(" ".join(prose_lines)), max_len=260)
     if len(joined) > 240:
         joined = joined[:237].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
     return joined
@@ -276,14 +259,21 @@ def _parse_markdown_note(
     if url_warn:
         warnings.append(f"{rel_posix}: {url_warn}")
 
-    fm_tags = [t.lstrip("#").lower() for t in _coerce_str_list(fm.get("tags")) if t.lstrip("#")]
-    inline_tags = [m.group(1).lower() for m in _INLINE_TAG_RE.finditer(clean_body)]
+    raw_tags = [t.lstrip("#") for t in _coerce_str_list(fm.get("tags")) if t.lstrip("#")]
+    raw_tags.extend(m.group(1) for m in _INLINE_TAG_RE.finditer(clean_body))
+    clean_tags: list[str] = []
+    for raw_t in raw_tags:
+        red_t, hits = redact_sensitive_text(raw_t)
+        sanitized_t = sanitize_untrusted_text(red_t if hits else raw_t.lower(), max_len=64)
+        if sanitized_t:
+            clean_tags.append(sanitized_t)
     wikilinks: list[dict[str, str]] = []
     for m in _WIKILINK_RE.finditer(clean_body):
         raw_t = m.group(1).split("|", 1)[0].strip()
         note_part, heading_part = raw_t.split("#", 1) if "#" in raw_t else (raw_t, "")
         if note_part.strip():
-            wikilinks.append({"target": note_part.strip(), "heading": heading_part.strip()})
+            safe_heading = sanitize_untrusted_text(_redact_secrets(heading_part.strip()), max_len=120)
+            wikilinks.append({"target": note_part.strip(), "heading": safe_heading})
 
     md_links: list[dict[str, str]] = []
     for m in _MD_LINK_RE.finditer(clean_body):
@@ -298,23 +288,41 @@ def _parse_markdown_note(
             or bool(_WIN_DRIVE_RE.match(href))
         ):
             continue
-        md_links.append({"label": m.group(1).strip(), "href": href})
+        safe_link_label = sanitize_untrusted_text(_redact_secrets(m.group(1).strip()), max_len=160)
+        md_links.append({"label": safe_link_label, "href": href})
 
     raw_kind = str(fm.get("kind") or "knowledge_article").strip().lower()
     raw_domain = str(fm.get("domain") or "processes_workflows").strip().lower()
     raw_status = str(fm.get("status") or "healthy").strip().lower()
+    raw_aliases = dict.fromkeys(_coerce_str_list(fm.get("aliases")) + _coerce_str_list(fm.get("alias")))
     redacted_aliases = [
-        _redact_secrets(a) for a in dict.fromkeys(_coerce_str_list(fm.get("aliases")) + _coerce_str_list(fm.get("alias")))
-    ]
+        cleaned
+        for a in raw_aliases
+        if (cleaned := sanitize_untrusted_text(_redact_secrets(a), max_len=120))
+    ][:16]
+    redacted_refs = list(dict.fromkeys(
+        cleaned
+        for r in _coerce_str_list(fm.get("brain_refs"))
+        if (cleaned := sanitize_untrusted_text(_redact_secrets(r), max_len=160))
+    ))
+    safe_label = (
+        sanitize_untrusted_text(_redact_secrets(raw_title), max_len=160)
+        or sanitize_untrusted_text(_redact_secrets(note_file.stem), max_len=160)
+        or "note"
+    )
+    raw_lock = fm.get("non_overridable")
+    # Honor non_overridable strictly from parsed YAML frontmatter (boolean True or literal 'true' string).
+    is_non_overridable = raw_lock is True or (isinstance(raw_lock, str) and raw_lock.strip().lower() == "true")
     return {
-        "label": _redact_secrets(raw_title) or note_file.stem,
+        "label": safe_label,
         "kind": raw_kind if raw_kind in _SAFE_NOTE_KINDS else "knowledge_article",
         "domain": raw_domain if raw_domain in _VALID_DOMAINS else "processes_workflows",
         "status": raw_status if _SAFE_STATUS_RE.fullmatch(raw_status) else "healthy",
         "summary": _extract_summary(fm, body), "primary_url": primary_url,
-        "tags": sorted(set(fm_tags + inline_tags)),
+        "tags": sorted(set(clean_tags))[:32],
         "aliases": redacted_aliases,
-        "brain_refs": list(dict.fromkeys(_coerce_str_list(fm.get("brain_refs")))),
+        "brain_refs": redacted_refs,
+        "non_overridable": is_non_overridable,
         "security_label": _parse_mls_label(fm), "wikilinks": wikilinks, "md_links": md_links, "warnings": warnings,
     }
 
@@ -404,12 +412,19 @@ def harvest_obsidian_vault(
     max_note_bytes: int = MAX_OBSIDIAN_NOTE_BYTES, max_depth: int = MAX_VAULT_DEPTH,
 ) -> dict[str, Any]:
     """Harvest a local Obsidian/Markdown vault into a personal-tier Knowledge Graph dict."""
-    if "\x00" in str(vault_path):
-        raise ValueError("Obsidian vault path cannot contain NUL bytes.")
-    vault_root = Path(vault_path).resolve(strict=True)
+    reject_unc_or_device_path(vault_path)
+    raw_vault = Path(vault_path)
+    # Refuse symlink or directory-junction vault roots before resolving filesystem paths.
+    if raw_vault.is_symlink() or is_junction_path_compat(raw_vault):
+        raise ValueError(f"Refused symlink or junction Obsidian vault root: {raw_vault}")
+    vault_root = raw_vault.resolve(strict=True)
     if not vault_root.is_dir():
         raise NotADirectoryError(f"Obsidian vault path is not a directory: {vault_root}")
-    exclude_set = DEFAULT_OBSIDIAN_EXCLUDE_DIRS if exclude_dirs is None else frozenset(str(d).strip() for d in exclude_dirs if str(d).strip())
+    if vault_root == vault_root.parent:
+        raise ValueError(f"Refused filesystem root as Obsidian vault path: {vault_root}")
+    # Always union default sensitive exclusions so passing exclude_dirs=[] can never expose Private/.git/.obsidian.
+    extra_excludes = frozenset(str(d).strip() for d in (exclude_dirs or ()) if str(d).strip())
+    exclude_set = DEFAULT_OBSIDIAN_EXCLUDE_DIRS | extra_excludes
     warnings: list[str] = []
     md_files, skipped_symlinks, skipped_excluded = _walk_vault_markdown(
         vault_root, exclude_set, warnings, max_depth=max(1, int(max_depth)),
@@ -427,8 +442,10 @@ def harvest_obsidian_vault(
     for note_file in md_files:
         rel_path = note_file.relative_to(vault_root)
         rel_posix = rel_path.as_posix()
+        safe_rel_posix = _redact_secrets(rel_posix)
+        safe_rel_no_ext = safe_rel_posix[:-3] if safe_rel_posix.lower().endswith(".md") else safe_rel_posix
         rel_no_ext = rel_posix[:-3] if rel_posix.lower().endswith(".md") else rel_posix
-        base_nid = f"obsidian-note:{vault_slug}:{_slugify_rel(rel_no_ext)}"
+        base_nid = f"obsidian-note:{vault_slug}:{_slugify_rel(safe_rel_no_ext)}"
         note_id = f"{base_nid}-{hashlib.sha256(rel_posix.encode('utf-8')).hexdigest()[:6]}" if base_nid in used_ids else base_nid
 
         try:
@@ -444,10 +461,10 @@ def harvest_obsidian_vault(
             parsed, cache_hits = cached["parsed"], cache_hits + 1
         else:
             try:
-                parsed = _parse_markdown_note(note_file, rel_posix, max_bytes=max_note_bytes)
-            except (OSError, ValueError) as exc:
+                parsed = _parse_markdown_note(note_file, safe_rel_posix, max_bytes=max_note_bytes)
+            except (RecursionError, ValueError, OSError) as exc:
                 skipped_unsafe += 1
-                warnings.append(f"{rel_posix}: {exc}")
+                warnings.append(f"{safe_rel_posix}: {_redact_secrets(str(exc))}")
                 continue
             cache_misses += 1
             if cache is not None:
@@ -455,7 +472,10 @@ def harvest_obsidian_vault(
         used_ids.add(note_id)
 
         warnings.extend(parsed["warnings"])
-        note_records.append({"id": note_id, "file": note_file, "rel_posix": rel_posix, "rel_path": rel_path, "parsed": parsed})
+        note_records.append({
+            "id": note_id, "file": note_file, "rel_posix": rel_posix,
+            "safe_rel_posix": safe_rel_posix, "rel_path": rel_path, "parsed": parsed,
+        })
         by_abs_path[note_file] = by_rel_path[rel_posix.lower()] = by_rel_path[rel_no_ext.lower()] = note_id
         for key in (note_file.stem.lower(), note_file.name.lower()):
             by_stem.setdefault(key, note_id)
@@ -507,12 +527,12 @@ def harvest_obsidian_vault(
             _add_edge(folder_id, cid, "contains")
 
     for rec in note_records:
-        nid, parsed, rel_posix, note_file = rec["id"], rec["parsed"], rec["rel_posix"], rec["file"]
-        note_meta: dict[str, Any] = {"relative_path": rel_posix, "vault_name": vault_root.name}
+        nid, parsed, safe_rel_posix, note_file = rec["id"], rec["parsed"], rec["safe_rel_posix"], rec["file"]
+        note_meta: dict[str, Any] = {"relative_path": safe_rel_posix, "vault_name": vault_root.name}
         if parsed["aliases"]:
             note_meta["aliases"] = list(parsed["aliases"])
         if include_local_uri:
-            note_meta["local_uri"] = f"obsidian://open?vault={quote(vault_root.name, safe='')}&file={quote(rel_posix, safe='/')}"
+            note_meta["local_uri"] = f"obsidian://open?vault={quote(vault_root.name, safe='')}&file={quote(safe_rel_posix, safe='/')}"
         nodes.append(_personal_node(
             nid, parsed["label"], kind=parsed["kind"], domain=parsed["domain"], level_index=len(rec["rel_path"].parts),
             summary=parsed["summary"], status=parsed["status"], primary_url=parsed["primary_url"],
@@ -536,6 +556,7 @@ def harvest_obsidian_vault(
             ):
                 continue
             try:
+                reject_unc_or_device_path(href_clean)
                 cand = (note_file.parent / href_clean).resolve()
             except (OSError, ValueError):
                 continue
@@ -553,6 +574,7 @@ def harvest_obsidian_vault(
         except OSError:
             continue
 
+    warnings = [_redact_secrets(w) for w in warnings]
     nodes.sort(key=lambda item: str(item["id"]))
     edges.sort(key=lambda item: (str(item["source"]), str(item["target"]), str(item["relation"])))
     return {

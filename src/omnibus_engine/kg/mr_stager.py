@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import ipaddress
 import json
+import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
@@ -224,6 +226,45 @@ def should_stage_mr(tier: str, target_path: Path, *, direct: bool | None = None,
     return bool(TIER_REQUIRES_MR_DEFAULT.get(tier, False)) and is_git_backed_tier_file(target_path)
 
 
+def _is_loopback_host(host: str) -> bool:
+    low = host.strip().lower().strip("[]").rstrip(".")
+    if low in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        return bool(ipaddress.ip_address(low).is_loopback)
+    except ValueError:
+        return False
+
+
+def _assert_mr_stager_host_pinned(web_base: str) -> None:
+    """Refuse sending GITLAB_TOKEN to an origin remote unless its host matches configured GitLab or allowlist."""
+    remote_host = (urlsplit(str(web_base or "").strip()).hostname or "").strip().lower().strip("[]").rstrip(".")
+    if not remote_host:
+        raise PermissionError("MR_STAGER_HOST_MISMATCH: Origin remote has no verifiable GitLab hostname.")
+    if _is_loopback_host(remote_host):
+        return
+    allowed_hosts: set[str] = set()
+    gl_api_env = "OMNIBUS_" + "GITLAB_API_URL"
+    for env_key in ("GITLAB_BASE_URL", gl_api_env):
+        raw_cfg = os.environ.get(env_key, "").strip()
+        if not raw_cfg:
+            continue
+        parsed_cfg = urlsplit(raw_cfg if "://" in raw_cfg else f"https://{raw_cfg}")
+        cfg_host = (parsed_cfg.hostname or "").strip().lower().strip("[]").rstrip(".")
+        # Ignore empty or RFC-2606 placeholder GitLab hosts when building the pinned allowlist.
+        if cfg_host and cfg_host != "gitlab.example.com" and not cfg_host.endswith(".example.com"):
+            allowed_hosts.add(cfg_host)
+    for raw_allowed in os.environ.get("OMNIBUS_ALLOWED_EGRESS_HOSTS", "").split(","):
+        cleaned = raw_allowed.strip().lower().strip("[]").rstrip(".")
+        if cleaned:
+            allowed_hosts.add(cleaned)
+    if remote_host not in allowed_hosts:
+        raise PermissionError(
+            f"MR_STAGER_HOST_MISMATCH: Refused to send token to unpinned origin host '{remote_host}'; "
+            "configure GITLAB_BASE_URL or OMNIBUS_ALLOWED_EGRESS_HOSTS."
+        )
+
+
 def _attempt_open_passive_mr(
     *,
     wt_dir: Path,
@@ -265,7 +306,13 @@ def _attempt_open_passive_mr(
     if gitlab_client is None:
         from omnibus_engine.integrations.gitlab_client import GitLabClient
 
-        client = GitLabClient(base_url=web_base or None)
+        effective_base = (
+            web_base
+            or os.environ.get("GITLAB_BASE_URL", "").strip()
+            or os.environ.get("OMNIBUS_GITLAB_API_URL", "").strip()
+        )
+        _assert_mr_stager_host_pinned(effective_base)
+        client = GitLabClient(base_url=effective_base)
         if not client.token:
             raise ValueError("GITLAB_TOKEN is required for --open-mr.")
     else:

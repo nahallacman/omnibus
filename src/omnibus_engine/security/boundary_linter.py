@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 from omnibus_engine.security.capsules import scan_payload_for_dlp
+from omnibus_engine.security.path_and_dlp_guards import URI_CREDENTIAL_RE, scan_sensitive_text_rules
 
 TIER_RANK: dict[str, int] = {"company": 10, "group": 20, "personal": 30}
 
@@ -25,19 +26,27 @@ _SENSITIVE_KEY_NAMES = {
     "refresh_token",
     "private_key",
     "client_secret",
+    "authorization",
+    "ssh_key",
+    "bearer",
 }
-_GIT_CREDENTIAL_URL_RE = re.compile(r"https?://[^/\s:@]+:[^/\s@]+@[^\s\"']+")
+# Match embedded credentials across all URI schemes, including empty-username DSNs and '/' or '@' in passwords.
+_GIT_CREDENTIAL_URL_RE = re.compile(
+    r"[a-z][a-z0-9+.\-]*://[^\s@/?#\"'<>()]*:[^\s?#\"'<>]+@[A-Za-z0-9.\-\[:][^\s\"'<>]*",
+    re.IGNORECASE,
+)
 _RFC1918_RE = re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b")
 
 
 def sanitize_git_url(url: str) -> str:
-    """Strip embedded RFC-3986 userinfo (``user:pass@``) from HTTP/HTTPS Git URLs."""
+    """Strip embedded RFC-3986 userinfo (``user:pass@``, ``:pass@``, or passwords with '/'/'@') from URI/DSN strings."""
     text = str(url or "").strip()
     if not text or "://" not in text:
         return text
-    parsed = urlparse(text)
-    if not parsed.username and not parsed.password:
-        return text
+    cleaned = URI_CREDENTIAL_RE.sub(r"\1", text)
+    parsed = urlparse(cleaned)
+    if parsed.username is None and parsed.password is None:
+        return cleaned
     host = parsed.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
@@ -94,16 +103,37 @@ def lint_graph_payload(
 ) -> dict[str, Any]:
     """Run No-Write-Down provenance, credential, Vault-ref, and DLP checks on a KG payload."""
     tier_norm = target_tier.strip().lower()
-    target_rank = TIER_RANK.get(tier_norm, 10)
     violations: list[dict[str, str]] = []
+    if tier_norm not in TIER_RANK:
+        violations.append({
+            "code": "UNKNOWN_TARGET_TIER",
+            "path": "$",
+            "message": f"Unknown target tier '{tier_norm}' (expected one of {sorted(TIER_RANK)}).",
+        })
+    target_rank = TIER_RANK.get(tier_norm, 10)
 
     serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    seen_dlp_codes: set[str] = set()
     for hit in scan_payload_for_dlp(serialized):
+        code = f"DLP_{hit['rule'].upper()}"
+        seen_dlp_codes.add(code)
         violations.append({
-            "code": f"DLP_{hit['rule'].upper()}",
+            "code": code,
             "path": "$",
             "message": f"Detected forbidden credential pattern ({hit['rule']}).",
         })
+
+    for rule_name in scan_sensitive_text_rules(serialized):
+        if rule_name == "uri_credentials":
+            continue
+        code = f"DLP_{rule_name.upper()}"
+        if code not in seen_dlp_codes:
+            seen_dlp_codes.add(code)
+            violations.append({
+                "code": code,
+                "path": "$",
+                "message": f"Detected forbidden credential pattern ({rule_name}).",
+            })
 
     for bad_url in scan_git_remote_credentials(serialized):
         violations.append({
@@ -121,12 +151,27 @@ def lint_graph_payload(
             "message": "Private RFC1918 IP detected in public-scoped payload.",
         })
 
-    # Bell-LaPadula No-Write-Down: a lower tier (e.g. company) cannot embed higher-tier provenance.
+    # Bell-LaPadula No-Write-Down: reject unknown provenance_tier fail-closed and block higher-tier downflow.
     for idx, node in enumerate(payload.get("nodes", []) if isinstance(payload.get("nodes"), list) else []):
         if not isinstance(node, dict):
             continue
-        prov_tier = str(node.get("provenance_tier") or node.get("tier") or tier_norm).strip().lower()
-        prov_rank = TIER_RANK.get(prov_tier, target_rank)
+        raw_prov = node.get("provenance_tier")
+        if raw_prov is not None:
+            prov_tier = str(raw_prov).strip().lower()
+        else:
+            raw_tier = node.get("tier")
+            prov_tier = str(raw_tier).strip().lower() if raw_tier is not None else tier_norm
+        if prov_tier not in TIER_RANK:
+            violations.append({
+                "code": "UNKNOWN_PROVENANCE_TIER",
+                "path": f"$.nodes[{idx}]",
+                "message": (
+                    f"Node '{node.get('id', idx)}' carries unknown provenance_tier '{prov_tier}' "
+                    f"(expected one of {sorted(TIER_RANK)})."
+                ),
+            })
+            continue
+        prov_rank = TIER_RANK[prov_tier]
         if prov_rank > target_rank:
             violations.append({
                 "code": "NO_WRITE_DOWN_PROVENANCE",

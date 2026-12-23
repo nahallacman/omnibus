@@ -123,11 +123,27 @@ class CentralSyncClient:
 
 
 def split_central_slice(slice_doc: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Split a central slice dict into ``(cacheable, stream_only)`` sub-graphs."""
+    """Split a central slice dict (dict or list nodes) into ``(cacheable, stream_only)`` sub-graphs."""
     cacheable: dict[str, Any] = {}
     stream_only: dict[str, Any] = {}
-    for node_id, attrs in (slice_doc.get("nodes") or {}).items():
-        (cacheable if attrs.get("storage") == "cacheable" else stream_only)[node_id] = attrs
+    raw_nodes = slice_doc.get("nodes") or {}
+    reg = ClassificationPolicyRegistry()
+    if isinstance(raw_nodes, Mapping):
+        items = raw_nodes.items()
+    elif isinstance(raw_nodes, list):
+        items = [(str(n["id"]), n) for n in raw_nodes if isinstance(n, dict) and n.get("id")]
+    else:
+        items = []
+    for node_id, attrs in items:
+        if not isinstance(attrs, Mapping):
+            continue
+        entry = dict(attrs)
+        storage = str(entry.get("storage") or "").strip()
+        if not storage:
+            label = reg.resolve_label(entry.get("security_label") or entry.get("classification"))
+            storage = "stream_only" if reg.storage_mode_for(label) == "remote_only_enclave" else "cacheable"
+            entry["storage"] = storage
+        (cacheable if storage == "cacheable" else stream_only)[str(node_id)] = entry
     cache_edges, stream_edges = [], []
     for edge in slice_doc.get("edges") or []:
         both_cached = edge.get("source") in cacheable and edge.get("target") in cacheable
@@ -161,7 +177,7 @@ def sync_aead_local_cache(
         if exc.status in (401, 403):
             purge_aead_local_cache(cdir)
         raise
-    if slice_doc.get("schema_version") != SLICE_SCHEMA_VERSION:
+    if slice_doc.get("schema_version") not in {SLICE_SCHEMA_VERSION, "2.0.0"}:
         raise CentralSyncError(f"unexpected slice schema '{slice_doc.get('schema_version')}'")
 
     cacheable, stream_only = split_central_slice(slice_doc)
@@ -380,7 +396,7 @@ class CentralOmnibusService:
         self._registry = registry or ClassificationPolicyRegistry()
 
     def get_config(self) -> dict[str, Any]:
-        return {
+        cfg: dict[str, Any] = {
             "schema_version": "2.0.0",
             "org_name": self.policy.org_name,
             "backend": self._store.backend_name,
@@ -388,6 +404,18 @@ class CentralOmnibusService:
             "allowed_tiers": list(self.policy.allowed_tiers),
             "require_mr_for_shared_tiers": self.policy.require_mr_for_shared_tiers,
         }
+        issuer = str(os.environ.get("OMNIBUS_OIDC_ISSUER") or "").strip()
+        if issuer:
+            from omnibus_engine.api.auth import resolve_configured_auth_modes
+
+            audience = str(os.environ.get("OMNIBUS_OIDC_AUDIENCE") or "").strip()
+            client_id = str(os.environ.get("OMNIBUS_OIDC_CLIENT_ID") or audience).strip()
+            cfg["issuer"] = issuer
+            cfg["client_id"] = client_id
+            cfg["audience"] = audience
+            cfg["scope"] = str(os.environ.get("OMNIBUS_OIDC_SCOPE") or "openid profile offline_access groups").strip()
+            cfg["auth_modes"] = resolve_configured_auth_modes()
+        return cfg
 
     def issue_lease(
         self,

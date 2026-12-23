@@ -10,12 +10,8 @@ from typing import Any
 from omnibus_engine.kg.graph import compute_graph_revision
 from omnibus_engine.kg.graphify_bridge import load_graphify_observations_and_playbooks
 from omnibus_engine.kg.mr_stager import (
-    apply_staged_preview_overlay,
-    list_staged_proposals,
-    load_tier_doc_from_rolling_branch,
-    resolve_preview_file,
-    should_stage_mr,
-    stage_tier_file_mutation_mr,
+    apply_staged_preview_overlay, list_staged_proposals, load_tier_doc_from_rolling_branch,
+    resolve_preview_file, should_stage_mr, stage_tier_file_mutation_mr,
 )
 from omnibus_engine.kg.opscryer_view import build_opscryer_deep_link
 from omnibus_engine.kg.relations import traverse_graph_relations
@@ -23,6 +19,9 @@ from omnibus_engine.kg.system1_nl import DEFAULT_MIN_CONFIDENCE, PredicateScorer
 from omnibus_engine.platform.tier_storage import assert_external_kg_write_target, resolve_tier_kg_file
 from omnibus_engine.security.boundary_linter import enforce_graph_boundary_gate, lint_graph_payload
 from omnibus_engine.security.mls_lattice import ClassificationPolicyRegistry, SecurityLabel, apply_visibility_filter
+from omnibus_engine.security.security_mode import (
+    format_remove_result, format_upsert_action, raise_clearance_write_denied, resolve_security_mode,
+)
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 
 VALID_TIERS: tuple[str, ...] = ("company", "group", "personal")
@@ -79,8 +78,19 @@ def _filter_by_clearance(
     if clearance is None:
         return merged_nodes, all_edges, all_obs
     visible_nodes = apply_visibility_filter(merged_nodes.values(), clearance, registry=_POLICY_REGISTRY)
-    visible_map = {str(n["id"]): n for n in visible_nodes}
-    hidden_ids = set(merged_nodes.keys()) - set(visible_map.keys())
+    visible_ids = {str(n["id"]) for n in visible_nodes}
+    visible_map: dict[str, dict[str, Any]] = {}
+    for n in visible_nodes:
+        nid = str(n["id"])
+        copy_n = dict(n)
+        if isinstance(copy_n.get("drilldown_children"), list):
+            # Strip hidden or self-referential IDs from drilldown_children so classified node IDs never leak.
+            copy_n["drilldown_children"] = [
+                cid for cid in copy_n["drilldown_children"]
+                if isinstance(cid, str) and cid in visible_ids and cid != nid
+            ]
+        visible_map[nid] = copy_n
+    hidden_ids = set(merged_nodes.keys()) - visible_ids
     visible_edges = [
         e
         for e in apply_visibility_filter(all_edges, clearance, registry=_POLICY_REGISTRY)
@@ -97,12 +107,9 @@ def _filter_by_clearance(
 
 def _empty_tier_doc(tier: str) -> dict[str, Any]:
     return {
-        "schema_version": "2.0.0",
-        "tier": tier,
+        "schema_version": "2.0.0", "tier": tier,
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "nodes": [],
-        "edges": [],
-        "observations": [],
+        "nodes": [], "edges": [], "observations": [],
     }
 
 
@@ -149,27 +156,34 @@ def load_tier_graph(tier: str, *, explicit_path: Path | None = None, home: Path 
     return doc
 
 
+def load_tier_graph_for_clearance(
+    tier: str, *, clearance: SecurityLabel, explicit_path: Path | None = None, home: Path | None = None
+) -> dict[str, Any]:
+    """Load a single tier graph strictly filtered by a required MLS ``SecurityLabel``."""
+    if not isinstance(clearance, SecurityLabel):
+        raise TypeError("load_tier_graph_for_clearance requires a SecurityLabel instance.")
+    doc = load_tier_graph(tier, explicit_path=explicit_path, home=home)
+    nodes_map = {str(n["id"]): n for n in doc.get("nodes", []) if isinstance(n, dict) and n.get("id")}
+    edges = [e for e in doc.get("edges", []) if isinstance(e, dict)]
+    obs = [o for o in doc.get("observations", []) if isinstance(o, dict)]
+    vis_nodes, vis_edges, vis_obs = _filter_by_clearance(nodes_map, edges, obs, clearance)
+    filtered_nodes = list(vis_nodes.values())
+    return {
+        **doc, "nodes": filtered_nodes, "edges": vis_edges, "observations": vis_obs,
+        "graph_revision": compute_graph_revision(filtered_nodes, vis_edges),
+    }
+
+
 def _save_tier_graph(
-    tier: str,
-    doc: dict[str, Any],
-    *,
-    explicit_path: Path | None = None,
-    home: Path | None = None,
-    allow_engine_repo_write: bool = False,
-    verb: str = "update",
-    slug: str | None = None,
+    tier: str, doc: dict[str, Any], *,
+    explicit_path: Path | None = None, home: Path | None = None,
+    allow_engine_repo_write: bool = False, verb: str = "update", slug: str | None = None,
     added_or_updated_nodes: list[dict[str, Any]] | None = None,
-    added_edges: list[dict[str, Any]] | None = None,
-    removed_node_ids: list[str] | None = None,
-    direct: bool | None = None,
-    stage_mr: bool | None = None,
-    push: bool = False,
-    open_mr: bool = False,
-    cooldown_seconds: int = 120,
-    max_active_pipelines: int = 3,
-    max_open_passive_mrs: int = 2,
-    gitlab_client: Any = None,
-    gitlab_project_path: str | None = None,
+    added_edges: list[dict[str, Any]] | None = None, removed_node_ids: list[str] | None = None,
+    direct: bool | None = None, stage_mr: bool | None = None,
+    push: bool = False, open_mr: bool = False, cooldown_seconds: int = 120,
+    max_active_pipelines: int = 3, max_open_passive_mrs: int = 2,
+    gitlab_client: Any = None, gitlab_project_path: str | None = None,
 ) -> dict[str, Any]:
     norm = _normalize_tier(tier)
     path = resolve_tier_graph_path(norm, explicit_path=explicit_path, home=home)
@@ -217,10 +231,13 @@ def upsert_curated_node(
     explicit_path: Path | None = None,
     home: Path | None = None,
     allow_engine_repo_write: bool = False,
+    clearance: SecurityLabel | None = None,
+    security_mode: str | None = None,
     **mr_kwargs: Any,
 ) -> dict[str, Any]:
     """Insert or update a node in the target tier graph with full security gates and optional MR staging."""
     norm = _normalize_tier(tier)
+    mode = resolve_security_mode(security_mode)
     node_id = str(node.get("id") or "").strip()
     if not node_id:
         raise ValueError("Curated node requires a non-empty 'id'.")
@@ -239,8 +256,9 @@ def upsert_curated_node(
     replaced = False
     for idx, existing in enumerate(nodes):
         if str(existing.get("id")) == node_id:
-            merged = dict(existing)
-            merged.update(updated_node)
+            if clearance is not None and not clearance.dominates(_extract_node_security_label(existing)):
+                raise_clearance_write_denied("mutate", node_id, security_mode=mode)
+            merged = _merge_node_preserving_mls(existing, updated_node)
             nodes[idx] = merged
             updated_node = merged
             replaced = True
@@ -255,7 +273,7 @@ def upsert_curated_node(
         slug=mr_kwargs.pop("slug", None) or ("" if mr_kwargs.get("open_mr") else node_id),
         added_or_updated_nodes=[updated_node], **mr_kwargs,
     )
-    return {"action": "updated" if replaced else "created", "node_id": node_id, **receipt}
+    return {"action": format_upsert_action(replaced, security_mode=mode), "node_id": node_id, **receipt}
 
 
 def add_curated_edge(
@@ -310,14 +328,22 @@ def remove_curated_node(
     explicit_path: Path | None = None,
     home: Path | None = None,
     allow_engine_repo_write: bool = False,
+    clearance: SecurityLabel | None = None,
+    security_mode: str | None = None,
     **mr_kwargs: Any,
 ) -> dict[str, Any]:
     """Remove a node and any incident edges from the target tier graph."""
     norm = _normalize_tier(tier)
+    mode = resolve_security_mode(security_mode)
     doc = _load_tier_for_mutation(
         norm, explicit_path=explicit_path, home=home,
         open_mr=bool(mr_kwargs.get("open_mr")), slug=mr_kwargs.get("slug"),
     )
+    if clearance is not None:
+        for existing in doc.get("nodes", []):
+            # Refuse removing an existing node whose MLS label exceeds caller clearance.
+            if isinstance(existing, dict) and str(existing.get("id")) == node_id and not clearance.dominates(_extract_node_security_label(existing)):
+                raise_clearance_write_denied("remove", node_id, security_mode=mode)
     before = len(doc.get("nodes", []))
     doc["nodes"] = [n for n in doc.get("nodes", []) if str(n.get("id")) != node_id]
     doc["edges"] = [
@@ -331,7 +357,7 @@ def remove_curated_node(
         slug=mr_kwargs.pop("slug", None) or ("" if mr_kwargs.get("open_mr") else node_id),
         removed_node_ids=[node_id], **mr_kwargs,
     )
-    return {"removed": removed, "node_id": node_id, **receipt}
+    return {**format_remove_result(removed, security_mode=mode), "node_id": node_id, **receipt}
 
 
 def record_jev_observation(
@@ -449,20 +475,10 @@ def ask_unified_knowledge(
     merged_nodes, all_edges, all_observations = _filter_by_clearance(
         merged_nodes, all_edges, all_observations, clearance
     )
-    graph = {
-        "nodes": list(merged_nodes.values()),
-        "edges": all_edges,
-        "observations": all_observations,
-    }
+    graph = {"nodes": list(merged_nodes.values()), "edges": all_edges, "observations": all_observations}
     res = interpret_natural_language_query(
-        question,
-        graph,
-        limit=limit,
-        min_confidence=min_confidence,
-        opscryer_base_url=opscryer_base_url,
-        home=home,
-        overrides_summary=overrides_summary,
-        predicate_scorer=predicate_scorer,
+        question, graph, limit=limit, min_confidence=min_confidence, opscryer_base_url=opscryer_base_url,
+        home=home, overrides_summary=overrides_summary, predicate_scorer=predicate_scorer,
     )
     res["graph_revision"] = compute_graph_revision(merged_nodes.values(), all_edges)
     res["total_nodes"] = len(merged_nodes)
@@ -521,27 +537,19 @@ def query_unified_knowledge(
         home=home,
     )
     return {
-        "query": query,
-        "graph_revision": compute_graph_revision(merged_nodes.values(), all_edges),
-        "total_nodes": len(merged_nodes),
-        "shared_source": meta["shared_source"],
+        "query": query, "graph_revision": compute_graph_revision(merged_nodes.values(), all_edges),
+        "total_nodes": len(merged_nodes), "shared_source": meta["shared_source"],
         "stream_only_included": meta["stream_only_included"],
-        "matched_nodes": interpreted["matched_nodes"],
-        "brain_matches": interpreted["matched_nodes"],
+        "matched_nodes": interpreted["matched_nodes"], "brain_matches": interpreted["matched_nodes"],
         "matched_edges": interpreted["matched_edges"][: limit * 2],
         "matched_observations": interpreted["matched_observations"][:limit],
         "interpretation": {
-            "engine": interpreted["engine"],
-            "tree_digest": interpreted["tree_digest"],
-            "intent": interpreted["intent"],
-            "confidence": interpreted["confidence"],
-            "entropy_bits": interpreted["entropy_bits"],
-            "escalate_to_system2": interpreted["escalate_to_system2"],
-            "escalation_reason": interpreted["escalation_reason"],
-            "tokens": interpreted["tokens"],
-            "answer": interpreted["answer"],
-            "decision_trace": interpreted["decision_trace"],
-            "meshworks_enriched": interpreted["meshworks_enriched"],
+            k: interpreted[k]
+            for k in (
+                "engine", "tree_digest", "intent", "confidence", "entropy_bits",
+                "escalate_to_system2", "escalation_reason", "tokens", "answer",
+                "decision_trace", "meshworks_enriched",
+            )
         },
     }
 
@@ -646,12 +654,7 @@ def merge_obsidian_harvest(
     saved = _save_tier_graph(
         "personal", doc, explicit_path=explicit_path, home=home, allow_engine_repo_write=allow_engine_repo_write
     )
-    return {
-        **saved,
-        "vault_slug": vault_slug,
-        "nodes_total": len(kept_nodes),
-        "edges_total": len(kept_edges),
-    }
+    return {**saved, "vault_slug": vault_slug, "nodes_total": len(kept_nodes), "edges_total": len(kept_edges)}
 
 
 def curator_status(*, tier_paths: dict[str, Path] | None = None, home: Path | None = None) -> dict[str, Any]:

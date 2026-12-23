@@ -9,7 +9,7 @@ import subprocess
 from typing import Any, Sequence
 
 from omnibus_engine.integrations import meshworks_client
-from omnibus_engine.mcp.metrics import MetricsLedger, resolve_metrics_path
+from omnibus_engine.mcp.metrics import MetricsLedger, estimate_cloud_usd_saved, resolve_metrics_path
 from omnibus_engine.platform.tier_storage import resolve_runtime_data_dir
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 from omnibus_engine.store.protocol import OmnibusStateStore
@@ -90,19 +90,35 @@ def harvest_git_standup_activity(repo_dirs: Sequence[Path], *, days: int = 1) ->
     return activity
 
 
-def collect_agent_token_usage(*, data_dir: Path | None = None) -> dict[str, Any]:
-    """Summarize Omnibus MCP token savings and session telemetry from the local metrics ledger."""
+def collect_agent_token_usage(
+    *,
+    data_dir: Path | None = None,
+    days: int | None = None,
+    usd_per_1m_tokens: float | None = None,
+) -> dict[str, Any]:
+    """Summarize Omnibus MCP token savings, decision cascade stats, and estimated USD cost avoided."""
     ledger = MetricsLedger(resolve_metrics_path(data_dir))
-    summary = ledger.summarize()
+    summary = ledger.summarize(since_days=days, usd_per_1m_tokens=usd_per_1m_tokens)
     ctx = summary.get("context_efficiency") or {}
+    dec = summary.get("decision_cascade") or {}
+    adopt = summary.get("adoption") or {}
+    kg_usd = estimate_cloud_usd_saved(
+        int(ctx.get("estimated_tokens_saved", 0) or 0),
+        usd_per_1m_tokens=dec.get("usd_per_1m_tokens"),
+    )
+    dec_usd = float(dec.get("estimated_usd_saved", 0.0) or 0.0)
     return {
-        "schema_version": "2.0.0",
+        "schema_version": "2.1.0",
         "events_recorded": summary.get("events_recorded", 0),
         "mcp_calls": (summary.get("mcp") or {}).get("calls", 0),
         "estimated_kg_tokens_saved": ctx.get("estimated_tokens_saved", 0),
         "estimated_corpus_tokens_saved": ctx.get("estimated_corpus_tokens_saved", 0),
+        "realistic_tokens_saved": adopt.get("realistic_tokens_saved", 0),
         "context_reduction_pct": ctx.get("context_reduction_pct", 0.0),
         "corpus_reduction_pct": ctx.get("corpus_reduction_pct", 0.0),
+        "estimated_kg_usd_saved": kg_usd,
+        "total_estimated_usd_saved": round(kg_usd + dec_usd, 4),
+        "decision_cascade": dec,
     }
 
 
@@ -145,6 +161,8 @@ def generate_standup_report(
     repo_dirs: Sequence[Path] = (),
     short: bool = False,
     home: Path | None = None,
+    data_dir: Path | None = None,
+    usd_per_1m_tokens: float | None = None,
     write_md_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compile a structured operational standup summary from store, daily log, git repos, and metrics."""
@@ -156,7 +174,13 @@ def generate_standup_report(
     billing = summarize_tier_billing(runs)
     daily_logs = read_daily_log_entries(days=days, home=home)
     git_activity = harvest_git_standup_activity(repo_dirs, days=days) if repo_dirs else []
-    token_stats = collect_agent_token_usage(data_dir=resolve_runtime_data_dir(home=home))
+    eff_data_dir = Path(data_dir) if data_dir is not None else resolve_runtime_data_dir(home=home)
+    token_stats = collect_agent_token_usage(
+        data_dir=eff_data_dir,
+        days=days,
+        usd_per_1m_tokens=usd_per_1m_tokens,
+    )
+    dec = token_stats.get("decision_cascade") or {}
 
     lines = [
         "# Omnibus Standup Briefing",
@@ -164,7 +188,18 @@ def generate_standup_report(
         f"- Open tasks: `{len(open_tasks)}` | Completed tasks: `{len(done_tasks)}` | Open MRs: `{len(open_mrs)}`",
         f"- Local zero-cost offload: `{billing['local_offload_percent']}%` ({billing['local_zero_cost_runs']}/{billing['total_runs']} runs)",
         f"- Tokens saved (KG / Corpus): `{token_stats['estimated_kg_tokens_saved']}` / `{token_stats['estimated_corpus_tokens_saved']}`",
+        "",
+        "## Decision Model Savings & Cost",
+        f"- Decisions: `{dec.get('decisions_total', 0)}` | Local routes: `{dec.get('route_local_calls', 0)}` | MLS-clamped: `{dec.get('mls_clamped_count', 0)}` | Blocked: `{dec.get('blocked_count', 0)}`",
+        f"- Local tokens used: `{dec.get('local_tokens_used', 0)}` (`$0.00` on-prem) | Cloud tokens avoided: `~{dec.get('cloud_tokens_saved', 0)}`",
+        f"- Est. USD avoided (decision / combined): `${dec.get('estimated_usd_saved', 0.0):.4f}` / `${token_stats.get('total_estimated_usd_saved', 0.0):.4f}` (`@${dec.get('usd_per_1m_tokens', 3.0):.2f}/1M tok`)",
     ]
+    if not short and dec.get("by_layer"):
+        layer_summary = ", ".join(f"`{k}`: {v}" for k, v in sorted(dec["by_layer"].items()))
+        lines.append(f"- By layer: {layer_summary}")
+    if not short and dec.get("by_target_tier"):
+        tier_summary = ", ".join(f"`{k}`: {v}" for k, v in sorted(dec["by_target_tier"].items()))
+        lines.append(f"- By target tier: {tier_summary}")
     if not short and daily_logs:
         lines.append("\n## Daily Activity Log")
         for item in daily_logs[-10:]:
@@ -190,6 +225,7 @@ def generate_standup_report(
         "daily_logs": daily_logs,
         "git_activity": git_activity,
         "token_usage": token_stats,
+        "decision_cascade": dec,
         "billing": billing,
         "markdown": markdown,
     }

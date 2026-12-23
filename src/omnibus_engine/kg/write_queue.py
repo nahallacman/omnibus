@@ -12,14 +12,17 @@ import uuid
 from omnibus_engine.harvesters.obsidian import _sanitize_primary_url
 from omnibus_engine.kg.curator import (
     VALID_TIERS,
+    _extract_node_security_label,
     add_curated_edge,
     load_tier_graph,
     record_jev_observation,
     remove_curated_node,
     upsert_curated_node,
 )
-from omnibus_engine.kg.graphify_bridge import record_graphify_observation
+from omnibus_engine.kg.graphify_bridge import record_graphify_observation, resolve_graphify_workspace
 from omnibus_engine.platform.tier_storage import resolve_runtime_data_dir
+from omnibus_engine.security.mls_lattice import SecurityLabel, apply_visibility_filter
+from omnibus_engine.security.path_and_dlp_guards import reject_unc_or_device_path
 from omnibus_engine.store.factory import read_json_safe, write_json_atomic
 
 KG_WRITE_QUEUE_SCHEMA_VERSION = "omnibus-kg-write-queue/v1"
@@ -147,6 +150,11 @@ def _normalize_queue_payload(operation: str, payload: dict[str, Any]) -> tuple[s
         raise ValueError("Queued observation requires non-empty 'subject'/'service' and 'symptom'/'summary'.")
     tier_raw = str(payload.get("tier") or payload.get("mirror_tier") or "personal").strip().lower()
     tier = "graphify" if tier_raw in {"none", "graphify", "jev"} else _normalize_tier(tier_raw)
+    raw_gws = str(payload.get("graphify_workspace") or payload.get("jev_workspace") or "").strip() or None
+    if raw_gws is not None:
+        reject_unc_or_device_path(raw_gws)
+        resolved_gws = resolve_graphify_workspace(raw_gws)
+        raw_gws = str(resolved_gws) if resolved_gws is not None else raw_gws
     obs_payload: dict[str, Any] = {
         "tier": tier,
         "subject_id": subject,
@@ -154,9 +162,29 @@ def _normalize_queue_payload(operation: str, payload: dict[str, Any]) -> tuple[s
         "resolution": resolution,
         "obs_id": str(payload.get("obs_id") or "").strip(),
         "tags": sorted({str(t).strip().lower() for t in (payload.get("tags") or []) if str(t).strip()}),
-        "graphify_workspace": str(payload.get("graphify_workspace") or payload.get("jev_workspace") or "").strip() or None,
+        "graphify_workspace": raw_gws,
     }
     return "observe", tier, obs_payload
+
+
+def _load_tier_nodes_and_high_water(
+    *,
+    tier_paths: dict[str, Path] | None = None,
+    home: Path | None = None,
+) -> tuple[list[tuple[str, dict[str, dict[str, Any]]]], dict[str, SecurityLabel]]:
+    """Load tier node maps and compute cross-tier monotonic high-water MLS labels per node ID."""
+    paths_map = tier_paths or {}
+    tier_docs: list[tuple[str, dict[str, dict[str, Any]]]] = []
+    high_water: dict[str, SecurityLabel] = {}
+    for tier_name in VALID_TIERS:
+        doc = load_tier_graph(tier_name, explicit_path=paths_map.get(tier_name), home=home)
+        by_id = {str(n.get("id")): n for n in doc.get("nodes", []) if isinstance(n, dict) and n.get("id")}
+        tier_docs.append((tier_name, by_id))
+        for nid, node in by_id.items():
+            lbl = _extract_node_security_label(node)
+            prev = high_water.get(nid)
+            high_water[nid] = lbl if prev is None else prev.join(lbl)
+    return tier_docs, high_water
 
 
 def _find_existing_conflicts(
@@ -165,8 +193,9 @@ def _find_existing_conflicts(
     *,
     tier_paths: dict[str, Path] | None = None,
     home: Path | None = None,
+    clearance: SecurityLabel | None = None,
 ) -> list[dict[str, Any]]:
-    """Surface existing cross-tier nodes matching target IDs so reviewers catch overrides or drift."""
+    """Surface existing cross-tier nodes matching target IDs while strictly enforcing MLS clearance."""
     target_ids: list[str] = []
     if op in {"add-node", "remove-node"}:
         target_ids = [str(payload["id"])]
@@ -176,20 +205,53 @@ def _find_existing_conflicts(
         target_ids = [str(payload["subject_id"])]
 
     conflicts: list[dict[str, Any]] = []
-    paths_map = tier_paths or {}
-    for tier_name in VALID_TIERS:
-        doc = load_tier_graph(tier_name, explicit_path=paths_map.get(tier_name), home=home)
-        by_id = {str(n.get("id")): n for n in doc.get("nodes", []) if isinstance(n, dict) and n.get("id")}
+    tier_docs, high_water = _load_tier_nodes_and_high_water(tier_paths=tier_paths, home=home)
+    for tier_name, by_id in tier_docs:
         for nid in target_ids:
             existing = by_id.get(nid)
-            if isinstance(existing, dict):
-                conflicts.append({
-                    "tier": tier_name,
-                    "node_id": nid,
-                    "label": str(existing.get("label") or nid),
-                    "summary": str(existing.get("summary") or "")[:140],
-                })
+            if not isinstance(existing, dict):
+                continue
+            # Omit classified nodes above caller clearance so label/summary never leak into queue or responses.
+            if clearance is not None and not clearance.dominates(high_water.get(nid, _extract_node_security_label(existing))):
+                continue
+            conflicts.append({
+                "tier": tier_name,
+                "node_id": nid,
+                "label": str(existing.get("label") or nid),
+                "summary": str(existing.get("summary") or "")[:140],
+            })
     return conflicts
+
+
+def _filter_item_conflicts_by_clearance(
+    items: list[dict[str, Any]],
+    *,
+    clearance: SecurityLabel,
+    tier_paths: dict[str, Path] | None = None,
+    home: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Strip previously stored existing_conflicts whose target node exceeds caller MLS clearance."""
+    if not any(it.get("existing_conflicts") for it in items):
+        return items
+    _, high_water = _load_tier_nodes_and_high_water(tier_paths=tier_paths, home=home)
+    sanitized: list[dict[str, Any]] = []
+    for item in items:
+        copy_item = deepcopy(item)
+        raw_conflicts = copy_item.get("existing_conflicts")
+        if isinstance(raw_conflicts, list) and raw_conflicts:
+            kept: list[dict[str, Any]] = []
+            for entry in raw_conflicts:
+                if not isinstance(entry, dict) or entry.get("hidden"):
+                    continue
+                if not apply_visibility_filter([entry], clearance):
+                    continue
+                cid = str(entry.get("node_id") or "")
+                if cid in high_water and not clearance.dominates(high_water[cid]):
+                    continue
+                kept.append(entry)
+            copy_item["existing_conflicts"] = kept
+        sanitized.append(copy_item)
+    return sanitized
 
 
 def enqueue_kg_write(
@@ -201,10 +263,17 @@ def enqueue_kg_write(
     queue_path: Path | None = None,
     tier_paths: dict[str, Path] | None = None,
     home: Path | None = None,
+    clearance: SecurityLabel | None = None,
 ) -> dict[str, Any]:
     """Validate and append a candidate KG/observation mutation to ``kg_write_queue.json``."""
     canonical_op, tier, norm_payload = _normalize_queue_payload(operation, payload)
-    conflicts = _find_existing_conflicts(canonical_op, norm_payload, tier_paths=tier_paths, home=home)
+    conflicts = _find_existing_conflicts(
+        canonical_op,
+        norm_payload,
+        tier_paths=tier_paths,
+        home=home,
+        clearance=clearance,
+    )
     target, doc = _load_queue_doc(queue_path, home=home)
     queue_id = f"q-{uuid.uuid4().hex[:10]}"
     entry: dict[str, Any] = {
@@ -241,9 +310,11 @@ def list_queued_writes(
     status: str = "pending",
     tier: str = "all",
     queue_path: Path | None = None,
+    tier_paths: dict[str, Path] | None = None,
     home: Path | None = None,
+    clearance: SecurityLabel | None = None,
 ) -> dict[str, Any]:
-    """List queued candidate KG writes filtered by status and tier."""
+    """List queued candidate KG writes filtered by status, tier, and optional MLS clearance."""
     st_filter = str(status or "pending").strip().lower()
     t_filter = str(tier or "all").strip().lower()
     if st_filter not in (*VALID_QUEUE_STATUSES, "all"):
@@ -258,6 +329,10 @@ def list_queued_writes(
         if (st_filter == "all" or item.get("status") == st_filter)
         and (t_filter == "all" or item.get("tier") == t_filter)
     ]
+    if clearance is not None:
+        filtered = _filter_item_conflicts_by_clearance(
+            filtered, clearance=clearance, tier_paths=tier_paths, home=home,
+        )
     return {
         "schema_version": KG_WRITE_QUEUE_SCHEMA_VERSION,
         "queue_path": str(target),
@@ -306,6 +381,8 @@ def apply_queued_write(
     tier_paths: dict[str, Path] | None = None,
     home: Path | None = None,
     allow_engine_repo_write: bool = False,
+    clearance: SecurityLabel | None = None,
+    security_mode: str | None = None,
 ) -> dict[str, Any]:
     """Approve and apply one pending queued KG write through the standard curator & MR stager."""
     target, doc = _load_queue_doc(queue_path, home=home)
@@ -333,7 +410,14 @@ def apply_queued_write(
     if op == "add-node":
         tier = str(payload["tier"])
         node_body = {k: v for k, v in payload.items() if k != "tier"}
-        receipt = upsert_curated_node(node_body, tier=tier, explicit_path=paths_map.get(tier), **mr_kwargs)
+        receipt = upsert_curated_node(
+            node_body,
+            tier=tier,
+            explicit_path=paths_map.get(tier),
+            clearance=clearance,
+            security_mode=security_mode,
+            **mr_kwargs,
+        )
     elif op == "add-edge":
         tier = str(payload["tier"])
         receipt = add_curated_edge(
@@ -342,9 +426,21 @@ def apply_queued_write(
         )
     elif op == "remove-node":
         tier = str(payload["tier"])
-        receipt = remove_curated_node(str(payload["id"]), tier=tier, explicit_path=paths_map.get(tier), **mr_kwargs)
+        target_nid = str(payload["id"])
+        receipt = remove_curated_node(
+            target_nid,
+            tier=tier,
+            explicit_path=paths_map.get(tier),
+            clearance=clearance,
+            security_mode=security_mode,
+            **mr_kwargs,
+        )
     elif op == "observe":
-        gws = Path(payload["graphify_workspace"]) if payload.get("graphify_workspace") else None
+        raw_gws = payload.get("graphify_workspace")
+        gws: Path | None = None
+        if raw_gws:
+            reject_unc_or_device_path(str(raw_gws))
+            gws = resolve_graphify_workspace(str(raw_gws))
         if gws is not None:
             receipt = record_graphify_observation(
                 obs_id=str(payload.get("obs_id") or f"obs-{queue_id}"),

@@ -10,6 +10,11 @@ import shutil
 import sys
 from typing import Any
 
+from omnibus_engine.mcp.dev_reload import (
+    check_editable_install_drift,
+    reload_host_integration,
+    serve_stdio_watching,
+)
 from omnibus_engine.mcp.hooks import main as hooks_main
 from omnibus_engine.mcp.metrics import summarize_metrics
 from omnibus_engine.mcp.server import serve_stdio
@@ -199,6 +204,17 @@ def build_host_config(host: str, *, pin_python: bool | None = None) -> dict[str,
     }
 
 
+def _resolve_default_plugin_dir() -> Path:
+    """Resolve the Antigravity plugin source directory across editable checkouts and installed wheels."""
+    repo_plugin = OMNIBUS_ROOT / "plugin"
+    if (repo_plugin / "plugin.json").is_file():
+        return repo_plugin
+    bundled_plugin = Path(__file__).resolve().parents[1] / "plugin_bundle"
+    if (bundled_plugin / "plugin.json").is_file():
+        return bundled_plugin
+    return repo_plugin
+
+
 def apply_host_integration(
     host: str,
     *,
@@ -216,17 +232,22 @@ def apply_host_integration(
     written: list[str] = []
 
     if norm == "antigravity":
-        src = Path(source_plugin_dir) if source_plugin_dir is not None else (OMNIBUS_ROOT / "plugin")
+        src = Path(source_plugin_dir) if source_plugin_dir is not None else _resolve_default_plugin_dir()
         if not (src / "plugin.json").is_file():
             raise FileNotFoundError(f"Plugin manifest not found in '{src}'.")
         dst = Path(target_dir) if target_dir is not None else (Path.home() / ".gemini" / "config" / "plugins" / "omnibus")
         dst.mkdir(parents=True, exist_ok=True)
         # Update files in-place (never rmtree the watched root dir, which raises WinError 32 on Windows).
-        shutil.copytree(src, dst, dirs_exist_ok=True)
+        shutil.copytree(
+            src,
+            dst,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("__init__.py", "__pycache__", "*.pyc", "*.pyo"),
+        )
         atomic_write_text(dst / "mcp_config.json", json.dumps(cfg["payload"], indent=2) + "\n")
         atomic_write_text(dst / "hooks.json", json.dumps(cfg["hooks_payload"], indent=2) + "\n")
         written.extend([str(dst / "plugin.json"), str(dst / "mcp_config.json"), str(dst / "hooks.json")])
-        return {"ok": True, "host": norm, "installed_to": str(dst), "written": written}
+        return {"ok": True, "host": norm, "installed_to": str(dst), "source_plugin_dir": str(src), "written": written}
 
     base = Path(target_dir) if target_dir is not None else Path.cwd()
     if norm == "codex":
@@ -248,6 +269,8 @@ def apply_host_integration(
 def register_integration_commands(subparsers: Any) -> None:
     p_mcp = subparsers.add_parser("mcp", help="Run the portable Omnibus stdio MCP server (open MCP + SEP-1865).")
     p_mcp.add_argument("--data-dir", default=None, help="Persistent data/metrics directory.")
+    p_mcp.add_argument("--watch", action="store_true", help="Supervise and hot-reload worker on .py changes.")
+    p_mcp.add_argument("--watch-interval", type=float, default=1.0, help="File watch poll interval in seconds.")
     p_mcp.set_defaults(handler=_cmd_mcp)
 
     p_hook = subparsers.add_parser("hook", help="Run a vendor-neutral lifecycle hook handler (auto-detects host format).")
@@ -268,11 +291,14 @@ def register_integration_commands(subparsers: Any) -> None:
     p_int.add_argument("--target", default=None, help="Target workspace/install directory.")
     p_int.add_argument("--source", default=None, help="Optional plugin source directory (antigravity adapter).")
     p_int.add_argument("--pin-python", action="store_true", help="Pin current Python interpreter path in generated configs.")
+    p_int.add_argument("--reload", action="store_true", help="Trigger host-specific MCP reload adapter after writing.")
     p_int.add_argument("--print-only", action="store_true", help="Print generated config without writing files.")
     p_int.set_defaults(handler=_cmd_integrate)
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
+    if getattr(args, "watch", False):
+        return serve_stdio_watching(data_dir=args.data_dir, poll_interval=float(args.watch_interval))
     return serve_stdio(data_dir=args.data_dir)
 
 
@@ -291,12 +317,15 @@ def _cmd_integrate(args: argparse.Namespace) -> int:
     target = Path(args.target) if args.target else None
     source = Path(args.source) if args.source else None
     pin = True if args.pin_python else None
-    return _emit(
-        apply_host_integration(
-            args.host,
-            target_dir=target,
-            source_plugin_dir=source,
-            pin_python=pin,
-            write=not bool(args.print_only),
-        )
+    result = apply_host_integration(
+        args.host,
+        target_dir=target,
+        source_plugin_dir=source,
+        pin_python=pin,
+        write=not bool(args.print_only),
     )
+    if not args.print_only:
+        result["editable_drift"] = check_editable_install_drift()
+        if getattr(args, "reload", False):
+            result["reload"] = reload_host_integration(args.host)
+    return _emit(result)

@@ -16,6 +16,11 @@ from omnibus_engine.harvesters.git_layers import (
 from omnibus_engine.harvesters.obsidian import _parse_markdown_note, _slugify, _slugify_rel
 from omnibus_engine.harvesters.registry import HarvestContext, HarvesterPlugin, HarvestResult
 from omnibus_engine.kg.graph import compute_graph_revision
+from omnibus_engine.security.path_and_dlp_guards import (
+    is_junction_path_compat,
+    redact_sensitive_text,
+    reject_unc_or_device_path,
+)
 
 
 def harvest_markdown_directory(
@@ -26,9 +31,15 @@ def harvest_markdown_directory(
     exclude_dirs: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Harvest any Markdown docs/ADR/runbook directory into a target KG tier with secret redaction."""
-    root = Path(docs_path).resolve(strict=True)
+    reject_unc_or_device_path(docs_path)
+    raw_root = Path(docs_path)
+    if raw_root.is_symlink() or is_junction_path_compat(raw_root):
+        raise ValueError(f"Refused symlink or junction Markdown docs root: {raw_root}")
+    root = raw_root.resolve(strict=True)
     if not root.is_dir():
         raise NotADirectoryError(f"Markdown docs path is not a directory: {root}")
+    if root == root.parent:
+        raise ValueError(f"Refused filesystem root as Markdown docs path: {root}")
     storage_tier = _normalize_storage_tier(tier)
     exclude_set = (
         DEFAULT_REPO_EXCLUDE_DIRS
@@ -54,7 +65,11 @@ def harvest_markdown_directory(
         if fsize > _MAX_SCAN_FILE_BYTES:
             continue
         total_bytes += fsize
-        parsed = _parse_markdown_note(fpath, rel_posix)
+        try:
+            parsed = _parse_markdown_note(fpath, rel_posix)
+        except (RecursionError, ValueError, OSError) as exc:
+            warnings.append(f"{rel_posix}: {redact_sensitive_text(str(exc))[0]}")
+            continue
         warnings.extend(parsed["warnings"])
         rel_no_ext = rel_posix[:-3] if rel_posix.lower().endswith(".md") else rel_posix
         nid = f"doc:{slug}:{_slugify_rel(rel_no_ext)}"

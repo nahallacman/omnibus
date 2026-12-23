@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
+from omnibus_engine import get_runtime_version
 from omnibus_engine.kg.graph import SPATIAL_SCHEMA_VERSION, compute_graph_revision, to_spatial_graph_contract
 from omnibus_engine.platform.keystore import omnibus_home
 from omnibus_engine.security.mls_lattice import (
@@ -234,7 +235,7 @@ def get_opscryer_integration_manifest(api_base_url: str = "") -> dict[str, Any]:
     return {
         "schema_version": SPATIAL_SCHEMA_VERSION,
         "provider": "omnibus-engine",
-        "version": "2.0.0",
+        "version": get_runtime_version(),
         "endpoints": {
             "healthz": f"{base}/healthz",
             "readyz": f"{base}/readyz",

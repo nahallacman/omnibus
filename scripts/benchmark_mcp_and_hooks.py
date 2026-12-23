@@ -264,14 +264,20 @@ def run_empirical_benchmark() -> dict[str, Any]:
         (code_repo / "pyproject.toml").write_text("[project]\nname='sample'\n", encoding="utf-8", newline="\n")
         hook_script = str(SRC_DIR / "omnibus_engine" / "mcp" / "hooks.py")
 
-        def run_hook(event: str, payload: dict[str, Any]) -> tuple[dict[str, Any], float]:
+        def run_hook(
+            event: str,
+            payload: dict[str, Any],
+            *,
+            extra_env: dict[str, str] | None = None,
+        ) -> tuple[dict[str, Any], float]:
             t0 = time.perf_counter()
+            run_env = {**env, **(extra_env or {})}
             res = subprocess.run(
                 [sys.executable, "-S", hook_script, event, "--data-dir", str(data_dir)],
                 input=json.dumps(payload),
                 capture_output=True,
                 text=True,
-                env=env,
+                env=run_env,
                 timeout=10,
                 check=True,
             )
@@ -280,18 +286,18 @@ def run_empirical_benchmark() -> dict[str, Any]:
         ss_out, ss_ms = run_hook("session-start", {"cwd": str(code_repo)})
 
         # Verify vendor-neutral auto-detection across generic, Claude Code, and Antigravity payloads.
-        hook_cases = [
-            ("generic_allow_read", {"tool": "read_file", "args": {"path": str(code_repo / "app.py")}}, lambda o: o.get("allow") is True),
-            ("claude_code_deny_raw_kg", {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": str(company_kg)}}, lambda o: o["hookSpecificOutput"]["permissionDecision"] == "deny"),
-            ("generic_deny_repo_kg_write", {"tool": "write_file", "args": {"path": str(code_repo / "curated-graph.json")}}, lambda o: o.get("allow") is False),
-            ("claude_code_deny_auto_merge", {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "glab mr merge --auto-merge"}}, lambda o: o["hookSpecificOutput"]["permissionDecision"] == "deny"),
-            ("antigravity_deny_raw_kg", {"toolCall": {"name": "read_file", "args": {"Path": str(company_kg)}}}, lambda o: o.get("decision") == "deny"),
-            ("antigravity_allow_fixture", {"toolCall": {"name": "read_file", "args": {"Path": str(code_repo / "tests" / "curated-graph.json")}}}, lambda o: o.get("decision") == "allow"),
+        hook_cases: list[tuple[str, dict[str, Any], Any, dict[str, str] | None]] = [
+            ("generic_allow_read", {"tool": "read_file", "args": {"path": str(code_repo / "app.py")}}, lambda o: o.get("allow") is True, None),
+            ("claude_code_deny_raw_kg", {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": str(company_kg)}}, lambda o: o["hookSpecificOutput"]["permissionDecision"] == "deny", None),
+            ("generic_deny_repo_kg_write", {"tool": "write_file", "args": {"path": str(code_repo / "curated-graph.json")}}, lambda o: o.get("allow") is False, None),
+            ("claude_code_deny_auto_merge", {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "glab mr merge --auto-merge"}}, lambda o: o["hookSpecificOutput"]["permissionDecision"] == "deny", {"OMNIBUS_BLOCK_AUTO_MERGE": "1"}),
+            ("antigravity_deny_raw_kg", {"toolCall": {"name": "read_file", "args": {"Path": str(company_kg)}}}, lambda o: o.get("decision") == "deny", None),
+            ("antigravity_allow_fixture", {"toolCall": {"name": "read_file", "args": {"Path": str(code_repo / "tests" / "curated-graph.json")}}}, lambda o: o.get("decision") == "allow", None),
         ]
         hook_latencies: list[float] = []
         hook_checks_passed = 0
-        for _label, pl, check_fn in hook_cases:
-            out, dt = run_hook("pre-tool-use", pl)
+        for _label, pl, check_fn, extra_env in hook_cases:
+            out, dt = run_hook("pre-tool-use", pl, extra_env=extra_env)
             hook_latencies.append(dt)
             if check_fn(out):
                 hook_checks_passed += 1
