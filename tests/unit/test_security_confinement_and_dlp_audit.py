@@ -1205,6 +1205,32 @@ class TestSecurityTighteningAudit(unittest.TestCase):
         ):
             self.assertFalse(adapter.is_trusted_os_root_symlink(PurePosixPath("/var")))  # type: ignore[arg-type]
 
+        from omnibus_engine.platform.keystore import OmnibusHomeSecurityError, validate_omnibus_home_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ancestor = Path(tmp) / "fake_var"
+            home_dir = ancestor / "omnibus-home"
+            home_dir.mkdir(parents=True)
+            real_lstat = os.lstat
+
+            def _fake_lstat(target: object, *args: object, **kwargs: object) -> object:
+                if Path(os.fspath(target)) == ancestor:
+                    return sym_root
+                return real_lstat(target, *args, **kwargs)
+
+            with (
+                mock.patch("omnibus_engine.platform.keystore.os.lstat", side_effect=_fake_lstat),
+                mock.patch("omnibus_engine.platform.keystore.get_platform_adapter") as mock_get_adapter,
+            ):
+                fake_adapter = mock.MagicMock()
+                fake_adapter.is_trusted_os_root_symlink.side_effect = lambda p: Path(p) == ancestor
+                mock_get_adapter.return_value = fake_adapter
+                self.assertEqual(validate_omnibus_home_path(home_dir, check_git_repo=False), home_dir)
+
+                fake_adapter.is_trusted_os_root_symlink.side_effect = lambda _p: False
+                with self.assertRaises(OmnibusHomeSecurityError):
+                    validate_omnibus_home_path(home_dir, check_git_repo=False)
+
 
 if __name__ == "__main__":
     unittest.main()

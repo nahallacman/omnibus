@@ -199,6 +199,8 @@ jobs:
             exit 1
           fi
 
+          # Materialize a minimal Omnibus KG JSON file so default content-scoped raw-KG read protection triggers without strict mode.
+          printf '{"nodes":[]}\n' > /tmp/omnibus-tier2-smoke/knowledge-graph.json
           HOOK_OUT="$(
             printf '%s\n' '{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"/tmp/omnibus-tier2-smoke/knowledge-graph.json"}}}' \
               | OMNIBUS_FORCE_PLUGIN_VENV=1 \

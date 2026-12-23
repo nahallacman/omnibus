@@ -60,9 +60,10 @@ def validate_omnibus_home_path(path: Union[Path, str], *, check_git_repo: bool =
             except OSError as exc:
                 raise OmnibusHomeSecurityError(f"Cannot inspect OMNIBUS_HOME component '{cur}': {exc}") from exc
             if comp_st is not None:
-                if stat.S_ISLNK(comp_st.st_mode) and not get_platform_adapter().is_trusted_os_root_symlink(cur):
+                is_trusted_root = stat.S_ISLNK(comp_st.st_mode) and get_platform_adapter().is_trusted_os_root_symlink(cur)
+                if stat.S_ISLNK(comp_st.st_mode) and not is_trusted_root:
                     raise OmnibusHomeSecurityError(f"OMNIBUS_HOME path component '{cur}' must not be a symlink")
-                if cur != candidate and not stat.S_ISDIR(comp_st.st_mode):
+                if cur != candidate and not stat.S_ISDIR(comp_st.st_mode) and not is_trusted_root:
                     raise OmnibusHomeSecurityError(f"OMNIBUS_HOME ancestor '{cur}' is not a directory")
         if check_git_repo and _has_git_marker(cur):
             raise OmnibusHomeSecurityError(f"OMNIBUS_HOME path '{candidate}' must not reside inside a git repository ('{cur}')")
