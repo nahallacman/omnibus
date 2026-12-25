@@ -24,8 +24,14 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 import ssl
 
+from omnibus_engine.integrations import meshworks_client
 from omnibus_engine.security.mls_lattice import SecurityLabel, is_forbidden_ssrf_ip
 from omnibus_engine.security.path_and_dlp_guards import sanitize_untrusted_text
+from omnibus_engine.workflows.local_llm_failover import (
+    has_failover_config,
+    make_failover_llm_caller,
+    resolve_local_llm_endpoints,
+)
 from omnibus_engine.workflows.local_action_executors import (
     ALLOWED_ACTION_IDS,
     CiFailedLogFetcher,
@@ -33,10 +39,16 @@ from omnibus_engine.workflows.local_action_executors import (
     LocalLlmCaller,
     MUTATING_ACTION_IDS,
     SAFE_REF_RE,
+    _can_delegate_executors,
+    _omnibus_kg_ask_cb,
+    _omnibus_kg_ingest_cb,
     execute_allowlisted_action,
     redact_router_output,
     resolve_allowed_repo,
 )
+
+_ORIG_BUILD_OPENER = build_opener
+_ORIG_EXECUTE_ALLOWLISTED = execute_allowlisted_action
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 _ALLOWED_LLM_PATHS: frozenset[str] = frozenset({"", "/v1", "/api/generate", "/v1/chat/completions"})
@@ -498,6 +510,28 @@ def route_local_action(
     clearance: SecurityLabel | None = None,
 ) -> dict[str, Any]:
     """Run the 3-stage air-gapped Jev + local-LLM cascade and execute allowlisted actions safely."""
+    has_gitlab_env = (
+        ci_status_fetcher is None and not dry_run
+        and bool((os.environ.get("OMNIBUS_GITLAB_API_URL") or os.environ.get("GITLAB_BASE_URL") or "").strip())
+    )
+    has_failover = has_failover_config(local_llm_url=local_llm_url)
+    # Delegate unless failover, GitLab live CI fallback, or patched opener/executor hooks are active.
+    if (
+        meshworks_client.has_meshworks_submodule("mw_local_router")
+        and _can_delegate_executors()
+        and build_opener is _ORIG_BUILD_OPENER
+        and execute_allowlisted_action is _ORIG_EXECUTE_ALLOWLISTED
+        and not has_gitlab_env
+        and not has_failover
+    ):
+        return meshworks_client.route_local_action(
+            request_text, repo_path=repo_path, allowed_repos=allowed_repos,
+            allow_mutating=allow_mutating, dry_run=dry_run, enable_local_llm=enable_local_llm,
+            local_llm_url=local_llm_url, local_llm_model=local_llm_model, project_id=project_id,
+            branch=branch, log_text=log_text, log_file=log_file, llm_caller=llm_caller,
+            ci_status_fetcher=ci_status_fetcher, ci_failed_log_fetcher=ci_failed_log_fetcher,
+            kg_ask_fn=_omnibus_kg_ask_cb, kg_ingest_fn=_omnibus_kg_ingest_cb, clearance=clearance,
+        )
     started = time.perf_counter()
     cleaned_req = str(request_text or "").strip()
     if not cleaned_req:
@@ -509,16 +543,15 @@ def route_local_action(
             "latency_ms": round((time.perf_counter() - started) * 1000.0, 2),
         }
 
-    # Validate explicit caller local_llm_url eagerly; resolve 'auto' from env or loopback default.
+    # Validate explicit caller local_llm_url (including 'auto') eagerly; defer ambient env vars until an LLM stage runs.
     explicit_llm_url = str(local_llm_url).strip() if local_llm_url is not None else ""
-    if explicit_llm_url.lower() == "auto":
-        eff_llm_url, eff_model = resolve_default_local_llm("auto", local_llm_model)
-        validate_loopback_llm_url(eff_llm_url)
-    else:
-        if explicit_llm_url:
-            validate_loopback_llm_url(explicit_llm_url)
-        eff_llm_url = explicit_llm_url or str(os.environ.get(DEFAULT_LOCAL_LLM_URL_ENV, "")).strip()
-        _, eff_model = resolve_default_local_llm(eff_llm_url or None, local_llm_model)
+    endpoints = (
+        resolve_local_llm_endpoints(
+            local_llm_url, local_llm_model, default_model=DEFAULT_LOCAL_CLASSIFIER_MODEL,
+        )
+        if explicit_llm_url
+        else []
+    )
 
     block_code = detect_unsafe_or_injection_request(cleaned_req)
     if block_code is not None:
@@ -550,21 +583,30 @@ def route_local_action(
             "latency_ms": round((time.perf_counter() - started) * 1000.0, 2),
         }
 
-    if chosen_action is None and enable_local_llm and eff_llm_url:
-        try:
-            s1 = classify_stage1_local_llm(
-                cleaned_req, local_llm_url=eff_llm_url, local_llm_model=eff_model, llm_caller=llm_caller,
+    if chosen_action is None and enable_local_llm:
+        if not endpoints and not explicit_llm_url:
+            endpoints = resolve_local_llm_endpoints(
+                None, local_llm_model, default_model=DEFAULT_LOCAL_CLASSIFIER_MODEL,
             )
-            local_tokens += int(s1.get("local_tokens", 0))
-            if s1.get("resolved") and s1.get("action_id"):
-                chosen_action = str(s1["action_id"])
-                stage_used = "local_llm"
-                confidence = float(s1["confidence"])
-                params.update(s1.get("params") or {})
-        except PermissionError:
-            raise
-        except (URLError, OSError, ValueError, TypeError, KeyError, IndexError, TimeoutError):
-            chosen_action = None
+        if endpoints:
+            stage1_caller = make_failover_llm_caller(endpoints, base_caller=llm_caller)
+            try:
+                s1 = classify_stage1_local_llm(
+                    cleaned_req,
+                    local_llm_url=endpoints[0].url,
+                    local_llm_model=endpoints[0].model,
+                    llm_caller=stage1_caller,
+                )
+                local_tokens += int(s1.get("local_tokens", 0))
+                if s1.get("resolved") and s1.get("action_id"):
+                    chosen_action = str(s1["action_id"])
+                    stage_used = "local_llm"
+                    confidence = float(s1["confidence"])
+                    params.update(s1.get("params") or {})
+            except PermissionError:
+                raise
+            except (URLError, OSError, ValueError, TypeError, KeyError, IndexError, TimeoutError):
+                chosen_action = None
 
     if chosen_action is None:
         # Redact BEFORE slicing so secrets straddling the 300-char boundary never leak partially.
@@ -578,6 +620,18 @@ def route_local_action(
             "latency_ms": round((time.perf_counter() - started) * 1000.0, 2),
         }
 
+    # Only forward a validated primary URL + failover caller to actions that invoke the local model.
+    use_action_llm = bool(enable_local_llm and chosen_action in {"ci_failed_job_summary", "omnibus_kg_ingest"})
+    if use_action_llm and not endpoints and not explicit_llm_url:
+        endpoints = resolve_local_llm_endpoints(
+            None, local_llm_model, default_model=DEFAULT_LOCAL_CLASSIFIER_MODEL,
+        )
+    use_action_llm = bool(use_action_llm and endpoints)
+    action_caller = (
+        make_failover_llm_caller(endpoints, base_caller=llm_caller)
+        if use_action_llm
+        else (llm_caller or _default_local_llm_call)
+    )
     exec_res = execute_allowlisted_action(
         chosen_action,
         request_text=cleaned_req,
@@ -592,10 +646,9 @@ def route_local_action(
         log_file=log_file,
         ci_status_fetcher=ci_status_fetcher,
         ci_failed_log_fetcher=ci_failed_log_fetcher,
-        # Only forward local_llm_url to actions that invoke the local model so ambient env vars never break zero-LLM paths.
-        local_llm_url=eff_llm_url if (enable_local_llm and eff_llm_url and chosen_action in {"ci_failed_job_summary", "omnibus_kg_ingest"}) else None,
-        local_llm_model=eff_model,
-        llm_caller=llm_caller or _default_local_llm_call,
+        local_llm_url=endpoints[0].url if use_action_llm else None,
+        local_llm_model=endpoints[0].model if endpoints else DEFAULT_LOCAL_CLASSIFIER_MODEL,
+        llm_caller=action_caller,
         validate_llm_url_fn=validate_loopback_llm_url,
         clearance=clearance,
     )

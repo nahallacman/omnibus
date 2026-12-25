@@ -22,6 +22,13 @@ def select_safe_cast_tier(
     cfg = config_path if config_path is not None else (
         DEFAULT_CAST_MODELS_PATH if DEFAULT_CAST_MODELS_PATH.is_file() else None
     )
+    if meshworks_client.has_meshworks_submodule("mw_task_cast"):
+        return meshworks_client.select_safe_cast_tier(
+            requested_tier=requested_tier,
+            security_label=security_label,
+            config_path=cfg,
+            env_zone=env_zone,
+        )
     rank = security_label.rank if security_label is not None else 0
     resolved = meshworks_client.resolve_model_profile(
         requested_tier,
@@ -58,6 +65,16 @@ def dispatch_task_cast(
     cfg = config_path if config_path is not None else (
         DEFAULT_CAST_MODELS_PATH if DEFAULT_CAST_MODELS_PATH.is_file() else None
     )
+    if meshworks_client.has_meshworks_submodule("mw_task_cast"):
+        return meshworks_client.dispatch_task_cast(
+            target=target,
+            prompt=prompt,
+            tier=tier,
+            security_label=security_label,
+            config_path=cfg,
+            bundle_dir=bundle_dir,
+            dry_run=dry_run,
+        )
     rank = security_label.rank if security_label is not None else 0
     selection = select_safe_cast_tier(
         requested_tier=tier,

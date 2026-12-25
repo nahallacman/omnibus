@@ -180,6 +180,14 @@ def format_ask_markdown(payload: dict[str, Any]) -> str:
             f"- **Meshworks Triage:** playbook=`{safe_pb}` — "
             f"{sanitize_untrusted_text(mt.get('summary', ''), max_len=200)}"
         )
+    if payload.get("escalate_to_system2"):
+        safe_reason = sanitize_untrusted_text(payload.get("escalation_reason") or "escalated", max_len=120) or "escalated"
+        lines.append(f"- **System-2 Escalation:** `{safe_reason}`")
+    ov = payload.get("overrides_summary")
+    if isinstance(ov, dict):
+        ov_count = max(0, int(ov.get("overrides_count", 0) or 0))
+        lk_count = max(0, int(ov.get("locks_count", 0) or 0))
+        lines.append(f"- **Overrides Summary:** {ov_count} overrides, {lk_count} locks")
     return "\n".join(lines)
 
 

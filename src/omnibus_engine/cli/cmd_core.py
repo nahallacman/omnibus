@@ -8,10 +8,18 @@ import json
 from pathlib import Path
 from typing import Any
 
+from omnibus_engine import __version__
 from omnibus_engine.api.service import OmnibusAPIService
+from omnibus_engine.data import get_sample_vault_dir
+from omnibus_engine.harvesters.sources import list_harvester_types
 from omnibus_engine.integrations.gitlab_client import GitLabClient
+from omnibus_engine.integrations.meshworks_client import meshworks_status
+from omnibus_engine.kg.curator import curator_status, validate_all_tiers
+from omnibus_engine.platform.keystore import key_source, omnibus_home
+from omnibus_engine.platform.tier_storage import resolve_runtime_data_dir
 from omnibus_engine.store.factory import create_store
 from omnibus_engine.store.markdown_export import export_all_markdown
+from omnibus_engine.workflows.demo import format_pretty_summary, run_demo
 from omnibus_engine.workflows.reconciler import reconcile_store_state, reconcile_task_against_git
 from omnibus_engine.workflows.standup import generate_standup_report
 
@@ -24,6 +32,25 @@ def _emit(payload: Any) -> int:
 def register_core_commands(subparsers: Any) -> None:
     p_status = subparsers.add_parser("status", help="Show Omnibus store and Knowledge Graph status.")
     p_status.set_defaults(handler=_cmd_status)
+
+    p_version = subparsers.add_parser("version", help="Print installed omnibus-engine version.")
+    p_version.set_defaults(handler=_cmd_version)
+
+    p_doctor = subparsers.add_parser("doctor", help="Run read-only environment, keystore, KG, and companion diagnostics.")
+    p_doctor.set_defaults(handler=_cmd_doctor)
+
+    p_demo = subparsers.add_parser(
+        "demo",
+        help="Run the self-contained 60-second multi-source showcase in an isolated temporary directory.",
+    )
+    p_demo.add_argument(
+        "--pretty",
+        "--summary",
+        dest="pretty",
+        action="store_true",
+        help="Render a formatted executive terminal summary table instead of raw JSON.",
+    )
+    p_demo.set_defaults(handler=_cmd_demo)
 
     p_task = subparsers.add_parser("task", help="Manage tracked tasks in OmnibusStateStore.")
     task_sub = p_task.add_subparsers(dest="task_action", required=True)
@@ -122,6 +149,43 @@ def _cmd_status(args: argparse.Namespace) -> int:
         return _emit(OmnibusAPIService(store).status())
     finally:
         store.close()
+
+
+def _cmd_version(_args: argparse.Namespace) -> int:
+    print(f"omnibus-engine {__version__}")
+    return 0
+
+
+def _cmd_doctor(_args: argparse.Namespace) -> int:
+    home_path = omnibus_home()
+    data_dir = resolve_runtime_data_dir()
+    sample_vault = get_sample_vault_dir()
+    validation = validate_all_tiers()
+    kg_st = curator_status()
+    report = {
+        "ok": bool(validation["ok"]) and sample_vault.is_dir(),
+        "version": __version__,
+        "omnibus_home": str(home_path),
+        "omnibus_home_exists": home_path.is_dir(),
+        "data_dir": str(data_dir),
+        "key_backend": key_source(),
+        "sample_vault_packaged": sample_vault.is_dir(),
+        "harvester_types_count": len(list_harvester_types()),
+        "meshworks": meshworks_status(),
+        "kg_status": kg_st,
+        "kg_validation": validation,
+    }
+    _emit(report)
+    return 0 if report["ok"] else 1
+
+
+def _cmd_demo(args: argparse.Namespace) -> int:
+    report = run_demo()
+    if getattr(args, "pretty", False):
+        print(format_pretty_summary(report))
+    else:
+        _emit(report)
+    return 0 if report.get("ok") else 1
 
 
 def _cmd_task_list(args: argparse.Namespace) -> int:

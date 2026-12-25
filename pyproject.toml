@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omnibus-engine"
-version = "2.2.0"
+version = "2.3.0"
 description = "Omnibus — Governed multi-tier Knowledge Graph, hierarchical skill override plane, Bell-LaPadula MLS lattice, and local Obsidian vault harvester."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -45,8 +45,8 @@ Issues = "https://github.com/nahallacman/omnibus/issues"
 Changelog = "https://github.com/nahallacman/omnibus/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-# NOTE: Optional companion `meshworks` is intentionally NOT declared as a PyPI extra
-# because it is distributed via tagged GitHub releases (not PyPI), preventing dependency confusion.
+# NOTE: Optional companion `meshworks` (`pip install meshworks`) is intentionally kept decoupled
+# from core `omnibus-engine` dependencies and extras so standalone installs stay dependency-minimal.
 server = [
     "fastapi>=0.115,<1",
     "uvicorn>=0.32,<1",
@@ -75,6 +75,11 @@ where = ["src"]
 include = ["omnibus_engine*"]
 
 [tool.setuptools.package-data]
+"omnibus_engine.data" = [
+    "sample_vault/*.md",
+    "sample_vault/*/*.md",
+    "sample_vault/.obsidian/*.json",
+]
 "omnibus_engine.mcp" = ["assets/*.html"]
 "omnibus_engine.plugin_bundle" = [
     "*.json",

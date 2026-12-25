@@ -111,13 +111,34 @@ def handle_omnibus_route_local(
     )
 
 
+def build_route_metric_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """Extract structured System-1 router fields for ``omnibus_metrics.jsonl`` telemetry."""
+    raw_saved = payload.get("estimated_cloud_tokens_saved")
+    if raw_saved is None:
+        raw_saved = payload.get("cloud_tokens_saved", 0)
+    return {
+        "action_id": sanitize_untrusted_text(payload.get("action_id") or "", max_len=64),
+        "stage_used": sanitize_untrusted_text(payload.get("stage_used") or "unknown", max_len=40) or "unknown",
+        "blocked": bool(payload.get("blocked", False)),
+        "escalate_to_system2": bool(payload.get("escalate_to_system2", False)),
+        "llm_tokens_local": max(0, int(payload.get("llm_tokens_local", 0) or 0)),
+        "cloud_tokens_saved": max(0, int(raw_saved or 0)),
+    }
+
+
 def format_route_markdown(payload: dict[str, Any]) -> str:
     """Render concise Markdown verdict for ``omnibus_route_local``."""
     stage = sanitize_untrusted_text(payload.get("stage_used", "escalate"), max_len=40) or "escalate"
     action = sanitize_untrusted_text(payload.get("action_id") or "escalate_to_system2", max_len=64) or "escalate_to_system2"
-    conf_pct = round(float(payload.get("confidence", 0.0)) * 100.0)
-    saved = int(payload.get("estimated_cloud_tokens_saved", 0) or 0)
-    header = f"## Local System-1 Route [`{action}` | stage=`{stage}` | {conf_pct}% conf | cloud_tokens=0 | saved~{saved} tok]"
+    conf_pct = round(float(payload.get("confidence", 0.0) or 0.0) * 100.0)
+    saved = max(0, int(payload.get("estimated_cloud_tokens_saved", 0) or 0))
+    local_tokens = max(0, int(payload.get("llm_tokens_local", 0) or 0))
+    blocked_tag = " [BLOCKED]" if payload.get("blocked") else ""
+    local_tag = f" | local_tokens={local_tokens}" if local_tokens > 0 else ""
+    header = (
+        f"## Local System-1 Route{blocked_tag} "
+        f"[`{action}` | stage=`{stage}` | {conf_pct}% conf | cloud_tokens=0{local_tag} | saved~{saved} tok]"
+    )
     safe_summary = sanitize_untrusted_text(payload.get("summary") or "", max_len=600)
     lines = [header, frame_untrusted_excerpt(safe_summary) if safe_summary else ""]
     if payload.get("escalate_to_system2"):
@@ -129,6 +150,7 @@ def format_route_markdown(payload: dict[str, Any]) -> str:
 __all__ = [
     "ALLOWED_ACTION_IDS",
     "ROUTE_TOOL_DEFINITION",
+    "build_route_metric_fields",
     "format_route_markdown",
     "handle_omnibus_route_local",
 ]

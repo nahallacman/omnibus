@@ -44,8 +44,10 @@ class DemoBenchmarkAndSourcesCliE2ETest(unittest.TestCase):
         self.assertEqual(len(s1["scenarios"]), 4)
 
         # Verify pretty summary formatting covers sources, nodes/edges, token savings, and System-1 Q&A.
+        from omnibus_engine import __version__
+
         pretty = demo_mod.format_pretty_summary(report)  # type: ignore[attr-defined]
-        self.assertIn("OMNIBUS v2.0 -- 60-SECOND WORK SHOWCASE", pretty)
+        self.assertIn(f"OMNIBUS v{__version__} -- 60-SECOND WORK SHOWCASE", pretty)
         self.assertIn("work-4layer-git", pretty)
         self.assertIn("sample-obsidian", pretty)
         self.assertIn("Tokens Saved Per Lookup", pretty)
@@ -58,6 +60,42 @@ class DemoBenchmarkAndSourcesCliE2ETest(unittest.TestCase):
         self.assertFalse(parser.parse_args([]).pretty)
         self.assertTrue(parser.parse_args(["--pretty"]).pretty)
         self.assertTrue(parser.parse_args(["--summary"]).pretty)
+
+    def test_omnibus_demo_cli_and_pretty_isolated_without_mutating_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sentinel_home = Path(tmp) / "untouched-home"
+            sentinel_home.mkdir()
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(SRC_DIR),
+                "OMNIBUS_HOME": str(sentinel_home),
+                "OMNIBUS_DATA_DIR": str(sentinel_home / "data"),
+            }
+            json_proc = subprocess.run(
+                [sys.executable, "-m", "omnibus_engine.cli.main", "demo"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(json_proc.returncode, 0, msg=f"stderr={json_proc.stderr}\nstdout={json_proc.stdout}")
+            parsed = json.loads(json_proc.stdout)
+            self.assertTrue(parsed["ok"])
+            self.assertGreater(parsed["token_savings_comparison"]["token_reduction_pct"], 95.0)
+            self.assertEqual(list(sentinel_home.iterdir()), [], "omnibus demo must never mutate configured OMNIBUS_HOME")
+
+            pretty_proc = subprocess.run(
+                [sys.executable, "-m", "omnibus_engine.cli.main", "demo", "--pretty"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(pretty_proc.returncode, 0, msg=f"stderr={pretty_proc.stderr}\nstdout={pretty_proc.stdout}")
+            self.assertIn("OVERALL: PASS", pretty_proc.stdout)
+            self.assertEqual(list(sentinel_home.iterdir()), [], "omnibus demo --pretty must never mutate configured OMNIBUS_HOME")
 
     def test_demo_quickstart_cli_json_default_and_pretty_subprocess(self) -> None:
         script = REPO_ROOT / "scripts" / "demo_quickstart.py"

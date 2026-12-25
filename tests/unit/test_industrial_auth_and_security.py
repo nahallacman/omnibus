@@ -297,6 +297,7 @@ class IndustrialAuthAndSecurityTest(unittest.TestCase):
     def test_fastapi_rbac_clearance_clamping_openapi_auth_and_non_loopback_guard(self) -> None:
         if importlib.util.find_spec("fastapi") is None:
             self.skipTest("fastapi optional [server] extra not installed")
+
         _, verifier = self._build_jwks_and_verifier(issuer="https://idp.example.org", audience="omnibus-api")
         policy = AuthzPolicy(
             group_clearances={

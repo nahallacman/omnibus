@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import io
 import json
@@ -594,6 +595,159 @@ class TestTier2GitHubWorkflowsSecurity(unittest.TestCase):
         self.assertIn("pypi.org/pypi/omnibus-engine/", dist_text)
         self.assertNotIn("git tag -f", dist_text)
         self.assertNotIn("https://${PLUGIN_DIST_TOKEN}", dist_text)
+
+    def test_publish_pypi_installs_server_test_deps_with_isolated_smoke_venv(self) -> None:
+        pypi_doc = yaml.safe_load((REPO_ROOT / ".github/workflows/publish-pypi.yml").read_text(encoding="utf-8"))
+        steps = pypi_doc["jobs"]["build-and-smoke"]["steps"]
+
+        install_idx: int | None = None
+        verify_idx: int | None = None
+        smoke_step: dict[str, Any] | None = None
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            name = str(step.get("name") or "")
+            run_text = str(step.get("run") or "")
+            if name == "Install core test dependencies and pinned packaging tools":
+                install_idx = idx
+            if "scripts/ci_verify.py" in run_text:
+                verify_idx = idx
+            if name == "Clean-wheel smoke test outside repository checkout":
+                smoke_step = step
+
+        self.assertIsNotNone(install_idx, "Missing dependency install step in publish-pypi.yml")
+        self.assertIsNotNone(verify_idx, "Missing ci_verify.py step in publish-pypi.yml")
+        self.assertIsNotNone(smoke_step, "Missing clean-wheel smoke step in publish-pypi.yml")
+        assert install_idx is not None and verify_idx is not None and smoke_step is not None
+        self.assertLess(install_idx, verify_idx, "Server test deps must be installed before ci_verify.py")
+
+        install_run = str(steps[install_idx].get("run") or "")
+        self.assertIn('"fastapi>=0.115,<1"', install_run)
+        self.assertIn('"pydantic>=2.9,<3"', install_run)
+
+        smoke_run = str(smoke_step.get("run") or "")
+        self.assertIn("/tmp/omnibus-wheel-smoke/venv", smoke_run)
+        self.assertIn('/tmp/omnibus-wheel-smoke/venv/bin/python -m pip install "${WHEEL_PATH}"', smoke_run)
+        for line in smoke_run.splitlines():
+            if "/tmp/omnibus-wheel-smoke/venv" in line and "pip install" in line:
+                self.assertNotIn("fastapi", line.lower())
+                self.assertNotIn("pydantic", line.lower())
+                self.assertNotIn("[server]", line.lower())
+                self.assertNotIn("[full]", line.lower())
+
+    def test_all_unit_tests_calling_create_app_guard_optional_fastapi(self) -> None:
+        unit_dir = REPO_ROOT / "tests" / "unit"
+        guarded_methods: list[str] = []
+
+        def _is_find_spec_fastapi_call(expr: ast.AST) -> bool:
+            return any(
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "find_spec"
+                and sub.args
+                and isinstance(sub.args[0], ast.Constant)
+                and sub.args[0].value == "fastapi"
+                for sub in ast.walk(expr)
+            )
+
+        def _unguarded_create_app_lines(stmt: ast.AST, *, guarded_scope: bool = False) -> list[int]:
+            if isinstance(stmt, ast.If) and _is_find_spec_fastapi_call(stmt.test):
+                # Recognize `if find_spec("fastapi") is not None: ... create_app(...)`
+                # as well as `if find_spec("fastapi") is None: ... else: create_app(...)`.
+                if any(isinstance(op, ast.IsNot) for op in ast.walk(stmt.test)):
+                    unguarded = []
+                    for sub in stmt.orelse:
+                        unguarded.extend(_unguarded_create_app_lines(sub, guarded_scope=guarded_scope))
+                    return unguarded
+                if any(isinstance(op, ast.Is) for op in ast.walk(stmt.test)):
+                    unguarded = []
+                    for sub in stmt.body:
+                        unguarded.extend(_unguarded_create_app_lines(sub, guarded_scope=guarded_scope))
+                    return unguarded
+                return []
+
+            if guarded_scope:
+                return []
+
+            lines: list[int] = []
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, ast.Call) and (
+                    (isinstance(child.func, ast.Name) and child.func.id == "create_app")
+                    or (isinstance(child.func, ast.Attribute) and child.func.attr == "create_app")
+                ):
+                    lines.append(child.lineno)
+                lines.extend(_unguarded_create_app_lines(child, guarded_scope=False))
+            return lines
+
+        for path in sorted(unit_dir.glob("test_*.py")):
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(path))
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                create_app_lines = [
+                    call.lineno
+                    for call in ast.walk(node)
+                    if isinstance(call, ast.Call)
+                    and (
+                        (isinstance(call.func, ast.Name) and call.func.id == "create_app")
+                        or (isinstance(call.func, ast.Attribute) and call.func.attr == "create_app")
+                    )
+                ]
+                if not create_app_lines:
+                    continue
+
+                skip_guard_lines: list[int] = []
+                for stmt in node.body:
+                    if not isinstance(stmt, ast.If):
+                        continue
+                    if _is_find_spec_fastapi_call(stmt.test) and any(
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "skipTest"
+                        for sub in ast.walk(stmt)
+                    ):
+                        skip_guard_lines.append(stmt.lineno)
+
+                rel = path.relative_to(REPO_ROOT).as_posix()
+                if skip_guard_lines and min(skip_guard_lines) < min(create_app_lines):
+                    guarded_methods.append(f"{rel}:{node.name}")
+                    continue
+
+                unguarded = []
+                for stmt in node.body:
+                    unguarded.extend(_unguarded_create_app_lines(stmt, guarded_scope=False))
+                self.assertEqual(
+                    unguarded,
+                    [],
+                    f"{rel}:{node.name} invokes create_app() at line(s) {unguarded} without guarding importlib.util.find_spec('fastapi')",
+                )
+                guarded_methods.append(f"{rel}:{node.name}")
+
+        self.assertGreaterEqual(len(guarded_methods), 6)
+
+        # Simulate core-only environment (fastapi absent) and confirm every guarded FastAPI test skips cleanly.
+        from tests.unit.test_industrial_auth_and_security import IndustrialAuthAndSecurityTest
+        from tests.unit.test_live_cluster_harvesters_and_api_parity import TestLiveClusterHarvestersAndApiParity
+        from tests.unit.test_private_llm_and_central_oidc import TrailingSlashOidcAndCentralModeTests
+
+        orig_find_spec = importlib.util.find_spec
+
+        def _no_fastapi_find_spec(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "fastapi":
+                return None
+            return orig_find_spec(name, *args, **kwargs)
+
+        with mock.patch("importlib.util.find_spec", side_effect=_no_fastapi_find_spec):
+            for case_cls, method_name in (
+                (IndustrialAuthAndSecurityTest, "test_fastapi_rbac_clearance_clamping_openapi_auth_and_non_loopback_guard"),
+                (TestLiveClusterHarvestersAndApiParity, "test_delegated_headers_and_fastapi_get_ask_scope_live_rts_currencies"),
+                (TrailingSlashOidcAndCentralModeTests, "test_fastapi_central_config_lease_slice_and_aead_roundtrip"),
+                (TrailingSlashOidcAndCentralModeTests, "test_central_get_slice_merges_live_graph_with_mls_filtering_and_oidc_policy"),
+            ):
+                case = case_cls(method_name)
+                with self.assertRaises(unittest.SkipTest, msg=f"{case_cls.__name__}.{method_name} did not skip"):
+                    getattr(case, method_name)()
 
 
 class TestMarketplaceHardeningInvariants(unittest.TestCase):

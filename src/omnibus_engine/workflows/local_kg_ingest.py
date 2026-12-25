@@ -181,7 +181,17 @@ def extract_knowledge_with_local_llm(
         validator = validate_loopback_llm_url
     else:
         validator = validate_llm_url_fn
-    safe_url = validator(local_llm_url)
+    if "," in str(local_llm_url or "") and not getattr(llm_caller, "_is_failover_caller", False):
+        from omnibus_engine.workflows.local_llm_failover import make_failover_llm_caller, resolve_local_llm_endpoints
+
+        eps = resolve_local_llm_endpoints(
+            local_llm_url, local_llm_model, default_model=DEFAULT_LOCAL_INGEST_MODEL, validate_llm_url_fn=validator,
+        )
+        safe_url = eps[0].url
+        local_llm_model = eps[0].model
+        llm_caller = make_failover_llm_caller(eps, base_caller=llm_caller, validate_llm_url_fn=validator)
+    else:
+        safe_url = validator(local_llm_url)
 
     scrubbed, _ = redact_sensitive_text(str(raw_text or "").strip())
     escaped = _UNTRUSTED_INPUT_TAG_RE.sub(lambda m: f"&lt;{m.group(1)}untrusted-input&gt;", scrubbed[:1500])
@@ -271,21 +281,40 @@ def ingest_from_text(
     llm_tokens_local = 0
     refined: dict[str, Any] = {}
     raw_llm_url = str(local_llm_url or "").strip()
-    if raw_llm_url.lower() == "auto":
-        from omnibus_engine.workflows.local_action_router import resolve_default_local_llm
-
-        raw_llm_url, eff_model = resolve_default_local_llm(
-            "auto", local_llm_model, default_model=DEFAULT_LOCAL_INGEST_MODEL
-        )
     if raw_llm_url:
-        refined, llm_tokens_local = extract_knowledge_with_local_llm(
-            raw_text,
-            local_llm_url=raw_llm_url,
-            local_llm_model=eff_model,
-            llm_caller=llm_caller,
+        from omnibus_engine.workflows.local_llm_failover import (
+            has_failover_config,
+            make_failover_llm_caller,
+            resolve_local_llm_endpoints,
+        )
+
+        endpoints = resolve_local_llm_endpoints(
+            raw_llm_url,
+            local_llm_model,
+            default_model=DEFAULT_LOCAL_INGEST_MODEL,
             validate_llm_url_fn=validate_llm_url_fn,
         )
-        used_local_llm = bool(refined)
+        if endpoints:
+            eff_model = endpoints[0].model
+            use_failover = (
+                (len(endpoints) > 1 or has_failover_config(local_llm_url=raw_llm_url) or bool(endpoints[0].token_env))
+                and not getattr(llm_caller, "_is_failover_caller", False)
+            )
+            eff_caller = (
+                make_failover_llm_caller(
+                    endpoints, base_caller=llm_caller, validate_llm_url_fn=validate_llm_url_fn,
+                )
+                if use_failover
+                else llm_caller
+            )
+            refined, llm_tokens_local = extract_knowledge_with_local_llm(
+                raw_text,
+                local_llm_url=endpoints[0].url,
+                local_llm_model=eff_model,
+                llm_caller=eff_caller,
+                validate_llm_url_fn=validate_llm_url_fn,
+            )
+            used_local_llm = bool(refined)
 
     eff_title = title.strip() or refined.get("title") or parsed["title"]
     eff_summary = summary.strip() or refined.get("summary") or parsed["summary"]

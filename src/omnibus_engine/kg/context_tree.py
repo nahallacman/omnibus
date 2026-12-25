@@ -20,7 +20,7 @@ def _load_mw_decision_tree() -> Any:
 
         raise MeshworksNotInstalledError(
             "Optional companion package 'meshworks' (>=2.0) is required for decision-tree routing. "
-            'Install with `pip install "omnibus-engine[meshworks]"`.'
+            "Install with `pip install meshworks`."
         ) from exc
 
 

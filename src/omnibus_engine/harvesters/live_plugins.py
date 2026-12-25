@@ -11,6 +11,7 @@ from urllib.error import URLError
 from urllib.parse import quote, urlencode
 
 from omnibus_engine.security.harness_guard import GitAndEgressGuard
+from omnibus_engine.security.path_and_dlp_guards import redact_sensitive_text, sanitize_untrusted_text
 
 HttpFetcher = Callable[[str, dict[str, str], ssl.SSLContext | None, float], tuple[int, bytes]]
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
@@ -81,10 +82,17 @@ def harvest_prometheus_live(
     k_meta = dict(k8s_nodes_meta or {})
     w_map = dict(workloads_map or {})
     warnings: list[str] = []
+    auth_error_code: int | None = None
 
     def _prom_query(expr: str) -> list[dict[str, Any]]:
+        nonlocal auth_error_code
+        if auth_error_code is not None:
+            return []
         url = f"{api_url}/api/v1/query?{urlencode({'query': expr})}"
         code, doc = _safe_get_json(url, headers, ssl_ctx, fetcher, guard)
+        if code in {401, 403}:
+            auth_error_code = code
+            return []
         if code < 200 or code >= 300 or not isinstance(doc, Mapping):
             return []
         res = (doc.get("data") or {}).get("result") if isinstance(doc.get("data"), Mapping) else []
@@ -153,6 +161,9 @@ def harvest_prometheus_live(
     )
     if t_hits == 0 and not cfg.get("gpu_temp_query"):
         _collect("max by (node,instance) (nvidia_smi_temperature_gpu)", "gpu_temp_c")
+
+    if auth_error_code is not None:
+        return [], [], {"hosts_measured": 0, "gpu_hosts_measured": 0, "firing_alerts_count": 0}, [f"prometheus_auth_required:{auth_error_code}"]
 
     nodes_out: list[dict[str, Any]] = []
     edges_out: list[dict[str, Any]] = []
@@ -240,6 +251,8 @@ def harvest_prometheus_live(
                     target_id = f"k8s-node-{_slug(n_ips[inst_ip])}"
             if target_id:
                 edges_out.append({"source": target_id, "target": aid, "relation": "firing_alert"})
+    elif a_code in {401, 403}:
+        return [], [], {"hosts_measured": 0, "gpu_hosts_measured": 0, "firing_alerts_count": 0}, [f"prometheus_auth_required:{a_code}"]
     elif a_code not in (0, 200):
         warnings.append(f"prometheus_alerts_http_{a_code}")
 
@@ -285,11 +298,18 @@ def harvest_gitlab_live(
         p_code, p_data = _safe_get_json(f"{api_url}/projects/{enc}/pipelines?per_page=1", headers, ssl_ctx, fetcher, guard)
         p_status = "unknown"
         p_web = ""
+        p_ref = ""
+        p_sha = ""
         if p_code == 200 and isinstance(p_data, list) and p_data and isinstance(p_data[0], Mapping):
             p_status = str(p_data[0].get("status") or "unknown").lower()
             p_web = str(p_data[0].get("web_url") or "")
+            raw_ref, _ = redact_sensitive_text(p_data[0].get("ref") or "")
+            p_ref = sanitize_untrusted_text(raw_ref, max_len=80)
+            raw_sha = str(p_data[0].get("sha") or "").strip()
+            p_sha = sanitize_untrusted_text(raw_sha[:8], max_len=8) if raw_sha else ""
 
         open_mrs = 0
+        open_mr_titles: list[str] = []
         if tok:
             m_code, m_data = _safe_get_json(
                 f"{api_url}/projects/{enc}/merge_requests?state=opened&per_page=20", headers, ssl_ctx, fetcher, guard
@@ -297,6 +317,18 @@ def harvest_gitlab_live(
             if m_code == 200 and isinstance(m_data, list):
                 open_mrs = len(m_data)
                 open_mrs_total += open_mrs
+                for mr_item in m_data:
+                    if not isinstance(mr_item, Mapping):
+                        continue
+                    raw_title = str(mr_item.get("title") or "").strip()
+                    if not raw_title:
+                        continue
+                    redacted_title, _ = redact_sensitive_text(raw_title)
+                    clean_title = sanitize_untrusted_text(redacted_title, max_len=120)
+                    if clean_title:
+                        open_mr_titles.append(clean_title)
+                    if len(open_mr_titles) >= 5:
+                        break
 
         proj_id = f"proj-{_slug(proj)}"
         ci_id = f"test-ci-{_slug(proj)}"
@@ -309,7 +341,13 @@ def harvest_gitlab_live(
             "summary": f"GitLab repo {proj} | pipeline={p_status} | open_mrs={open_mrs}",
             "primary_url": web_url,
             "source_system": "gitlab_direct",
-            "metrics": {"open_mrs": open_mrs, "pipeline_status": p_status},
+            "metrics": {
+                "open_mrs": open_mrs,
+                "pipeline_status": p_status,
+                "pipeline_ref": p_ref,
+                "pipeline_sha": p_sha,
+                "open_mr_titles": open_mr_titles,
+            },
         })
         ver_state = "VERIFIED_PASS" if p_status == "success" else ("FAILED" if p_status in {"failed", "canceled"} else "UNVERIFIED_NOT_RUN")
         nodes.append({
@@ -347,11 +385,16 @@ def harvest_harbor_live(
     headers = {"Accept": "application/json", **({"Authorization": f"Bearer {tok}"} if tok else {})}
     projects = [str(p).strip() for p in (cfg.get("projects") or ("platform",)) if str(p).strip()]
     h_code, h_doc = _safe_get_json(f"{api_url}/health", headers, ssl_ctx, fetcher, guard)
+    if h_code in {401, 403}:
+        return [], [f"harbor_auth_required:{h_code}"]
     healthy = h_code == 200 and (not isinstance(h_doc, Mapping) or str(h_doc.get("status") or "healthy").lower() == "healthy")
     nodes: list[dict[str, Any]] = []
     warnings: list[str] = [] if h_code == 200 else [f"harbor_health_http_{h_code}"]
     for proj in projects:
         p_code, p_doc = _safe_get_json(f"{api_url}/projects?name={quote(proj, safe='')}", headers, ssl_ctx, fetcher, guard)
+        if p_code in {401, 403}:
+            warnings.append(f"harbor_auth_required:{proj}:{p_code}")
+            continue
         repo_count = 0
         if p_code == 200 and isinstance(p_doc, list):
             for item in p_doc:

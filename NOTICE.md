@@ -36,9 +36,9 @@ This repository distributes **Omnibus** (`omnibus-engine`), the Knowledge, Skill
 | `pydantic` | `server`, `full` | `>=2.9,<3` | MIT |
 | `psycopg[binary]` | `postgres` | `>=3.2,<4` | **LGPL-3.0-only** |
 
-### Optional Companion (Installed from Tagged GitHub Release — Not PyPI)
+### Optional Companion (Decoupled PyPI Package)
 | Package | Distribution Source | License |
 | :--- | :--- | :--- |
-| `meshworks` (`>=2.0`) | Tagged GitHub release (`pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1"`) — intentionally omitted from `pyproject.toml` PyPI extras to prevent dependency confusion | Apache-2.0 |
+| `meshworks` (`>=2.0`) | Optional companion (`pip install meshworks` on PyPI or tagged GitHub release) — intentionally decoupled from `pyproject.toml` core dependencies and extras | Apache-2.0 |
 
 > **LGPL-3.0-only Notice (`postgres` extra):** `psycopg[binary]` is strictly optional and is **not** installed with default `omnibus-engine` or Tier 2 Antigravity plugin installs. If you enable the optional `omnibus-engine[postgres]` extra and redistribute combined binaries, containers, or packages containing `psycopg[binary]`, you must satisfy the **LGPL-3.0-only** copyleft notice, copyright/license inclusion, and library-replacement/source-availability obligations for `psycopg` and its bundled native libraries.

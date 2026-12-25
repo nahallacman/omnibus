@@ -69,7 +69,7 @@ _PROMPT_PIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "pip_install_omnibus",
         re.compile(
-            r'(pip install "git\+https://github\.com/nahallacman/omnibus\.git@v)\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?(")',
+            r'(pip install "omnibus-engine==)\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?(")',
         ),
     ),
 )

@@ -7,11 +7,14 @@ import os
 import platform
 from typing import Any
 
+from omnibus_engine.integrations import meshworks_client
 from omnibus_engine.platform.adapter import get_platform_adapter
 
 
 def probe_local_accelerators() -> dict[str, Any]:
     """Report deterministic host architecture, CPU count, and recommended local tier."""
+    if meshworks_client.has_meshworks_submodule("mw_npu_probe"):
+        return meshworks_client.probe_local_accelerators()
     adapter = get_platform_adapter()
     arch = platform.machine().lower() or "unknown"
     cpu_count = os.cpu_count() or 1

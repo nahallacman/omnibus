@@ -129,7 +129,7 @@ Omnibus dynamically compiles an acyclic **System-1 Decision Tree** (`src/omnibus
   - MCP tool: `omnibus_ask(question="What breaks if payments-api restarts?", limit=6)` (plus upgraded natural-language `omnibus_query`).
   - CLI command: `omnibus kg ask "How do we rotate TLS certs for payments?"`
 - **Optional Upgrades:**
-  - Automatically enriches parameters and incident triage playbooks when optional `meshworks` is installed (`pip install "omnibus-engine[meshworks]"`), while running 100% standalone without it.
+  - Automatically enriches parameters and incident triage playbooks when optional `meshworks` is installed (`pip install meshworks`), while running 100% standalone without it.
   - Pluggable System-1 scorer hook (`register_predicate_scorer(fn)`) allows teams to attach an optional local or enterprise small classifier only for ambiguous high-entropy queries (`H(p) >= 0.85`).
 - **Backstage / ASGI HTTP API (`pip install "omnibus-engine[server]"`):**
   - `GET /api/v1/harvesters` — Active registered plugin types and status.

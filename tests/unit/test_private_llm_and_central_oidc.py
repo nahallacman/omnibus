@@ -202,6 +202,7 @@ class TrailingSlashOidcAndCentralModeTests(unittest.TestCase):
     def test_fastapi_central_config_lease_slice_and_aead_roundtrip(self) -> None:
         if importlib.util.find_spec("fastapi") is None:
             self.skipTest("fastapi optional [server] extra not installed")
+
         from tests._asgi_client import ASGIClient
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -358,6 +359,7 @@ class TrailingSlashOidcAndCentralModeTests(unittest.TestCase):
     def test_central_get_slice_merges_live_graph_with_mls_filtering_and_oidc_policy(self) -> None:
         if importlib.util.find_spec("fastapi") is None:
             self.skipTest("fastapi optional [server] extra not installed")
+
         from tests._asgi_client import ASGIClient
 
         priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -431,6 +433,30 @@ class TrailingSlashOidcAndCentralModeTests(unittest.TestCase):
                     self.assertEqual(sync_res["manifest"]["clearance"]["rank"], 30)
             finally:
                 store.close()
+
+    def test_ci_verify_isolated_unit_test_env_strips_and_restores_ambient_llm_vars(self) -> None:
+        import importlib.util
+
+        ci_verify_path = Path(__file__).resolve().parents[2] / "scripts" / "ci_verify.py"
+        spec = importlib.util.spec_from_file_location("omnibus_ci_verify_env_test", ci_verify_path)
+        assert spec is not None and spec.loader is not None
+        ci_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci_mod)
+
+        ambient = {
+            "OMNIBUS_ALLOWED_PRIVATE_LLM_HOSTS": "llm.example.internal",
+            "OMNIBUS_LOCAL_LLM_URL": "https://llm.example.internal/v1",
+            "OMNIBUS_LOCAL_LLM_MODEL": "phi4-mini:3.8b",
+            "OMNIBUS_LOCAL_LLM_TOKEN_ENV": "DUMMY_LLM_TOKEN",
+            "OMNIBUS_LOCAL_LLM_CA_FILE": "/tmp/example-ca.crt",
+        }
+        with patch.dict(os.environ, ambient, clear=False):
+            with ci_mod._isolated_unit_test_env():
+                for key in ambient:
+                    self.assertNotIn(key, os.environ)
+                os.environ["OMNIBUS_LOCAL_LLM_URL"] = "http://127.0.0.1:11434"
+            for key, expected in ambient.items():
+                self.assertEqual(os.environ.get(key), expected)
 
 
 if __name__ == "__main__":

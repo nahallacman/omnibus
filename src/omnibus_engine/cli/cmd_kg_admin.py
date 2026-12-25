@@ -114,7 +114,12 @@ def register_kg_admin_commands(kg_sub: Any) -> None:
     p_pr.set_defaults(handler=_cmd_profile)
 
     for alias in ("graphify-record", "jev-record"):
-        p_gr = kg_sub.add_parser(alias, help="Record an observation into .ai/graphify/ and optionally mirror to KG.")
+        sub_kwargs: dict[str, Any] = (
+            {"help": "Record an observation into .ai/graphify/ and optionally mirror to KG."}
+            if alias == "graphify-record"
+            else {}
+        )
+        p_gr = kg_sub.add_parser(alias, **sub_kwargs)
         p_gr.add_argument("--id", required=True, help="Observation ID.")
         p_gr.add_argument("--service", required=True, help="Implicated service or component.")
         p_gr.add_argument("--summary", required=True, help="Concise observation summary.")

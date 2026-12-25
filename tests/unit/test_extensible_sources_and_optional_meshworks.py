@@ -416,7 +416,7 @@ try:
     meshworks_client.cast_task("demo")
     raise AssertionError("Expected MeshworksNotInstalledError")
 except meshworks_client.MeshworksNotInstalledError as exc:
-    assert "omnibus-engine[meshworks]" in str(exc)
+    assert "pip install meshworks" in str(exc)
 
 print("STANDALONE_OK")
 """

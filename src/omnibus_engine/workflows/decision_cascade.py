@@ -23,6 +23,7 @@ import time
 from typing import Any, Callable, Sequence
 from urllib.error import URLError
 
+from omnibus_engine.integrations import meshworks_client
 from omnibus_engine.kg.system1_lexicon import stem_token, tokenize_natural_language
 from omnibus_engine.kg.system1_nl import evaluate_intent_predicates, extract_nl_parameters
 from omnibus_engine.platform.tier_storage import resolve_runtime_data_dir
@@ -38,6 +39,11 @@ from omnibus_engine.workflows.local_action_router import (
     detect_unsafe_or_injection_request,
     redact_router_output,
     validate_loopback_llm_url,
+)
+from omnibus_engine.workflows.local_llm_failover import (
+    has_failover_config,
+    make_failover_llm_caller,
+    resolve_local_llm_endpoints,
 )
 
 DECISION_RECEIPT_SCHEMA = "omnibus-decision-receipt/v1"
@@ -404,6 +410,26 @@ def decide_task_route(
     timeout_seconds: float = 4.0,
 ) -> dict[str, Any]:
     """Run the 4-layer Tier-0 decision cascade and return a typed ``DecisionReceipt``."""
+    has_failover = has_failover_config(local_llm_url=local_llm_url)
+    # Bypass meshworks delegation when failover is configured so local GPU failover executes locally.
+    if not has_failover and meshworks_client.has_meshworks_submodule("mw_decision_cascade"):
+        return meshworks_client.decide_task_route(
+            request,
+            clearance=clearance,
+            mls_rank=mls_rank,
+            compartments=compartments,
+            harness_pref=harness_pref,
+            query_fn=query_fn,
+            cache_path=cache_path,
+            enable_cache=enable_cache,
+            cache_threshold=cache_threshold,
+            enable_local_classifier=enable_local_classifier,
+            local_llm_url=local_llm_url,
+            local_llm_model=local_llm_model,
+            classifier_fn=classifier_fn,
+            timeout_seconds=timeout_seconds,
+            schema_version=DECISION_RECEIPT_SCHEMA,
+        )
     started = time.perf_counter()
     cleaned = re.sub(r"\s+", " ", str(request or "").strip())
     if not cleaned:
@@ -512,51 +538,61 @@ def decide_task_route(
                 started=started,
             )
 
-    # Layer 0D: optional strictly-loopback local small classifier.
+    # Layer 0D: optional strictly-loopback or allowlisted local/private small classifier with failover.
     local_tokens = 0
-    eff_url = (local_llm_url or os.environ.get("OMNIBUS_LOCAL_LLM_URL") or "").strip()
-    eff_model = (local_llm_model or os.environ.get("OMNIBUS_LOCAL_LLM_MODEL") or DEFAULT_DECISION_MODEL).strip()
-    if enable_local_classifier and (classifier_fn is not None or eff_url):
-        evaluated.append("0D_local_classifier")
-        call_url = eff_url or "http://127.0.0.1:11434"
-        try:
-            d0, toks = _classify_layer_0d(
-                cleaned,
-                local_llm_url=call_url,
-                local_llm_model=eff_model,
-                classifier_fn=classifier_fn,
-                timeout_seconds=timeout_seconds,
+    if enable_local_classifier:
+        endpoints = resolve_local_llm_endpoints(
+            local_llm_url, local_llm_model, default_model=DEFAULT_DECISION_MODEL,
+        )
+        if not endpoints and classifier_fn is not None and local_llm_url is None:
+            endpoints = resolve_local_llm_endpoints(
+                "http://127.0.0.1:11434", local_llm_model, default_model=DEFAULT_DECISION_MODEL,
             )
-            local_tokens += toks
-            if d0 is not None:
-                raw_tier = str(d0["target_tier"])
-                raw_harness = _select_harness(raw_tier, pref, suggested=str(d0.get("harness") or ""))
-                final_tier, final_harness, clamped = _apply_mls_clamp(
-                    raw_tier, raw_harness, mls_cloud_allowed=mls_cloud_allowed, harness_pref=pref,
+        if classifier_fn is not None or endpoints:
+            evaluated.append("0D_local_classifier")
+            call_url = endpoints[0].url if endpoints else "http://127.0.0.1:11434"
+            eff_model = endpoints[0].model if endpoints else (local_llm_model or DEFAULT_DECISION_MODEL)
+            eff_classifier = (
+                make_failover_llm_caller(endpoints, base_caller=classifier_fn) if endpoints else classifier_fn
+            )
+            try:
+                d0, toks = _classify_layer_0d(
+                    cleaned,
+                    local_llm_url=call_url,
+                    local_llm_model=eff_model,
+                    classifier_fn=eff_classifier,
+                    timeout_seconds=timeout_seconds,
                 )
-                saved = 4000 if final_tier == "tier_0" else (3000 if final_tier == "tier_1_local" else 0)
-                return _build_receipt(
-                    layer_resolved="0D_local_classifier",
-                    target_tier=final_tier,
-                    recommended_harness=final_harness,
-                    confidence=float(d0["confidence"]),
-                    entropy_bits=max(0.0, round(1.0 - float(d0["confidence"]), 4)),
-                    mls_rank=eff_rank,
-                    mls_clamped=clamped,
-                    action_id=d0.get("action_id"),
-                    parameters=params,
-                    context_slice=context_slice,
-                    layers_evaluated=evaluated,
-                    llm_tokens_local=local_tokens,
-                    estimated_cloud_tokens_saved=saved,
-                    rationale=str(d0.get("rationale") or "local classifier route")
-                    + (" [MLS-clamped to local]" if clamped else ""),
-                    started=started,
-                )
-        except PermissionError:
-            raise
-        except (URLError, OSError, ValueError, TypeError, KeyError, IndexError, TimeoutError):
-            pass
+                local_tokens += toks
+                if d0 is not None:
+                    raw_tier = str(d0["target_tier"])
+                    raw_harness = _select_harness(raw_tier, pref, suggested=str(d0.get("harness") or ""))
+                    final_tier, final_harness, clamped = _apply_mls_clamp(
+                        raw_tier, raw_harness, mls_cloud_allowed=mls_cloud_allowed, harness_pref=pref,
+                    )
+                    saved = 4000 if final_tier == "tier_0" else (3000 if final_tier == "tier_1_local" else 0)
+                    return _build_receipt(
+                        layer_resolved="0D_local_classifier",
+                        target_tier=final_tier,
+                        recommended_harness=final_harness,
+                        confidence=float(d0["confidence"]),
+                        entropy_bits=max(0.0, round(1.0 - float(d0["confidence"]), 4)),
+                        mls_rank=eff_rank,
+                        mls_clamped=clamped,
+                        action_id=d0.get("action_id"),
+                        parameters=params,
+                        context_slice=context_slice,
+                        layers_evaluated=evaluated,
+                        llm_tokens_local=local_tokens,
+                        estimated_cloud_tokens_saved=saved,
+                        rationale=str(d0.get("rationale") or "local classifier route")
+                        + (" [MLS-clamped to local]" if clamped else ""),
+                        started=started,
+                    )
+            except PermissionError:
+                raise
+            except (URLError, OSError, ValueError, TypeError, KeyError, IndexError, TimeoutError):
+                pass
 
     # Deterministic complexity heuristic fallback (air-gap safe).
     evaluated.append("0B_fallback_heuristic")

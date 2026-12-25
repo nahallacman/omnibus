@@ -10,6 +10,7 @@ import stat
 import subprocess
 from typing import Any, Callable, Sequence
 
+from omnibus_engine.integrations import meshworks_client
 from omnibus_engine.kg.curator import ask_unified_knowledge
 from omnibus_engine.security.mls_lattice import SecurityLabel
 from omnibus_engine.security.path_and_dlp_guards import (
@@ -71,6 +72,9 @@ def _redact_nested(value: Any) -> Any:
 def _is_symlink_or_junction(path: Path) -> bool:
     """Return True if ``path`` is a symlink or Windows NTFS directory junction (Python 3.11+ safe)."""
     return bool(path.is_symlink() or is_junction_path_compat(path))
+
+
+_ORIG_IS_SYMLINK_OR_JUNCTION = _is_symlink_or_junction
 
 
 def _is_within_any_root(candidate: Path, roots: Sequence[Path]) -> bool:
@@ -310,60 +314,44 @@ def _run_git(repo: Path, args: list[str], *, timeout_sec: float = 15.0) -> dict[
     if os.devnull != "/dev/null":
         hooks_flags = ["-c", "core.hooksPath=/dev/null", "-c", f"core.hooksPath={os.devnull}"]
     cmd = [
-        "git",
-        "-C",
-        str(repo),
-        "-c", "core.fsmonitor=false",
-        *hooks_flags,
-        "-c", "protocol.ext.allow=never",
-        "-c", "protocol.file.allow=never",
-        "-c", "protocol.git.allow=never",
-        "-c", "core.gitProxy=",
-        "-c", "merge.verifySignatures=false",
-        "-c", "gpg.program=false",
-        "-c", "gpg.ssh.program=false",
-        "-c", "core.alternateRefsCommand=",
-        "-c", "credential.helper=",
-        "-c", "core.askPass=",
-        "-c", "core.sshCommand=false",
-        *args,
+        "git", "-C", str(repo), "-c", "core.fsmonitor=false", *hooks_flags,
+        "-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never",
+        "-c", "protocol.git.allow=never", "-c", "core.gitProxy=",
+        "-c", "merge.verifySignatures=false", "-c", "gpg.program=false",
+        "-c", "gpg.ssh.program=false", "-c", "core.alternateRefsCommand=",
+        "-c", "credential.helper=", "-c", "core.askPass=", "-c", "core.sshCommand=false", *args,
     ]
-    env = _build_safe_git_env()
     try:
         proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            timeout=timeout_sec,
-            check=False,
-            shell=False,
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=_build_safe_git_env(), timeout=timeout_sec, check=False, shell=False,
         )
     except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "returncode": 124,
-            "stdout": "",
-            "stderr": f"git command timed out after {timeout_sec:.1f}s",
-            "error_code": "GIT_TIMEOUT",
-        }
+        return {"ok": False, "returncode": 124, "stdout": "", "stderr": f"git command timed out after {timeout_sec:.1f}s", "error_code": "GIT_TIMEOUT"}
     except FileNotFoundError:
-        return {
-            "ok": False,
-            "returncode": 127,
-            "stdout": "",
-            "stderr": "git executable not found on PATH",
-            "error_code": "GIT_NOT_FOUND",
-        }
-    return {
-        "ok": int(proc.returncode) == 0,
-        "returncode": int(proc.returncode),
-        "stdout": (proc.stdout or "").strip(),
-        "stderr": (proc.stderr or "").strip(),
-        "error_code": None,
-    }
+        return {"ok": False, "returncode": 127, "stdout": "", "stderr": "git executable not found on PATH", "error_code": "GIT_NOT_FOUND"}
+    return {"ok": int(proc.returncode) == 0, "returncode": int(proc.returncode), "stdout": (proc.stdout or "").strip(), "stderr": (proc.stderr or "").strip(), "error_code": None}
+
+
+_ORIG_RUN_GIT = _run_git
+
+
+def _can_delegate_executors() -> bool:
+    # Preserve monkeypatch hooks used by unit tests targeting _run_git or _is_symlink_or_junction.
+    return bool(
+        meshworks_client.has_meshworks_submodule("mw_local_executors")
+        and _is_symlink_or_junction is _ORIG_IS_SYMLINK_OR_JUNCTION
+        and _run_git is _ORIG_RUN_GIT
+    )
+
+
+def _omnibus_kg_ask_cb(query: str, limit: int = 6, clearance: SecurityLabel | None = None) -> dict[str, Any]:
+    return ask_unified_knowledge(query, limit=limit, clearance=clearance) if clearance is not None else ask_unified_knowledge(query, limit=limit)
+
+
+def _omnibus_kg_ingest_cb(**kwargs: Any) -> dict[str, Any]:
+    from omnibus_engine.workflows.local_kg_ingest import execute_local_kg_ingest
+    return execute_local_kg_ingest(**kwargs)
 
 
 def _git_exec_error(action_label: str, repo: Path, git_res: dict[str, Any]) -> dict[str, Any]:
@@ -445,6 +433,22 @@ def execute_allowlisted_action(
     clearance: SecurityLabel | None = None,
 ) -> dict[str, Any]:
     """Execute one strictly allowlisted, parameterized action with shell=False and DLP scrubbing."""
+    # Keep GitLab API CI status lookup on Omnibus fallback when no custom fetcher is passed.
+    needs_gitlab_ci = (
+        action_id == "ci_pipeline_status" and not dry_run and ci_status_fetcher is None
+        and bool((os.environ.get("OMNIBUS_GITLAB_API_URL") or os.environ.get("GITLAB_BASE_URL") or "").strip())
+        and bool(str(project_id or os.environ.get("OMNIBUS_DEFAULT_CI_PROJECT", "")).strip())
+    )
+    if _can_delegate_executors() and not needs_gitlab_ci:
+        return meshworks_client.execute_allowlisted_action(
+            action_id, request_text=request_text, repo_path=repo_path, allowed_repos=allowed_repos,
+            params=params, allow_mutating=allow_mutating, dry_run=dry_run, project_id=project_id,
+            branch=branch, log_text=log_text, log_file=log_file, ci_status_fetcher=ci_status_fetcher,
+            ci_failed_log_fetcher=ci_failed_log_fetcher, kg_ask_fn=_omnibus_kg_ask_cb,
+            kg_ingest_fn=_omnibus_kg_ingest_cb, local_llm_url=local_llm_url,
+            local_llm_model=local_llm_model, llm_caller=llm_caller,
+            validate_llm_url_fn=validate_llm_url_fn, clearance=clearance,
+        )
     if action_id not in ALLOWED_ACTION_IDS:
         raise PermissionError(f"ACTION_NOT_ALLOWLISTED: '{action_id}'")
     # Fail closed if a local_llm_url is provided without an explicit URL validator callback.

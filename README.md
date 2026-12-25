@@ -57,7 +57,7 @@ flowchart LR
 | **Bell-LaPadula MLS Lattice & Storage Isolation** | Enforces `(rank 0-100, compartments)` dominance across nodes and skills (`src/omnibus_engine/security/mls_lattice.py`). Central sync filters slices server-side, stores ranks `< 40` in AES-256-GCM HKDF envelopes (`cryptography`), and streams ranks `>= 40` in memory only. |
 | **System-1 Decision Tree Natural-Language Q&A** | Dynamically compiles a calibrated System-1 Decision Tree (`src/omnibus_engine/kg/system1_nl.py`) directly from your harvested sources, routing natural-language questions (`omnibus_ask`, `omnibus kg ask`, and `omnibus_query`) across blast radius, incident triage, runbooks, ownership, and governance overrides with logistic-sigmoid confidence + Shannon entropy `H(p)` at **`0` LLM tokens**, fail-closed System-2 escalation hints, a pluggable `register_predicate_scorer` hook, and automatic optional `meshworks` triage enrichment. |
 | **Extensible Multi-Source Harvesters & Vault Browser** | Unifies **4-layer Git repos** (`company` < `group` < `personal` < `project .ai/`), **Obsidian vaults** (`omnibus kg vaults` + interactive Vault Browser), Markdown docs/ADRs, and ready-to-enable **Kubernetes / GitLab / Backstage** connectors behind one `HarvesterPlugin` contract + Python `omnibus.harvesters` entry points (`omnibus sources add\|sync`), tracking exact raw-corpus bytes indexed so `omnibus_metrics` proves up to `99.6%` lookup token reduction on measured corpus benchmarks. |
-| **Zero-Lock-In Multi-Host Integration** | Core capabilities run standalone (with **Meshworks optional**, installed from its tagged GitHub release via `pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1"` rather than PyPI) over **open stdio MCP**, **SEP-1865 MCP App UI**, and **auto-detecting stdlib hooks** (`omnibus-hook --format auto\|generic\|claude-code\|cursor\|antigravity`). Thin adapters wire **VS Code, Cursor, Claude Code, Codex CLI, Antigravity (CLI & GUI), or standalone shells** in one command (`omnibus integrate <host>`). |
+| **Zero-Lock-In Multi-Host Integration** | Core capabilities run standalone (with **Meshworks optional**, installed separately via `pip install meshworks`) over **open stdio MCP**, **SEP-1865 MCP App UI**, and **auto-detecting stdlib hooks** (`omnibus-hook --format auto\|generic\|claude-code\|cursor\|antigravity`). Thin adapters wire **VS Code, Cursor, Claude Code, Codex CLI, Antigravity (CLI & GUI), or standalone shells** in one command (`omnibus integrate <host>`). |
 | **Multi-Replica Ready & Air-Gap Verified** | Pluggable `SQLiteStore` (WAL) and `PostgresStore` (advisory locks), pluggable `K8s TokenReview` + `OIDC JWKS` + constant-time bearer auth, Backstage `v1alpha1` YAML export, and sub-second air-gapped unit tests (`meshworks.airgap.enforce_airgap_socket_trap()`). |
 | **Tool-Repo Data Separation** | Fails closed (`TOOL_REPO_KG_WRITE_BLOCKED`) if any mutation targets a code repository—keeping real organizational knowledge outside source repos under `OMNIBUS_HOME` (`~/.omnibus`). |
 
@@ -67,14 +67,16 @@ flowchart LR
 
 ### 0. 60-Second Self-Contained Showcase (Zero Mutation to `~/.omnibus`)
 
-Run the end-to-end colleague demo against synthetic 4-layer Git repos plus the bundled [`examples/sample-vault/`](examples/sample-vault/) inside an isolated temporary `OMNIBUS_HOME`:
+Install `omnibus-engine` from PyPI and run the self-contained showcase against synthetic 4-layer Git repos plus the packaged sample vault inside an isolated temporary `OMNIBUS_HOME` (no `git clone` required):
 
 ```bash
+pip install omnibus-engine
+
 # Crisp executive terminal summary table for live demos
-python scripts/demo_quickstart.py --pretty
+omnibus demo --pretty
 
 # Or emit the full machine-readable JSON proof
-python scripts/demo_quickstart.py
+omnibus demo
 ```
 
 In under a second, the showcase proves:
@@ -87,36 +89,42 @@ See [docs/DEMO_WALKTHROUGH.md](docs/DEMO_WALKTHROUGH.md) for the full interactiv
 
 ### 1. Local Standalone Mode (Python `>= 3.11`)
 
-Core Omnibus installs standalone from standard PyPI dependencies alone (`pip install -e .` for CLI/MCP/hooks, or `pip install -e ".[server]"` to add FastAPI/Uvicorn). **Meshworks** is an optional companion distributed via tagged GitHub releases rather than PyPI (intentionally omitted from PyPI extras to prevent dependency confusion); install it via `pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1"` for model casting, System-1 triage enrichment, and air-gap benchmark extras:
+Core Omnibus installs directly from PyPI (`pip install omnibus-engine` for CLI/MCP/hooks, or `pip install "omnibus-engine[server]"` to add FastAPI/Uvicorn). **Meshworks** is an optional decoupled companion (`pip install meshworks`) adding model casting, System-1 triage enrichment, and air-gap benchmark extras:
 
 ```bash
-# Install standalone CLI, MCP server, hooks, and local harvesters
-pip install -e .
-# Optional: add FastAPI/Uvicorn API server -> pip install -e ".[server]"
-# Optional: add Meshworks from tagged GitHub release (not PyPI)
-# pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1"
+# Install standalone CLI, MCP server, hooks, and local harvesters from PyPI
+pip install omnibus-engine
+# Optional: add FastAPI/Uvicorn API server -> pip install "omnibus-engine[server]"
+# Optional: add Meshworks companion -> pip install meshworks
+
+# Verify install & run read-only diagnostics
+omnibus --version
+omnibus doctor
 
 # Bootstrap isolated local workstation storage under ~/.omnibus
 omnibus init --mode local
 
-# Register & sync sources (try examples/sample-vault immediately; add 4-layer Git repos, K8s & GitLab anytime)
+# Register & sync sources (try a local Obsidian vault, 4-layer Git repos, K8s & GitLab anytime)
 omnibus sources types
-omnibus sources add --id my-vault --type obsidian_vault --path examples/sample-vault
+omnibus sources add --id my-vault --type obsidian_vault --path /path/to/MyObsidianVault
 # Optional: add your 4-layer Git repositories alongside Obsidian
 # omnibus sources add --id work-4layer --type git_layers \
 #   --company /path/to/company-repo --group /path/to/team-repo \
 #   --personal /path/to/personal-repo --project /path/to/project-repo
 omnibus sources sync
 
-# System-1 natural-language Ask, bounded queries, 2-hop relations, OpsCryer deep links, and tier validation
+# System-1 natural-language Ask, ingest, bounded queries, 2-hop relations, OpsCryer links & validation
 omnibus kg status
 omnibus kg ask "How do we rotate TLS certs for payments?"
+omnibus kg ingest --from-text "payments-api depends on redis-cluster for idempotency keys"
 omnibus kg query "Payments Service" --limit 8
 omnibus kg relations "Payments Service" --depth 2 --open
 omnibus kg link "Payments Service" --view local_links --depth 2 --open
 omnibus kg validate
 omnibus metrics
 ```
+
+*(Contributor / editable checkout install: `git clone https://github.com/nahallacman/omnibus.git && pip install -e ".[dev]"`.)*
 
 ### 2. Discover & Harvest a Local Obsidian Vault (Personal Tier)
 
@@ -141,7 +149,7 @@ GUI MCP hosts also expose an interactive **Vault Browser** inside the SEP-1865 I
 All Omnibus capabilities live in the **vendor-neutral core** (`omnibus` CLI, `omnibus-mcp` open stdio MCP server, `omnibus-hook` multi-host policy engine, and `ui://omnibus/app.html` SEP-1865 UI). Generate or install a thin adapter for whichever client you use:
 
 ```bash
-pip install -e .
+pip install omnibus-engine
 omnibus init --mode local
 
 # Pick your host (zero vendor lock-in — all share the exact same core):
@@ -159,12 +167,12 @@ Inspect real measured latency, context tokens saved, overrides resolved, and blo
 
 ### 4. Run the Live API Server, Pair with OpsCryer, or Build Container
 
-Install server extras first (`pip install -e ".[server]"`), then launch the hardened FastAPI/Uvicorn factory (`--factory` is required):
+Install server extras first (`pip install "omnibus-engine[server]"`), then launch the hardened FastAPI/Uvicorn factory (`--factory` is required):
 
 **POSIX (Linux / macOS — Bash):**
 
 ```bash
-pip install -e ".[server]"
+pip install "omnibus-engine[server]"
 
 # Set OMNIBUS_INCLUDE_LOCAL_TIERS=1 to merge local company/group/personal tiers (including Obsidian notes) into /api/v1/graph/catalog
 export OMNIBUS_INCLUDE_LOCAL_TIERS=1
@@ -175,7 +183,7 @@ uvicorn omnibus_engine.api.app:create_app --factory --host 127.0.0.1 --port 8091
 **Windows (PowerShell):**
 
 ```powershell
-pip install -e ".[server]"
+pip install "omnibus-engine[server]"
 $env:OMNIBUS_INCLUDE_LOCAL_TIERS = "1"
 $env:OMNIBUS_API_TOKEN = "change-me"
 uvicorn omnibus_engine.api.app:create_app --factory --host 127.0.0.1 --port 8091
@@ -236,7 +244,7 @@ The offline verification gate enforces:
 
 ## Ecosystem & Documentation
 
-- **[Meshworks](https://github.com/nahallacman/meshworks)** — Execution, model casting, and air-gap enforcement plane (optional companion installed from tagged GitHub release, not PyPI)
+- **[Meshworks](https://github.com/nahallacman/meshworks)** — Execution, model casting, and air-gap enforcement plane (optional PyPI companion: `pip install meshworks`)
 - **[OpsCryer](https://github.com/nahallacman/opscryer)** — Zero-build spatial knowledge graph and live-ops cockpit
 - [docs/DEMO_WALKTHROUGH.md](docs/DEMO_WALKTHROUGH.md) — 60-second showcase demo, interactive Obsidian Vault Browser, and OpsCryer pairing
 - [examples/sample-vault/Home.md](examples/sample-vault/Home.md) — 100% synthetic public sample Obsidian vault

@@ -24,7 +24,7 @@ def _load_mw_models() -> Any:
 
         raise MeshworksNotInstalledError(
             "Optional companion package 'meshworks' (>=2.0) is required for cast-model predump bundles. "
-            'Install with `pip install "omnibus-engine[meshworks]"`.'
+            "Install with `pip install meshworks`."
         ) from exc
 
 

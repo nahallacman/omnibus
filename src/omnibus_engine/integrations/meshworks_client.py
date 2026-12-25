@@ -11,12 +11,18 @@ from typing import Any
 _MW_SUBMODULES: dict[str, str] = {
     "mw_airgap": "meshworks.airgap",
     "mw_cast": "meshworks.cast",
+    "mw_decision_cascade": "meshworks.decision_cascade",
+    "mw_delegation_guard": "meshworks.delegation_guard",
     "mw_tree": "meshworks.decision_tree",
     "mw_golf": "meshworks.golf",
     "mw_graph": "meshworks.graph",
+    "mw_local_executors": "meshworks.local_action_executors",
+    "mw_local_router": "meshworks.local_action_router",
+    "mw_npu_probe": "meshworks.npu_probe",
     "mw_slicer": "meshworks.graph_slicer",
     "mw_models": "meshworks.models",
     "mw_security": "meshworks.security",
+    "mw_task_cast": "meshworks.task_cast",
     "mw_trainer": "meshworks.trainer",
     "mw_triage": "meshworks.triage",
     "mw_workflow": "meshworks.workflow",
@@ -35,6 +41,17 @@ def has_meshworks() -> bool:
         return False
 
 
+def has_meshworks_submodule(alias: str) -> bool:
+    """Return True iff the named optional ``meshworks`` submodule is importable."""
+    mod_name = _MW_SUBMODULES.get(alias)
+    if not mod_name or not has_meshworks():
+        return False
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except (ImportError, ValueError, ModuleNotFoundError):
+        return False
+
+
 def meshworks_status() -> dict[str, Any]:
     """Describe Meshworks availability and recommended installation command."""
     installed = has_meshworks()
@@ -43,8 +60,8 @@ def meshworks_status() -> dict[str, Any]:
         "recommended": True,
         "required_for_core_mcp": False,
         "install_hint": (
-            'pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1" '
-            "(optional companion installed from tagged GitHub release; not published on PyPI)"
+            "pip install meshworks "
+            "(optional companion package on PyPI; decoupled from core omnibus-engine)"
         ),
         "unlocked_capabilities": [
             "model_casting_and_mls_clamping",
@@ -52,6 +69,10 @@ def meshworks_status() -> dict[str, Any]:
             "operational_golf_benchmarks",
             "graph_prompt_slicing",
             "airgap_socket_trap",
+            "tier0_decision_cascade",
+            "local_action_routing",
+            "hybrid_delegation_guard",
+            "npu_accelerator_probe",
         ],
     }
 
@@ -64,10 +85,8 @@ def _require_submodule(alias: str, feature: str) -> Any:
         raise MeshworksNotInstalledError(
             f"Optional companion package 'meshworks' (>=2.0) is recommended and required for {feature}. "
             "Core Omnibus MCP, hooks, harvesters, and Knowledge Graph features work standalone. "
-            "Meshworks is not published on PyPI (the legacy `omnibus-engine[meshworks]` PyPI extra was removed "
-            "to prevent dependency confusion); install it from its tagged GitHub release: "
-            '`pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1"` '
-            "(see https://github.com/nahallacman/meshworks/releases)."
+            "Install the optional companion via `pip install meshworks` "
+            "(see https://pypi.org/project/meshworks/ or https://github.com/nahallacman/meshworks/releases)."
         ) from exc
 
 
@@ -165,21 +184,88 @@ def route_decision_tree(tree_doc: dict[str, Any], task_query: str, **kwargs: Any
     return mw_tree.route_predumped_decision_tree(tree_doc, task_query=task_query, **kwargs)
 
 
+def probe_local_accelerators(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Probe local NPU / GPU / CPU inference capabilities via ``meshworks.npu_probe``."""
+    return _require_submodule("mw_npu_probe", "local accelerator probe").probe_local_accelerators(*args, **kwargs)
+
+
+def select_safe_cast_tier(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Select an MLS-safe cast tier via ``meshworks.task_cast``."""
+    return _require_submodule("mw_task_cast", "safe cast tier selection").select_safe_cast_tier(*args, **kwargs)
+
+
+def dispatch_task_cast(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Build and optionally execute a cast envelope via ``meshworks.task_cast``."""
+    return _require_submodule("mw_task_cast", "task cast dispatch").dispatch_task_cast(*args, **kwargs)
+
+
+def decide_task_route(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Run the Tier-0 decision cascade via ``meshworks.decision_cascade``."""
+    return _require_submodule("mw_decision_cascade", "Tier-0 decision cascade").decide_task_route(*args, **kwargs)
+
+
+def route_local_action(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Route a local allowlisted operational action via ``meshworks.local_action_router``."""
+    return _require_submodule("mw_local_router", "local action routing").route_local_action(*args, **kwargs)
+
+
+def execute_allowlisted_action(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Execute one allowlisted local action via ``meshworks.local_action_executors``."""
+    return _require_submodule("mw_local_executors", "allowlisted action execution").execute_allowlisted_action(
+        *args, **kwargs
+    )
+
+
+def evaluate_pre_invocation(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Evaluate PreInvocation delegation guard via ``meshworks.delegation_guard``."""
+    return _require_submodule("mw_delegation_guard", "delegation guard").evaluate_pre_invocation(*args, **kwargs)
+
+
+def evaluate_delegation_pre_tool_use(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Evaluate PreToolUse delegation guard via ``meshworks.delegation_guard``."""
+    return _require_submodule("mw_delegation_guard", "delegation guard").evaluate_delegation_pre_tool_use(
+        *args, **kwargs
+    )
+
+
+def evaluate_delegation_post_tool_use(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Evaluate PostToolUse delegation guard via ``meshworks.delegation_guard``."""
+    return _require_submodule("mw_delegation_guard", "delegation guard").evaluate_delegation_post_tool_use(
+        *args, **kwargs
+    )
+
+
+def evaluate_stop(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Evaluate Stop delegation guard via ``meshworks.delegation_guard``."""
+    return _require_submodule("mw_delegation_guard", "delegation guard").evaluate_stop(*args, **kwargs)
+
+
 __all__ = [
     "MeshworksNotInstalledError",
     "build_graph_brief",
     "cast_task",
+    "decide_task_route",
+    "dispatch_task_cast",
+    "evaluate_delegation_post_tool_use",
+    "evaluate_delegation_pre_tool_use",
+    "evaluate_pre_invocation",
+    "evaluate_stop",
+    "execute_allowlisted_action",
     "execute_cast",
     "get_node_slice",
     "has_meshworks",
+    "has_meshworks_submodule",
     "list_model_profiles",
     "meshworks_status",
+    "probe_local_accelerators",
     "recommend_tier_for_archetype",
     "resolve_incident_triage",
     "resolve_model_profile",
     "route_decision_tree",
+    "route_local_action",
     "run_golf_benchmark",
     "run_workflow",
     "score_golf",
+    "select_safe_cast_tier",
     "spin_off_tasks",
 ]

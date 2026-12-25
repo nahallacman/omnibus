@@ -11,12 +11,12 @@ Omnibus requires **Python `>= 3.11`**. Core CLI, MCP, lifecycle hooks, MLS crypt
 
 | Install Profile | Command | Included Capabilities |
 | :--- | :--- | :--- |
-| **Standalone Core (Default)** | `pip install -e .` | `omnibus` CLI, `omnibus-mcp` stdio server + SEP-1865 UI, `omnibus-hook` guardrails, 4-layer Git & Obsidian harvesters, System-1 `0`-LLM-token Q&A, MLS lattice & AEAD envelopes, SQLite WAL store. |
-| **Central API Server** | `pip install -e ".[server]"` | Adds `fastapi`, `uvicorn`, and `pydantic` for the live HTTP/ASGI server (`create_app`), `/api/v1/ask`, OpsCryer spatial catalog, and Backstage export. |
-| **Multi-Replica PostgreSQL** | `pip install -e ".[server,postgres]"` | Adds `psycopg[binary]` v3 for horizontally scaled `replicas >= 2` deployments with PostgreSQL advisory locks. |
-| **Optional Meshworks Companion** | `pip install git+https://github.com/nahallacman/meshworks.git` | Optional companion (hosted on GitHub rather than PyPI) adding model casting (`omnibus ops cast`), System-1 triage enrichment, golf benchmarks, and `meshworks.airgap` extras. |
+| **Standalone Core (Default)** | `pip install omnibus-engine` | `omnibus` CLI, `omnibus-mcp` stdio server + SEP-1865 UI, `omnibus-hook` guardrails, 4-layer Git & Obsidian harvesters, System-1 `0`-LLM-token Q&A, MLS lattice & AEAD envelopes, SQLite WAL store. |
+| **Central API Server** | `pip install "omnibus-engine[server]"` | Adds `fastapi`, `uvicorn`, and `pydantic` for the live HTTP/ASGI server (`create_app`), `/api/v1/ask`, OpsCryer spatial catalog, and Backstage export. |
+| **Multi-Replica PostgreSQL** | `pip install "omnibus-engine[server,postgres]"` | Adds `psycopg[binary]` v3 for horizontally scaled `replicas >= 2` deployments with PostgreSQL advisory locks. |
+| **Optional Meshworks Companion** | `pip install meshworks` | Optional decoupled PyPI companion adding model casting (`omnibus ops cast`), System-1 triage enrichment, golf benchmarks, and `meshworks.airgap` extras. |
 
-> **Note on `.[full]` and `.[meshworks]`:** Because `meshworks>=2.0` is distributed via GitHub (`https://github.com/nahallacman/meshworks`) or an internal wheelhouse rather than public PyPI, install `meshworks` from GitHub first (or supply `--find-links <wheelhouse>`) before requesting `.[meshworks]` or `.[full]`.
+> **Contributor / Editable Install:** From a local source checkout, use `pip install -e .` (or `pip install -e ".[server,dev]"`). `meshworks` (`>=2.0`) remains intentionally decoupled from `omnibus-engine`'s core PyPI dependencies so standalone installs stay minimal.
 
 ### First-Time Workstation Setup
 
@@ -25,8 +25,8 @@ Omnibus keeps organizational data strictly outside tracked source repositories u
 **POSIX (Linux / macOS — Bash):**
 
 ```bash
-# 1. Install standalone core (or ".[server]" if running the local API / pairing with OpsCryer)
-pip install -e .
+# 1. Install standalone core (or "omnibus-engine[server]" if running the local API / pairing with OpsCryer)
+pip install omnibus-engine
 
 # 2. Optional: configure custom isolated home/data paths (defaults to ~/.omnibus)
 export OMNIBUS_HOME="$HOME/.omnibus"
@@ -40,8 +40,8 @@ omnibus status
 **Windows (PowerShell):**
 
 ```powershell
-# 1. Install standalone core (or ".[server]" if running the local API / pairing with OpsCryer)
-pip install -e .
+# 1. Install standalone core (or "omnibus-engine[server]" if running the local API / pairing with OpsCryer)
+pip install omnibus-engine
 
 # 2. Optional: configure custom isolated home/data paths (defaults to $HOME\.omnibus)
 $env:OMNIBUS_HOME = Join-Path $HOME ".omnibus"
@@ -137,7 +137,7 @@ omnibus metrics                                              # Empirical token s
 
 ### 3.1 Running the FastAPI / Uvicorn Live API (`omnibus_engine.api.app:create_app`)
 
-Install server dependencies first (`pip install -e ".[server]"`). Because `src/omnibus_engine/api/app.py` exposes an application factory (`create_app`), pass `--factory` when invoking `uvicorn` directly—or use `omnibus central serve`.
+Install server dependencies first (`pip install "omnibus-engine[server]"`). Because `src/omnibus_engine/api/app.py` exposes an application factory (`create_app`), pass `--factory` when invoking `uvicorn` directly—or use `omnibus central serve`.
 
 **Local Loopback Startup — POSIX (Bash):**
 
@@ -166,7 +166,7 @@ uvicorn omnibus_engine.api.app:create_app --factory --host 127.0.0.1 --port 8091
 | Deployment Topology | Extra Dependencies | Environment Configuration | Concurrency Model |
 | :--- | :--- | :--- | :--- |
 | **Single-Node / Workstation (SQLite WAL)** | Included in core | `OMNIBUS_DATA_DIR=/var/lib/omnibus/data` (or `OMNIBUS_HOME`, or `OMNIBUS_STORE_DSN=/path/to/omnibus.db`) | SQLite WAL mode with `busy_timeout`, atomic JSON/file writes. |
-| **Multi-Replica HA (`replicas >= 2`, PostgreSQL)** | `pip install -e ".[server,postgres]"` | `OMNIBUS_STORE_DSN="postgresql://omnibus:<secret>@pg.example.org:5432/omnibus"` *(also accepts Kubernetes CNPG alias `OMNIBUS_DATABASE_URL`)* | `SELECT ... FOR UPDATE`, `ON CONFLICT DO UPDATE`, `pg_try_advisory_lock` single-flight refresh locks, and shared rate-limit/event tables. |
+| **Multi-Replica HA (`replicas >= 2`, PostgreSQL)** | `pip install "omnibus-engine[server,postgres]"` | `OMNIBUS_STORE_DSN="postgresql://omnibus:<secret>@pg.example.org:5432/omnibus"` *(also accepts Kubernetes CNPG alias `OMNIBUS_DATABASE_URL`)* | `SELECT ... FOR UPDATE`, `ON CONFLICT DO UPDATE`, `pg_try_advisory_lock` single-flight refresh locks, and shared rate-limit/event tables. |
 
 Multi-worker server launch with PostgreSQL:
 
@@ -343,10 +343,10 @@ Run both verification commands locally before committing or presenting to teamma
 python scripts/ci_verify.py
 
 # 2. Live colleague showcase with formatted executive summary table (zero mutation to ~/.omnibus)
-python scripts/demo_quickstart.py --pretty
+omnibus demo --pretty
 
 # 3. Machine-readable JSON showcase + empirical MCP/hook latency & token-savings benchmark
-python scripts/demo_quickstart.py
+omnibus demo
 python scripts/benchmark_mcp_and_hooks.py
 ```
 
@@ -354,7 +354,7 @@ python scripts/benchmark_mcp_and_hooks.py
 
 ```powershell
 python scripts/ci_verify.py
-python scripts/demo_quickstart.py --pretty
+omnibus demo --pretty
 python scripts/benchmark_mcp_and_hooks.py
 ```
 

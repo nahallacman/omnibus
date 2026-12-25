@@ -365,6 +365,49 @@ class TestP1WorkflowsAndCLI(unittest.TestCase):
                 self.assertEqual(rev_res["approval"]["approved_by"], ["alice"])
                 rc, pmr_res = _run_cli(["skills", "propose-mr", "--skill-id", "demo", "--before-file", str(s1), "--after-file", str(s2)])
                 self.assertFalse(pmr_res["auto_merge_enabled"])
+
+                # Packaged sample_vault, omnibus version, and omnibus doctor
+                from omnibus_engine import __version__
+                from omnibus_engine.data import get_sample_vault_dir
+
+                sv_dir = get_sample_vault_dir()
+                self.assertTrue(sv_dir.is_dir())
+                for rel in (
+                    "Home.md",
+                    ".obsidian/app.json",
+                    "Architecture/Payments_Service.md",
+                    "Decisions/Precedence_Policy.md",
+                    "Private/Personal_Diary.md",
+                    "Runbooks/TLS_Rotation.md",
+                    "Security/MLS_Clearance_Example.md",
+                    "Security/Redaction_Proof.md",
+                ):
+                    self.assertTrue((sv_dir / rel).is_file(), f"Missing packaged sample_vault file: {rel}")
+
+                import tomllib
+
+                repo_root = Path(__file__).resolve().parents[2]
+                pp_data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+                pkg_data = pp_data["tool"]["setuptools"]["package-data"]
+                self.assertIn("omnibus_engine.data", pkg_data)
+                self.assertIn("sample_vault/.obsidian/*.json", pkg_data["omnibus_engine.data"])
+                manifest_text = (repo_root / "MANIFEST.in").read_text(encoding="utf-8")
+                self.assertIn("recursive-include src/omnibus_engine/data *", manifest_text)
+
+                v_buf = io.StringIO()
+                with contextlib.redirect_stdout(v_buf):
+                    v_rc = cli_main(["version"])
+                self.assertEqual(v_rc, 0)
+                self.assertEqual(v_buf.getvalue().strip(), f"omnibus-engine {__version__}")
+
+                os.environ["OMNIBUS_HOME"] = str(root / "doctor-home")
+                os.environ["OMNIBUS_TIERS_DIR"] = str(root / "doctor-home" / "tiers")
+                os.environ["OMNIBUS_DATA_DIR"] = str(root / "doctor-home" / "data")
+                rc, doc_res = _run_cli(["doctor"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(doc_res["ok"])
+                self.assertTrue(doc_res["sample_vault_packaged"])
+                self.assertEqual(doc_res["version"], __version__)
             finally:
                 os.environ.clear()
                 os.environ.update(old_env)

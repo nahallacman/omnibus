@@ -53,7 +53,7 @@ def register_kg_commands(subparsers: Any) -> None:
     p_q.add_argument("query", nargs="?", default="")
     p_q.add_argument("--limit", type=int, default=25)
     p_q.add_argument("--opscryer-url", default=None, help="Optional OpsCryer base URL for deep links.")
-    p_q.add_argument("--no-jev", action="store_true", help="Omit legacy Jev hints when querying.")
+    p_q.add_argument("--no-jev", action="store_true", help=argparse.SUPPRESS)
     p_q.set_defaults(handler=_cmd_kg_query)
 
     p_ask = kg_sub.add_parser(

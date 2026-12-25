@@ -247,6 +247,9 @@ class TestLiveClusterHarvestersAndApiParity(unittest.TestCase):
             self.assertEqual(graph["telemetry_summary"]["open_mrs_count"], 1)
 
     def test_delegated_headers_and_fastapi_get_ask_scope_live_rts_currencies(self) -> None:
+        if importlib.util.find_spec("fastapi") is None:
+            self.skipTest("fastapi optional [server] extra not installed")
+
         toks = extract_delegated_tokens({
             "X-Omnibus-Delegated-Token": "tok-omni",
             "X-Brain-Delegated-Token": "tok-legacy",
@@ -257,9 +260,6 @@ class TestLiveClusterHarvestersAndApiParity(unittest.TestCase):
         self.assertEqual(toks["gitlab"], "gl-1")
         self.assertEqual(toks["prometheus"], "pr-1")
         self.assertEqual(toks["backstage"], "bs-1")
-
-        if importlib.util.find_spec("fastapi") is None:
-            self.skipTest("fastapi optional [server] extra not installed")
 
         with tempfile.TemporaryDirectory() as tmp:
             store = create_store(str(Path(tmp) / "state"))

@@ -107,7 +107,7 @@ class ReleaseItAndDynamicVersionTest(unittest.TestCase):
         self.assertIn(f"Omnibus (v{__version__})", prompt_text)
         self.assertIn(f"`omnibus-engine` | `https://github.com/nahallacman/omnibus` | `v{__version__}`", prompt_text)
         self.assertIn(f"### 2. `omnibus` (`omnibus-engine`) `v{__version__}`", prompt_text)
-        self.assertIn(f'pip install "git+https://github.com/nahallacman/omnibus.git@v{__version__}"', prompt_text)
+        self.assertIn(f'pip install "omnibus-engine=={__version__}"', prompt_text)
 
         sync_mod = _load_script_module("sync_release_version.py", "omnibus_sync_release_check")
         stdout_buf = io.StringIO()
@@ -185,17 +185,17 @@ class ReleaseItAndDynamicVersionTest(unittest.TestCase):
             self.assertIn("Omnibus (v99.0.0-rc.1)", prompt_text)
             self.assertIn("`omnibus-engine` | `https://github.com/nahallacman/omnibus` | `v99.0.0-rc.1`", prompt_text)
             self.assertIn("### 2. `omnibus` (`omnibus-engine`) `v99.0.0-rc.1`", prompt_text)
-            self.assertIn('pip install "git+https://github.com/nahallacman/omnibus.git@v99.0.0-rc.1"', prompt_text)
+            self.assertIn('pip install "omnibus-engine==99.0.0-rc.1"', prompt_text)
 
             # Companion pins untouched.
-            self.assertIn("Meshworks (v2.0.1)", prompt_text)
-            self.assertIn("and OpsCryer (v2.1.0) releases.", prompt_text)
-            self.assertIn("`meshworks` | `https://github.com/nahallacman/meshworks` | `v2.0.1`", prompt_text)
-            self.assertIn("`opscryer` | `https://github.com/nahallacman/opscryer` | `v2.1.0`", prompt_text)
-            self.assertIn("### 1. `meshworks` `v2.0.1`", prompt_text)
-            self.assertIn("### 3. `opscryer` `v2.1.0`", prompt_text)
-            self.assertIn('pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1"', prompt_text)
-            self.assertIn('pip install "git+https://github.com/nahallacman/opscryer.git@v2.1.0"', prompt_text)
+            self.assertIn("Meshworks (v2.1.0)", prompt_text)
+            self.assertIn("and OpsCryer (v2.2.0) releases.", prompt_text)
+            self.assertIn("`meshworks` | `https://github.com/nahallacman/meshworks` | `v2.1.0`", prompt_text)
+            self.assertIn("`opscryer` | `https://github.com/nahallacman/opscryer` | `v2.2.0`", prompt_text)
+            self.assertIn("### 1. `meshworks` `v2.1.0`", prompt_text)
+            self.assertIn("### 3. `opscryer` `v2.2.0`", prompt_text)
+            self.assertIn('pip install "meshworks==2.1.0"', prompt_text)
+            self.assertIn('pip install "opscryer==2.2.0"', prompt_text)
 
             # --check fails while pyproject.toml & plugin.json still hold the old version.
             drift_out = io.StringIO()

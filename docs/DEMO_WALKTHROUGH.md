@@ -1,16 +1,19 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Omnibus 60-Second Showcase Demo Walkthrough
 
-Try Omnibus end-to-end in under a minute using the bundled 100% synthetic [`examples/sample-vault/`](../examples/sample-vault/) Obsidian vault—with zero cloud credentials, zero external network calls, and zero mutation to your real `~/.omnibus` home directory.
+Try Omnibus end-to-end in under a minute using the packaged synthetic sample Obsidian vault (`omnibus_engine/data/sample_vault/`, mirrored in [`examples/sample-vault/`](../examples/sample-vault/))—with zero cloud credentials, zero external network calls, and zero mutation to your real `~/.omnibus` home directory.
 
 ---
 
-## 1. One-Command Isolated Showcase (`python scripts/demo_quickstart.py`)
+## 1. One-Command Isolated Showcase (`omnibus demo --pretty`)
 
-Run the self-contained demo script from the repository root:
+Install from PyPI and run the self-contained demo from anywhere (no repository clone required):
 
 ```bash
-python scripts/demo_quickstart.py
+pip install omnibus-engine
+omnibus demo --pretty
+# Or emit full machine-readable JSON:
+omnibus demo
 ```
 
 What it executes automatically inside an isolated temporary `OMNIBUS_HOME`:
@@ -36,23 +39,26 @@ What it executes automatically inside an isolated temporary `OMNIBUS_HOME`:
 To persist the sample vault into your real local workstation tiers (`~/.omnibus`) and explore interactively:
 
 ```bash
-# 1. Install Omnibus (include [server] if you want to pair with OpsCryer)
-pip install -e ".[server]"
+# 1. Install Omnibus from PyPI (include [server] if you want to pair with OpsCryer)
+pip install "omnibus-engine[server]"
 
-# 2. Initialize isolated local tiers under ~/.omnibus
+# 2. Verify installation & initialize isolated local tiers under ~/.omnibus
+omnibus --version
 omnibus init --mode local
+omnibus doctor
 
 # 3. Discover local Obsidian vaults (reads ~/.omnibus/config.json, Obsidian app registry, and common folders)
 omnibus kg vaults
 
-# 4. Harvest the synthetic sample vault into your personal tier
+# 4. Harvest the synthetic sample vault (from a repo checkout) or your own vault into your personal tier
 omnibus kg harvest-obsidian --vault examples/sample-vault
 
 # 5. Validate boundary hygiene across company, group, and personal tiers
 omnibus kg validate
 
-# 6. Run System-1 natural-language questions and bounded queries
+# 6. Run System-1 natural-language questions, structured ingest, and bounded queries
 omnibus kg ask "How do we rotate TLS certs for payments?"
+omnibus kg ingest --from-text "payments-api depends on redis-cluster for idempotency keys"
 omnibus kg query "Payments Service" --limit 5
 omnibus kg query "PRIVATE_CANARY_EXCLUDED"        # 0 matches (Private/ excluded)
 omnibus kg query "Redaction Proof" --limit 3      # Summary contains [REDACTED_TOKEN]

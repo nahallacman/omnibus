@@ -37,13 +37,13 @@ Public Tier 2 lifecycle hooks stay narrowly scoped to file read/write tools only
 
 ## Alternative Install (Tier 1: PyPI Wheel, Team & Air-Gap Environments)
 
-Core Omnibus installs standalone using standard PyPI packages only (**Meshworks** is an optional companion installed from its tagged GitHub release via `pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1"` rather than PyPI, preventing PyPI dependency confusion). Built wheels and sdists bundle the full Antigravity plugin payload inside `omnibus_engine/plugin_bundle/`, so installation works identically from PyPI wheels, `pipx`, `uvx`, and air-gapped wheelhouses:
+Core Omnibus installs standalone using standard PyPI packages only (**Meshworks** is an optional companion installed separately via `pip install meshworks`, keeping core `omnibus-engine` dependencies minimal). Built wheels and sdists bundle the full Antigravity plugin payload inside `omnibus_engine/plugin_bundle/`, so installation works identically from PyPI wheels, `pipx`, `uvx`, and air-gapped wheelhouses:
 
 ```bash
 # Install standalone wheel from PyPI (or your internal mirror / wheelhouse)
 pip install omnibus-engine
-# Optional companion (tagged GitHub release, not PyPI): Meshworks execution/triage/air-gap extras
-# pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1"
+# Optional companion: Meshworks execution/triage/air-gap extras
+# pip install meshworks
 
 omnibus init --mode local
 omnibus integrate antigravity --pin-python

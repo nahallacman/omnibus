@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 
 def get_runtime_version() -> str:

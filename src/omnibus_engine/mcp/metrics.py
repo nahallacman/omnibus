@@ -282,8 +282,13 @@ class MetricsLedger:
                         dec_local_tokens += max(0, int(ev.get("llm_tokens_local", 0) or 0))
                         explicit_saved = ev.get("cloud_tokens_saved")
                         dec_cloud_tokens_saved += max(0, int(explicit_saved)) if explicit_saved is not None else saved_toks
-                    else:
+                    elif tool == "omnibus_route_local":
                         route_local_calls += 1
+                        if ev.get("blocked"):
+                            dec_blocked += 1
+                        dec_local_tokens += max(0, int(ev.get("llm_tokens_local", 0) or 0))
+                        explicit_saved = ev.get("cloud_tokens_saved")
+                        dec_cloud_tokens_saved += max(0, int(explicit_saved)) if explicit_saved is not None else saved_toks
                 elif tool in _DIRECT_WRITE_TOOLS:
                     direct_writes += 1
                     if ev_ok:

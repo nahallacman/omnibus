@@ -47,7 +47,7 @@ from omnibus_engine.mcp.standup_tools import format_standup_markdown, handle_omn
 from omnibus_engine.mcp.metrics import MetricsLedger, format_metrics_markdown, resolve_metrics_path
 from omnibus_engine.mcp.ingest_tools import format_ingest_markdown, handle_omnibus_ingest
 from omnibus_engine.mcp.queue_tools import format_queue_markdown, handle_omnibus_queue
-from omnibus_engine.mcp.route_tools import format_route_markdown, handle_omnibus_route_local
+from omnibus_engine.mcp.route_tools import build_route_metric_fields, format_route_markdown, handle_omnibus_route_local
 from omnibus_engine.mcp.schema_validator import validate_tool_arguments
 from omnibus_engine.mcp.source_tools import (
     build_curated_node_payload,
@@ -501,6 +501,7 @@ class OmnibusMCPServer:
             elif name == "omnibus_route_local":
                 payload = handle_omnibus_route_local(arguments, clearance=self.clearance)
                 raw_bytes = int(payload.get("estimated_cloud_tokens_saved", 0) or 0) * 4
+                extra_metrics = build_route_metric_fields(payload)
             elif name == "omnibus_decide":
                 payload = handle_omnibus_decide(
                     arguments,

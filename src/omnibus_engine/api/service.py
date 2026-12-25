@@ -18,6 +18,7 @@ from typing import Any, Mapping
 from omnibus_engine import get_runtime_version
 from omnibus_engine.api.auth import is_truthy_env
 from omnibus_engine.api.central_sync import CentralOmnibusService, CentralPolicy
+from omnibus_engine.api.prometheus_metrics import render_prometheus_metrics
 from omnibus_engine.harvesters.ask_engine import answer_graph_question
 from omnibus_engine.harvesters.live_loader import collect_live_cluster_graph, has_live_harvester_config
 from omnibus_engine.harvesters.registry import HarvestContext, HarvesterRegistry, load_harvester_pipeline
@@ -32,6 +33,7 @@ from omnibus_engine.kg.opscryer_view import (
     export_spatial_graph,
     filter_spatial_catalog_by_clearance,
 )
+from omnibus_engine.mcp.metrics import summarize_metrics
 from omnibus_engine.security.mls_lattice import HostRating, SecurityLabel, apply_visibility_filter
 from omnibus_engine.store.protocol import OmnibusStateStore
 
@@ -141,6 +143,32 @@ class OmnibusAPIService:
             "sequence": self.store.current_sequence(),
             "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
+
+    def prometheus_metrics_text(self) -> str:
+        """Render Prometheus text exposition metrics without blocking network calls."""
+        status_payload = self.status()
+        tier_counts: dict[str, int] = {tier: 0 for tier in VALID_TIERS}
+        for node in self.store.get_kg_nodes():
+            if isinstance(node, Mapping):
+                tier = str(node.get("tier") or "personal").strip().lower() or "personal"
+                tier_counts[tier] = tier_counts.get(tier, 0) + 1
+        cached_live = self.store.get_cached_snapshot("live_cluster:graph")
+        live_summary = (
+            cached_live.get("telemetry_summary")
+            if isinstance(cached_live, Mapping) and isinstance(cached_live.get("telemetry_summary"), Mapping)
+            else {}
+        )
+        metrics_summary: dict[str, Any] = {}
+        try:
+            metrics_summary = summarize_metrics()
+        except Exception:
+            metrics_summary = {}
+        return render_prometheus_metrics(
+            status_payload,
+            tier_counts,
+            live_summary=live_summary,
+            metrics_summary=metrics_summary,
+        )
 
     # -- Store-Backed Sliding-Window Rate Limiting -------------------------
     def check_delegated_rate_limit(

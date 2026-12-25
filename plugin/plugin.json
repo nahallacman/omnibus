@@ -1,7 +1,7 @@
 {
   "name": "omnibus",
   "displayName": "Omnibus",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Local-first, clearance-enforced Knowledge Graph, Obsidian & Git harvesters, and hierarchical skill override plane. Unify company, team, personal, and project knowledge while slashing lookup tokens by up to 99.6% on measured corpus benchmarks.",
   "logo": "assets/logo.svg",
   "author": {

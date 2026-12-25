@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -455,14 +456,11 @@ def _resolve_state_path(payload: dict[str, Any], data_dir: Path | str | None = N
 
 def _fresh_state(cls: dict[str, Any]) -> dict[str, Any]:
     return {
-        "turn_fingerprint": str(cls["turn_fingerprint"]),
-        "delegation_required": bool(cls["delegation_required"]),
-        "trigger_reason": str(cls["trigger_reason"]),
-        "inline_override": bool(cls["inline_override"]),
-        "is_pure_question": bool(cls.get("is_pure_question", False)),
-        "delegated_subagents": 0, "asked_question": False, "main_thread_heavy_calls": 0,
-        "main_thread_edits": 0, "main_thread_commands": 0, "pre_invocation_injected": False,
-        "hoarding_nudged": False, "stop_continued": False,
+        "turn_fingerprint": str(cls["turn_fingerprint"]), "delegation_required": bool(cls["delegation_required"]),
+        "trigger_reason": str(cls["trigger_reason"]), "inline_override": bool(cls["inline_override"]),
+        "is_pure_question": bool(cls.get("is_pure_question", False)), "delegated_subagents": 0,
+        "asked_question": False, "main_thread_heavy_calls": 0, "main_thread_edits": 0,
+        "main_thread_commands": 0, "pre_invocation_injected": False, "hoarding_nudged": False, "stop_continued": False,
     }
 
 
@@ -527,6 +525,19 @@ def _save_state(state_path: Path, state: dict[str, Any]) -> bool:
         return False
 
 
+_ORIG_SAVE_STATE = _save_state
+
+
+def _get_meshworks_delegation_guard() -> Any:
+    """Optionally load ``meshworks.delegation_guard`` without importing ``omnibus_engine``."""
+    if os.environ.get("OMNIBUS_DELEGATION_GUARD_DISABLE_MESHWORKS", "").strip() == "1":
+        return None
+    try:
+        return importlib.import_module("meshworks.delegation_guard")
+    except ImportError:
+        return None
+
+
 def _active_policy(payload: dict[str, Any], *, skip_modes: tuple[str, ...] = ("off",)) -> dict[str, Any] | None:
     if is_subagent_session(payload):
         return None
@@ -547,6 +558,8 @@ def _load_turn(payload: dict[str, Any], data_dir: Path | str | None, policy: dic
 
 def evaluate_pre_invocation(payload: dict[str, Any], data_dir: Path | str | None = None, host_format: str = "auto") -> dict[str, Any]:
     """Evaluate PreInvocation: inject one-time delegation reminder or pre-soft-block hoarding warning."""
+    if _save_state is _ORIG_SAVE_STATE and (mw := _get_meshworks_delegation_guard()) is not None:
+        return mw.evaluate_pre_invocation(payload, data_dir=data_dir, host_format=host_format, banner_tag="OMNIBUS_DELEGATION_ENFORCER", state_filename=".omnibus_delegation_state.json")
     policy = _active_policy(payload)
     if policy is None:
         return {}
@@ -586,6 +599,8 @@ def evaluate_pre_invocation(payload: dict[str, Any], data_dir: Path | str | None
 
 def evaluate_delegation_pre_tool_use(payload: dict[str, Any], tool_name: str, args: dict[str, Any], data_dir: Path | str | None = None) -> dict[str, Any]:
     """Enforce side-task hard-blocks and main-thread hoarding soft-blocks in PreToolUse."""
+    if _save_state is _ORIG_SAVE_STATE and (mw := _get_meshworks_delegation_guard()) is not None:
+        return mw.evaluate_delegation_pre_tool_use(payload, tool_name, args, data_dir=data_dir, banner_tag="OMNIBUS_DELEGATION_ENFORCER", state_filename=".omnibus_delegation_state.json")
     allow = {"decision": "allow", "rule": "", "reason": ""}
     policy = _active_policy(payload, skip_modes=("off", "advisory"))
     weight = classify_tool_weight(tool_name, args)
@@ -602,29 +617,19 @@ def evaluate_delegation_pre_tool_use(payload: dict[str, Any], tool_name: str, ar
     cmds, heavy = _safe_int(state.get("main_thread_commands"), 0), _safe_int(state.get("main_thread_heavy_calls"), 0)
     if state["delegation_required"]:
         if weight == "write":
-            return _deny(
-                "DELEGATION_REQUIRED_SIDE_TASK",
-                f"[OMNIBUS_DELEGATION_ENFORCER] Blocked main-thread write ({tool_name}) on delegation-required "
-                f"turn ({state['trigger_reason']}) with 0 subagents spawned. {_DELEGATE_HINT}",
-            )
+            return _deny("DELEGATION_REQUIRED_SIDE_TASK", f"[OMNIBUS_DELEGATION_ENFORCER] Blocked main-thread write ({tool_name}) on delegation-required turn ({state['trigger_reason']}) with 0 subagents spawned. {_DELEGATE_HINT}")
         if cmds < micro_allowance:
             return allow
-        return _deny(
-            "DELEGATION_REQUIRED_SIDE_TASK",
-            f"[OMNIBUS_DELEGATION_ENFORCER] Blocked main-thread command ({tool_name}) after {cmds}/{micro_allowance} "
-            f"coordinator micro-commands on delegation-required turn ({state['trigger_reason']}). {_DELEGATE_HINT}",
-        )
+        return _deny("DELEGATION_REQUIRED_SIDE_TASK", f"[OMNIBUS_DELEGATION_ENFORCER] Blocked main-thread command ({tool_name}) after {cmds}/{micro_allowance} coordinator micro-commands on delegation-required turn ({state['trigger_reason']}). {_DELEGATE_HINT}")
     if heavy >= threshold:
-        return _deny(
-            "MAIN_THREAD_HOARDING_SOFT_BLOCK",
-            f"[OMNIBUS_DELEGATION_ENFORCER] Soft-blocked {tool_name}: {heavy} heavy calls (>= {threshold}) "
-            f"ran on the main thread with 0 subagents spawned. {_DELEGATE_HINT}",
-        )
+        return _deny("MAIN_THREAD_HOARDING_SOFT_BLOCK", f"[OMNIBUS_DELEGATION_ENFORCER] Soft-blocked {tool_name}: {heavy} heavy calls (>= {threshold}) ran on the main thread with 0 subagents spawned. {_DELEGATE_HINT}")
     return allow
 
 
 def evaluate_delegation_post_tool_use(payload: dict[str, Any], tool_name: str, args: dict[str, Any], data_dir: Path | str | None = None) -> dict[str, Any]:
     """Track delegated subagents, ask_question calls, and main-thread heavy tool calls in PostToolUse."""
+    if _save_state is _ORIG_SAVE_STATE and (mw := _get_meshworks_delegation_guard()) is not None:
+        return mw.evaluate_delegation_post_tool_use(payload, tool_name, args, data_dir=data_dir, state_filename=".omnibus_delegation_state.json")
     policy = _active_policy(payload)
     if policy is None:
         return {}
@@ -650,6 +655,8 @@ def evaluate_delegation_post_tool_use(payload: dict[str, Any], tool_name: str, a
 
 def evaluate_stop(payload: dict[str, Any], data_dir: Path | str | None = None, host_format: str = "auto") -> dict[str, Any]:
     """Audit normal turn termination so delegation-required turns cannot silently finish undelegated."""
+    if _save_state is _ORIG_SAVE_STATE and (mw := _get_meshworks_delegation_guard()) is not None:
+        return mw.evaluate_stop(payload, data_dir=data_dir, host_format=host_format, banner_tag="OMNIBUS_DELEGATION_ENFORCER", state_filename=".omnibus_delegation_state.json")
     policy = _active_policy(payload, skip_modes=("off", "advisory"))
     if policy is None or not policy["stop_audit_enabled"]:
         return {}

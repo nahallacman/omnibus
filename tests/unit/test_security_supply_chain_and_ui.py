@@ -41,7 +41,7 @@ def _load_script_module(script_name: str, module_name: str) -> Any:
 
 
 class TestP03DependencyConfusionEliminated(unittest.TestCase):
-    """Verify unregistered meshworks is removed from PyPI extras and documented as GitHub-only."""
+    """Verify optional meshworks remains decoupled from core dependencies and docs are PyPI-first."""
 
     def test_pyproject_excludes_unregistered_meshworks_and_pins_pyjwt_214(self) -> None:
         raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -63,7 +63,7 @@ class TestP03DependencyConfusionEliminated(unittest.TestCase):
             for req in reqs:
                 self.assertFalse(
                     req.lower().strip().startswith("meshworks"),
-                    f"Unregistered PyPI dependency 'meshworks' found in extra [{extra_name}]: {req!r}",
+                    f"Meshworks must stay decoupled from pyproject.toml extra [{extra_name}]: {req!r}",
                 )
 
         # Registered PyPI server/full extras remain intact.
@@ -71,30 +71,71 @@ class TestP03DependencyConfusionEliminated(unittest.TestCase):
         self.assertIn("full", opt)
         self.assertEqual(opt["full"], opt["server"])
 
-    def test_meshworks_client_hints_point_to_tagged_github_release(self) -> None:
+    def test_meshworks_client_hints_point_to_pypi(self) -> None:
         st = meshworks_client.meshworks_status()
         hint = str(st["install_hint"])
-        self.assertIn("git+https://github.com/nahallacman/meshworks.git@v", hint)
-        self.assertIn("not published on PyPI", hint)
+        self.assertIn("pip install meshworks", hint)
+        self.assertNotIn("not published on PyPI", hint)
         self.assertNotIn("omnibus-engine[meshworks]", hint)
 
         with mock.patch("importlib.import_module", side_effect=ImportError("no meshworks")):
             with self.assertRaises(meshworks_client.MeshworksNotInstalledError) as ctx:
                 meshworks_client.cast_task("demo")
         msg = str(ctx.exception)
-        self.assertIn("not published on PyPI", msg)
-        self.assertIn("git+https://github.com/nahallacman/meshworks.git@v", msg)
+        self.assertIn("pip install meshworks", msg)
+        self.assertNotIn("not published on PyPI", msg)
+        self.assertNotIn("omnibus-engine[meshworks]", msg)
 
-    def test_notice_and_readme_document_github_release_not_pypi(self) -> None:
+        # Verify context_tree and predump missing-meshworks errors also recommend `pip install meshworks`.
+        from omnibus_engine.kg import context_tree
+        from omnibus_engine.skills import predump
+
+        orig_import = __import__
+
+        def _block_meshworks_import(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "meshworks" or name.startswith("meshworks."):
+                raise ImportError("no meshworks")
+            return orig_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=_block_meshworks_import):
+            with self.assertRaises(meshworks_client.MeshworksNotInstalledError) as ct_ctx:
+                context_tree._load_mw_decision_tree()
+            self.assertIn("pip install meshworks", str(ct_ctx.exception))
+            self.assertNotIn("omnibus-engine[meshworks]", str(ct_ctx.exception))
+
+            with self.assertRaises(meshworks_client.MeshworksNotInstalledError) as pd_ctx:
+                predump._load_mw_models()
+            self.assertIn("pip install meshworks", str(pd_ctx.exception))
+            self.assertNotIn("omnibus-engine[meshworks]", str(pd_ctx.exception))
+
+    def test_notice_and_readme_document_pypi_install_and_decoupled_meshworks(self) -> None:
         notice = (REPO_ROOT / "NOTICE.md").read_text(encoding="utf-8")
         self.assertIn("`>=2.14.0,<3`", notice)
         self.assertNotIn("`>=2.13.0,<3`", notice)
-        self.assertIn("Tagged GitHub Release", notice)
-        self.assertNotIn("| `meshworks` | `meshworks`", notice)
+        self.assertIn("pip install meshworks", notice)
+        self.assertNotIn("Not PyPI", notice)
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn('git+https://github.com/nahallacman/meshworks.git@v', readme)
+        self.assertIn("pip install omnibus-engine", readme)
+        self.assertIn("pip install meshworks", readme)
+        self.assertIn("omnibus demo --pretty", readme)
         self.assertNotIn("omnibus-engine[meshworks]", readme)
+        self.assertNotIn("not published on PyPI", readme)
+
+        # Ensure no tracked docs or runtime module still recommend the removed [meshworks] extra.
+        forbidden_extra = "omnibus-engine" + "[meshworks]"
+        for doc_path in [
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "NOTICE.md",
+            *sorted((REPO_ROOT / "docs").glob("*.md")),
+            *sorted((REPO_ROOT / "plugin").rglob("*.md")),
+            *sorted((REPO_ROOT / "src" / "omnibus_engine").rglob("*.py")),
+        ]:
+            self.assertNotIn(
+                forbidden_extra,
+                doc_path.read_text(encoding="utf-8"),
+                f"Stale extra reference {forbidden_extra!r} in {doc_path.relative_to(REPO_ROOT)}",
+            )
 
 
 class TestP18SecurityAndPrivacyDisclosures(unittest.TestCase):

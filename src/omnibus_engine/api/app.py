@@ -7,7 +7,9 @@ writer RBAC on all mutations, strict HTTP security headers, and non-loopback sta
 """
 
 from contextlib import asynccontextmanager
+import ipaddress
 import os
+import re
 from typing import Any, AsyncIterator, Callable
 
 from omnibus_engine import get_runtime_version
@@ -27,18 +29,112 @@ from omnibus_engine.api.auth import (
 )
 from omnibus_engine.api.authz import AuthzPolicy, load_authz_policy_from_env
 from omnibus_engine.api.service import OmnibusAPIService
-from omnibus_engine.security.mls_lattice import SecurityLabel
+from omnibus_engine.security.mls_lattice import SecurityLabel, is_forbidden_ssrf_ip, unwrap_ip_address
 from omnibus_engine.store.factory import create_store
 
 # Only health probes and public OIDC client discovery GET are unauthenticated; all other endpoints fail closed.
 _HEALTH_PROBES = frozenset({"/healthz", "/readyz"})
 _PUBLIC_GET_ENDPOINTS = frozenset({"/healthz", "/readyz", "/api/v1/config"})
+_METRICS_PROXY_HEADERS = frozenset({
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+    "x-real-ip",
+    "x-envoy-external-address",
+    "x-envoy-internal",
+})
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _SECURITY_HEADERS: dict[str, str] = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
 }
+
+
+def _is_valid_internal_ip(raw_ip: str) -> bool:
+    """Return True iff ``raw_ip`` unwraps (including IPv4-mapped IPv6) to a private/loopback non-IMDS IP."""
+    if is_forbidden_ssrf_ip(raw_ip):
+        return False
+    ip_val = unwrap_ip_address(raw_ip)
+    # Unwrap IPv4-mapped/translated IPv6 before checking private/loopback so ::ffff:169.254.169.254 fails closed.
+    return bool(
+        ip_val is not None
+        and (ip_val.is_private or ip_val.is_loopback)
+        and not (ip_val.is_link_local or ip_val.is_multicast or ip_val.is_unspecified)
+    )
+
+
+def _is_cluster_internal_host(host_header: str | None) -> bool:
+    """Return True iff Host is strictly cluster-internal (never an external ingress or spoofed IMDS host)."""
+    if not host_header:
+        return False
+    host = host_header.strip().lower()
+    # Reject empty strings, userinfo '@', zone IDs '%', slashes, whitespace, and control bytes upfront.
+    if not host or any(ch in host for ch in ("@", "%", "/")) or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        return False
+
+    if host.startswith("["):
+        end_idx = host.find("]")
+        if end_idx <= 1:
+            return False
+        after = host[end_idx + 1:]
+        if after and not (after.startswith(":") and after[1:].isdigit()):
+            return False
+        ip_literal = host[1:end_idx]
+        try:
+            ipaddress.ip_address(ip_literal)
+        except ValueError:
+            return False
+        return _is_valid_internal_ip(ip_literal)
+
+    if "]" in host:
+        return False
+    if ":" in host:
+        if host.count(":") > 1:
+            return False
+        host_only, port_str = host.split(":", 1)
+        if not port_str.isdigit():
+            return False
+    else:
+        host_only = host
+
+    if not host_only:
+        return False
+    try:
+        ipaddress.ip_address(host_only)
+    except ValueError:
+        pass
+    else:
+        return _is_valid_internal_ip(host_only)
+
+    # Reject leading/trailing/consecutive dots and validate every DNS label before matching cluster suffixes.
+    if host_only.startswith(".") or host_only.endswith(".") or ".." in host_only or len(host_only) > 253:
+        return False
+    labels = host_only.split(".")
+    if any(not _DNS_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return False
+    if host_only in {"localhost", "testserver"}:
+        return True
+    if host_only == "svc.cluster.local" or host_only.endswith(".svc.cluster.local"):
+        # Require at least one valid DNS label before .svc.cluster.local; never fall through to .cluster.local.
+        return len(labels) > 3
+    if host_only == "cluster.local" or host_only.endswith(".cluster.local"):
+        return len(labels) > 2
+    return False
+
+
+def _is_internal_unproxied_metrics_request(request: Any) -> bool:
+    """Allow unauthenticated /metrics only with explicit opt-in, zero proxy headers, and internal Host."""
+    # Fail closed unless OMNIBUS_METRICS_PUBLIC=1, zero forwarding/Envoy headers exist, and Host is cluster-internal.
+    if request.method != "GET" or request.url.path != "/metrics":
+        return False
+    if not is_truthy_env(os.environ.get("OMNIBUS_METRICS_PUBLIC")):
+        return False
+    if any(k.lower() in _METRICS_PROXY_HEADERS for k in request.headers.keys()):
+        return False
+    return _is_cluster_internal_host(request.headers.get("host"))
 
 
 def create_app(
@@ -213,7 +309,11 @@ def create_app(
             if len(body_bytes) > MAX_POST_BODY_BYTES:
                 return _apply_security_headers(JSONResponse(status_code=413, content={"detail": "Payload exceeds 64 KiB limit."}))
 
-        if not (request.method == "GET" and request.url.path in _PUBLIC_GET_ENDPOINTS):
+        # Only health probes, OIDC discovery, and unproxied internal /metrics (when opted in) bypass bearer auth.
+        if not (
+            (request.method == "GET" and request.url.path in _PUBLIC_GET_ENDPOINTS)
+            or _is_internal_unproxied_metrics_request(request)
+        ):
             auth_res = is_live_api_authorized(
                 dict(request.headers),
                 static_tokens=tokens,
@@ -256,6 +356,13 @@ def create_app(
     @app.get("/readyz")
     def readyz() -> dict[str, Any]:
         return svc.readyz()
+
+    @app.get("/metrics")
+    def prometheus_metrics() -> Any:
+        return PlainTextResponse(
+            content=svc.prometheus_metrics_text(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     @app.get("/api/status")
     def api_status() -> dict[str, Any]:

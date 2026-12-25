@@ -236,7 +236,7 @@ class ObsidianVaultHarvesterTest(unittest.TestCase):
             real_resolve = Path.resolve
 
             def fake_resolve(self_path: Path, strict: bool = False) -> Path:
-                if self_path.name == suspect.name:
+                if self_path == suspect:
                     return outside.resolve()
                 return real_resolve(self_path, strict=strict)
 

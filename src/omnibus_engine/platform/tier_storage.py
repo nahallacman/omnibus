@@ -215,7 +215,7 @@ def _init_external_tier_git(tier_dir: Path, tier_name: str) -> None:
     _run_git_local(["config", "core.autocrlf", "false"], cwd=tier_dir)
     _run_git_local(["config", "commit.gpgsign", "false"], cwd=tier_dir)
     if not _run_git_local(["config", "--get", "user.name"], cwd=tier_dir).stdout.strip():
-        _run_git_local(["config", "user.name", "Brain Tier Bootstrap"], cwd=tier_dir)
+        _run_git_local(["config", "user.name", "Omnibus Tier Bootstrap"], cwd=tier_dir)
     if not _run_git_local(["config", "--get", "user.email"], cwd=tier_dir).stdout.strip():
         _run_git_local(["config", "user.email", "omnibus-kg@localhost"], cwd=tier_dir)
     _run_git_local(["add", "-A"], cwd=tier_dir)
@@ -309,7 +309,7 @@ def bind_external_tier_repo(
     eff_data = Path(os.environ.get(DATA_DIR_ENV) or cfg.get("data_dir") or (eff_home / "data"))
     eff_data.mkdir(parents=True, exist_ok=True)
     updated_cfg = {
-        "schema_version": cfg.get("schema_version") or "brain-workstation-config/v2",
+        "schema_version": cfg.get("schema_version") or "omnibus-workstation-config/v2",
         "mode": cfg.get("mode") or "local",
         "central_url": cfg.get("central_url") or "",
         **{k: v for k, v in cfg.items() if k not in {"schema_version", "mode", "central_url", "tier_dirs", "data_dir"}},

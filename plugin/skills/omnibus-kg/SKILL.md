@@ -45,10 +45,10 @@ Do **not** open raw `knowledge-graph.json` or `curated-graph.json` files directl
 ## Direct CLI Reference
 
 ```bash
-# Standalone install from PyPI (optional Meshworks companion installs from tagged GitHub release, not PyPI:
-#   pip install "git+https://github.com/nahallacman/meshworks.git@v2.0.1")
+# Standalone install from PyPI (optional Meshworks companion installs separately: pip install meshworks)
 pip install omnibus-engine
 omnibus init --mode local
+omnibus demo --pretty
 
 # Register & sync 4-layer Git repos + Obsidian vault
 omnibus sources types

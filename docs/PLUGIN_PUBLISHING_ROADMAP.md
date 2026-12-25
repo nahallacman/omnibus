@@ -68,7 +68,7 @@ Tier 2 enables any Antigravity user to install Omnibus with a single command and
 2. **Publish Job (GitHub OIDC Trusted Publisher):**
    - Requires `permissions: { id-token: write }` and protected GitHub Environment `pypi`.
    - Uses SHA-pinned `pypa/gh-action-pypi-publish` with PEP 740 attestations — zero long-lived PyPI API tokens in GitHub Secrets.
-   - Optional `meshworks` (`>=2.0,<3.0`) remains an opt-in companion installed from GitHub (`pip install git+https://github.com/nahallacman/meshworks.git`) or an internal wheelhouse rather than a required PyPI dependency, so standalone `pip install omnibus-engine` resolves cleanly from standard PyPI packages alone.
+   - Optional `meshworks` (`>=2.0,<3.0`) remains an opt-in companion installed separately (`pip install meshworks`) or from an internal wheelhouse rather than a core `omnibus-engine` PyPI dependency, so standalone `pip install omnibus-engine` resolves cleanly with minimal dependencies.
 
 ### 2.2 Dedicated Root-Level Plugin Distribution Builder & Sync Workflow
 Because `agy plugin install https://github.com/nahallacman/<repo>` expects `plugin.json` at the repository root (rather than `plugin/plugin.json`), [`scripts/build_plugin_dist.py`](../scripts/build_plugin_dist.py) and [`.github/workflows/publish-plugin-dist.yml`](../.github/workflows/publish-plugin-dist.yml) build, validate, and publish a clean root-level distribution snapshot on every `v*.*.*` tag:

@@ -881,6 +881,35 @@ def verify_tier2_plugin_publishing() -> dict[str, object]:
 
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
+_AMBIENT_OPERATOR_LLM_ENV_VARS: tuple[str, ...] = (
+    "OMNIBUS_ALLOWED_PRIVATE_LLM_HOSTS",
+    "OMNIBUS_LOCAL_LLM_URL",
+    "OMNIBUS_LOCAL_LLM_MODEL",
+    "OMNIBUS_LOCAL_LLM_TOKEN_ENV",
+    "OMNIBUS_LOCAL_LLM_CA_FILE",
+    "OMNIBUS_LOCAL_LLM_FALLBACK_URLS",
+    "OMNIBUS_LOCAL_LLM_FALLBACK_MODELS",
+    "OMNIBUS_LOCAL_LLM_FALLBACK_TOKEN_ENVS",
+    "OMNIBUS_LOCAL_LLM_PREFER_LOOPBACK",
+    "OMNIBUS_LOCAL_LLM_LOOPBACK_MODEL",
+)
+
+
+@contextmanager
+def _isolated_unit_test_env() -> Iterator[None]:
+    """Strip ambient operator private-LLM env vars during air-gapped offline unit tests and restore afterward."""
+    saved: dict[str, str] = {}
+    for key in _AMBIENT_OPERATOR_LLM_ENV_VARS:
+        if key in os.environ:
+            saved[key] = os.environ.pop(key)
+    try:
+        yield
+    finally:
+        for key in _AMBIENT_OPERATOR_LLM_ENV_VARS:
+            if key in saved:
+                os.environ[key] = saved[key]
+            else:
+                os.environ.pop(key, None)
 
 
 def _norm_airgap_host(raw_host: object) -> str:
@@ -946,7 +975,7 @@ def run_unittest_dir(test_dir: Path, *, airgap_trap: bool = False) -> dict[str, 
     runner = unittest.TextTestRunner(verbosity=2)
     started = time.perf_counter()
     if airgap_trap:
-        with _trap():
+        with _isolated_unit_test_env(), _trap():
             result = runner.run(suite)
     else:
         result = runner.run(suite)
@@ -983,12 +1012,12 @@ def main() -> int:
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
 
-    # Allow higher wall-clock budget on CI runners (240s) and local Windows (30s for 240+ tests + Defender/NTFS),
+    # Allow higher wall-clock budget on CI runners (240s) and local Windows (60s for 340+ tests + Defender/NTFS),
     # while keeping POSIX local dev strictly under 15.0s.
     if os.environ.get("CI") or os.environ.get("GITLAB_CI"):
         default_unit_budget = 240.0
     elif os.name == "nt":
-        default_unit_budget = 30.0
+        default_unit_budget = 60.0
     else:
         default_unit_budget = 15.0
     unit_budget = float(os.environ.get("OMNIBUS_UNIT_BUDGET_SECONDS", str(default_unit_budget)))
